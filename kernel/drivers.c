@@ -62,6 +62,7 @@ void devices_init(void){
     outb(32,17);outb(160,17);outb(33,32);outb(161,40);
     outb(33,4);outb(161,2);outb(33,1);outb(161,1);
     outb(33,255);outb(161,255);
+    fs_init();
     mount();
     int (*display_entry)(Display*)=(void*)load_pe("Canvas.sys",0x280000,0x280000,0x40000,0);
     int (*input_entry)(Input*)=(void*)load_pe("Pointer.sys",0x2c0000,0x2c0000,0x40000,0);

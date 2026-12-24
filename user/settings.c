@@ -2,8 +2,18 @@
 static Stats st;
 static u32 surface[SW*SH];
 static int view;
+static Config cfg;
+static int pinEdit,pinLen;
+static char pinBuf[8];
 static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
 static const char *ratios[4]={"4:3","16:10","16:9","16:10"};
+static const unsigned lockVals[]={0,30,60,120,300};
+static const char *lockNames[]={"关闭","30 秒","60 秒","120 秒","300 秒"};
+static void center_text(int cx,int y,const char *s,u32 c,int size){
+    int w=0;for(const char *p=s;*p;p++){u8 ch=(u8)*p;if((ch&0xc0)==0x80)continue;w+=ch>=0x80?16:8;}
+    label(cx-w/2,y,s,c,size);
+}
+static void save_cfg(void){cfg.cmd=1;call(CONFIG,(u32)&cfg);}
 
 static int put(char *d,int n,const char *s){
     while(*s && n<78)d[n++]=*s++;
@@ -35,8 +45,8 @@ static void gpu_full(char *d){
     else putnum(d,n,st.gpuVramKB," KiB");
 }
 static void tabs(void){
-    const char *t[]={"显示","关于"};
-    for(int i=0;i<2;i++){
+    const char *t[]={"显示","个性化","关于"};
+    for(int i=0;i<3;i++){
         label(36+i*96,14,t[i],i==view?BLUE:DIM,1);
         if(i==view)box(32+i*96,50,42,3,1,BLUE);
     }
@@ -85,6 +95,43 @@ static void display_page(void){
     if(!st.gpuResize)label(300,404,"当前显示驱动不支持在线切换分辨率。",0xb62640,0);
     else label(300,404,"点击分辨率即可立即应用。",DIM,0);
 }
+static void personal_page(void){
+    box(28,74,664,104,16,0xf4f7fd);
+    label(48,90,"壁纸主题",INK,1);
+    const char *themes[]={"经典","青绿"};
+    for(int k=0;k<2;k++){
+        int x=48+k*122,y=118;
+        int on=cfg.theme==(unsigned)k;
+        box(x,y,110,40,11,on?BLUE:0xffffff);
+        center_text(x+55,y+11,themes[k],on?WHITE:INK,1);
+    }
+    box(28,192,664,104,16,0xf4f7fd);
+    label(48,208,"自动锁屏",INK,1);
+    for(int k=0;k<5;k++){
+        int x=48+k*112,y=236;
+        int on=cfg.autoLock==lockVals[k];
+        box(x,y,100,40,11,on?BLUE:0xffffff);
+        center_text(x+50,y+11,lockNames[k],on?WHITE:INK,0);
+    }
+    box(28,310,664,132,16,0xf4f7fd);
+    label(48,326,"锁屏 PIN",INK,1);
+    char stbuf[40];
+    if(cfg.pin){put(stbuf,0,"已设置 4 位 PIN");}
+    else put(stbuf,0,"未设置 PIN");
+    label(180,326,stbuf,DIM,0);
+    box(48,362,120,40,11,0xffffff);
+    center_text(108,373,"修改 PIN",INK,0);
+    box(180,362,120,40,11,0xffffff);
+    center_text(240,373,"清除 PIN",INK,0);
+    box(340,362,220,40,11,pinEdit?0xeef3ff:0xffffff);
+    if(pinEdit){
+        char show[8];int n=0;
+        for(int i=0;i<pinLen;i++)show[n++]='*';
+        show[n]=0;
+        label(356,373,show[0]?show:"输入 4 位数字",BLUE,1);
+    }else label(356,373,"点击修改 PIN",DIM,0);
+    label(48,412,pinEdit?"输入 4 位数字后按回车保存，Esc 取消":"PIN 用于解锁锁屏界面，0 位表示直接解锁",DIM,0);
+}
 static void about_page(void){
     char res[20],full[80],disp[80];
     res_text(res,st.screenW?st.screenW:WIDTH,st.screenH?st.screenH:HEIGHT);
@@ -107,18 +154,31 @@ static void about_page(void){
 static void paint(void){
     box(0,0,SW,SH,0,WHITE);
     tabs();
-    if(!view)display_page();else about_page();
+    if(!view)display_page();else if(view==1)personal_page();else about_page();
 }
 void app(void){
     target(surface,SW,SH);
     for(;;){
         call(QUERY,(u32)&st);
+        call(CONFIG,(u32)&cfg);
         unsigned e;
         while((e=call(EVENT,0))){
-            if(!(e&CLICK))continue;
+            if(!(e&CLICK)){
+                if(view==1 && pinEdit){
+                    int k=e&255;
+                    if(k>='0'&&k<='9'&&pinLen<4){pinBuf[pinLen++]=(char)k;pinBuf[pinLen]=0;}
+                    else if(k==8&&pinLen){pinLen--;pinBuf[pinLen]=0;}
+                    else if(k==10&&pinLen==4){
+                        unsigned v=0;for(int i=0;i<4;i++)v=v*10+(unsigned)(pinBuf[i]-'0');
+                        cfg.pin=v;save_cfg();pinEdit=0;pinLen=0;
+                    }else if(k==27){pinEdit=0;pinLen=0;}
+                }
+                continue;
+            }
             int x=e&4095,y=(e>>12)&4095;
-            if(y<54 && x>=18 && x<210){
-                view=(x-18)/96;if(view>1)view=1;
+            if(y<54 && x>=18 && x<306){
+                view=(x-18)/96;if(view>2)view=2;
+                pinEdit=0;pinLen=0;
                 continue;
             }
             if(view==0 && st.gpuResize){
@@ -129,6 +189,16 @@ void app(void){
                         call(QUERY,(u32)&st);
                     }
                 }
+            }else if(view==1){
+                for(int k=0;k<2;k++)if(hit(x,y,48+k*122,118,110,40)){
+                    cfg.theme=(unsigned)k;save_cfg();
+                }
+                for(int k=0;k<5;k++)if(hit(x,y,48+k*112,236,100,40)){
+                    cfg.autoLock=lockVals[k];save_cfg();
+                }
+                if(hit(x,y,48,362,120,40)){pinEdit=1;pinLen=0;pinBuf[0]=0;}
+                else if(hit(x,y,180,362,120,40)){cfg.pin=0;save_cfg();pinEdit=0;pinLen=0;}
+                else if(hit(x,y,340,362,220,40)){pinEdit=1;pinLen=0;pinBuf[0]=0;}
             }
         }
         paint();

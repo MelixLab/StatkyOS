@@ -5,7 +5,7 @@
 // Files are stored as a contiguous block extent recorded in the inode.
 
 #define INODES 256
-#define INODE_BLOCKS 24
+#define INODE_BLOCKS 26
 #define MAX_BMAP 16
 #define FS_MAGIC "STATFS01"
 #define PART_TYPE 0x7a
@@ -119,7 +119,7 @@ static int fs_mount_vol(int vol){
         v->start=*(u32*)(e+8);v->sectors=*(u32*)(e+12);
         if(!v->start || !v->sectors || v->start+v->sectors>v->info.sectors)continue;
         if(!vol_read(vol,0,&v->sb))continue;
-        static const char magic[8]=FS_MAGIC;
+        static const char magic[9]=FS_MAGIC;
         int ok=1;for(int i=0;i<8;i++)if(((u8*)&v->sb.magic)[i]!=magic[i])ok=0;
         if(!ok || v->sb.version!=1 || v->sb.inodeCount!=INODES || v->sb.inodeBlocks!=INODE_BLOCKS)continue;
         if(v->sb.bitmapBlocks>MAX_BMAP || v->sb.dataStart>=v->sectors)continue;
@@ -203,7 +203,8 @@ int fs_stat(int vol,Volume *out){
 static void dir_path(VolumeState *v,u32 node,char *out,unsigned max){
     u32 chain[16];int n=0;
     while(n<16){chain[n++]=(int)node;if(!node)break;
-        if(node>=INODES || v->inode[node].type!=TYPE_DIR)break;node=v->inode[node].parent;}
+        if(node>=INODES || v->inode[node].type!=TYPE_DIR)break;
+        node=v->inode[node].parent;}
     unsigned o=0;
     if(chain[n-1]!=0){if(max>1){out[0]='/';out[1]=0;}o=1;return;}
     while(--n>0){

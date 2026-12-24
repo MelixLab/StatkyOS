@@ -41,6 +41,14 @@ static Stats stats;
 static unsigned heartbeat[7],pending[7],attempts[7],restartTime[7];
 static unsigned events[7][64],head[7],tail[7],request;
 static u32 stamp,elapsed[7],period,idle;
+static Config config;
+static char clip[512],clipHist[5][256];
+static unsigned clipLen,clipCount;
+static int strsame(const char *a,const char *b,unsigned n){
+    for(unsigned i=0;i<n;i++)if(a[i]!=b[i])return 0;
+    return 1;
+}
+static unsigned strlenn(const char *s,unsigned max){unsigned n=0;while(n<max && s[n])n++;return n;}
 static u32 clock_now(void){
     u32 lo,hi;asm volatile("rdtsc":"=a"(lo),"=d"(hi));return (hi<<22)|(lo>>10);
 }
@@ -100,7 +108,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         f->ip=load_pe(names[i],dst,BASE,0x3e0000,p->table);
         if(i<4 || i==5 || i==6)head[i]=tail[i]=0;
         heartbeat[i]=ticks;pending[i]=0;
-        stats.proc[i]=(Process){1,0,0,0,i?4092:12284,0,++instance};
+        stats.proc[i]=(Process){1,0,0,0,i?4092:12284,0,++instance,0};
+        stats.proc[i].caps=caps;
     }
     if(dst!=phys){
         tasks[current].dir[12]=0;
@@ -228,12 +237,59 @@ static int syscall(Task *p,unsigned op,u32 a){
             for(;i<sizeof stats.gpuName;i++)stats.gpuName[i]=0;
         }
         copy((void*)a,&stats,sizeof stats);return 0;
-    case LIST:
-        if((caps&FILES) && valid(a,sizeof(Catalog),1))return catalog((Catalog*)a);
-        break;
-    case STORE:
-        if((caps&FILES) && valid(a,sizeof(Document),0))return save_document((Document*)a);
-        break;
+    case FSSTAT:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_stat(r->vol,&r->volume);
+        r->inode=0;r->parent=0;
+        return 0;
+    }
+    case FSTABLE:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_table(r->vol,r->parent,r);
+        return 0;
+    }
+    case FSREAD:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_read(r->vol,r->inode,r->data,sizeof r->data);
+        if(r->result>0)r->size=r->result;
+        return 0;
+    }
+    case FSWRITE:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1 || r->size>sizeof r->data)break;
+        r->result=fs_write(r->vol,r->inode,r->data,r->size);
+        return 0;
+    }
+    case FSMKDIR:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->name[27]=0;
+        r->result=fs_create(r->vol,r->parent,r->name,r->type==FS_DIR?2:1);
+        return 0;
+    }
+    case FSDELETE:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_delete(r->vol,r->inode);
+        return 0;
+    }
+    case FSRENAME:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->name[27]=0;
+        r->result=fs_rename(r->vol,r->inode,r->name);
+        return 0;
+    }
     case LAUNCH:
         if((caps&FILES) && ((a>=1 && a<=3) || a==5 || a==6)){request=a;return 0;}
         break;
@@ -295,6 +351,46 @@ static int syscall(Task *p,unsigned op,u32 a){
             for(;;)asm volatile("cli;hlt");
         }
         break;
+    case CONFIG:{
+        if(!valid(a,sizeof(Config),1))break;
+        Config *c=(Config*)a;
+        if(c->cmd==1 && c->pin<=9999 && c->autoLock<=3600 && c->theme<=1){
+            config.pin=c->pin;config.autoLock=c->autoLock;config.theme=c->theme;
+        }
+        Config out=config;out.cmd=0;
+        copy(c,&out,sizeof out);
+        return 0;
+    }
+    case CLIP:{
+        if(!valid(a,sizeof(Clip),1))break;
+        Clip *c=(Clip*)a;
+        if(c->op==1){
+            unsigned n=c->len;if(n>511)n=511;
+            copy(clip,c->text,n);clip[n]=0;clipLen=n;
+            int same=clipCount>0 && strlenn(clipHist[0],255)==n && strsame(clipHist[0],clip,n);
+            if(n && !same){
+                for(int h=4;h>0;h--)copy(clipHist[h],clipHist[h-1],256);
+                unsigned m=n<255?n:255;
+                copy(clipHist[0],clip,m);clipHist[0][m]=0;
+                if(clipCount<5)clipCount++;
+            }
+        }else if(c->op==2){
+            if(c->index<clipCount){
+                unsigned n=strlenn(clipHist[c->index],255);
+                copy(c->text,clipHist[c->index],n);c->text[n]=0;c->len=n;
+            }else{c->len=0;c->text[0]=0;}
+        }else if(c->op==3){
+            if(c->index<clipCount){
+                unsigned n=strlenn(clipHist[c->index],255);
+                copy(clip,clipHist[c->index],n);clip[n]=0;clipLen=n;
+                copy(c->text,clip,n);c->text[n]=0;c->len=n;
+            }else{c->len=0;c->text[0]=0;}
+        }else{
+            c->len=clipLen;copy(c->text,clip,clipLen);c->text[clipLen]=0;
+        }
+        c->count=clipCount;
+        return 0;
+    }
     case WAIT:
         // An input IRQ can preempt a client between its last EVENT and WAIT.
         p->sleeping=!(caps&CLIENT) || head[current]==tail[current];

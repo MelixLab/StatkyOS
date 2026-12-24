@@ -4,7 +4,6 @@
 
 static File directory[16];
 static u8 image[1024*1024];
-unsigned sectors;
 unsigned payload_base(void){
     unsigned b;
     asm volatile("movl 0x504,%0":"=r"(b));
@@ -51,6 +50,25 @@ static void read_disk(unsigned lba,void *dst,unsigned count){
 }
 void mount(void){read_disk(1024,directory,1);}
 static unsigned fetch(const char *name){
+    unsigned iso;
+    asm volatile("movl 0x500,%0":"=r"(iso));
+    if(iso!=0x314f5349u){
+        // 硬盘引导：从 StatFS 系统卷读取模块镜像。
+        const char *dirs[]={"/System/Drivers/","/System/Apps/"};
+        for(int d=0;d<2;d++){
+            char path[48];int n=0;
+            const char *p=dirs[d];
+            while(p[n]){path[n]=p[n];n++;}
+            for(int k=0;name[k] && n<47;k++)path[n++]=name[k];
+            path[n]=0;
+            void *buf=0;
+            int sz=fs_read_image(0,path,&buf);
+            if(sz>0 && sz<=(int)sizeof image){
+                for(int i=0;i<sz;i++)image[i]=((const u8*)buf)[i];
+                return (unsigned)sz;
+            }
+        }
+    }
     for(int i=0;i<16;i++){
         File *f=directory+i;
         int j=0;
@@ -86,68 +104,5 @@ u32 load_pe(const char *name,u32 dest,u32 base,u32 limit,u32 *pt){
     if(!ok)panic("Bad PE entry");
     logline(name);
     return base+entry;
-}
-
-
-// The primary slave is a separate, explicitly formatted document volume.
-// Never issue writes to the boot device or an unrecognized disk.
-static int wait_ata(int drq){
-    for(int n=0;n<200000;n++){
-        u8 s=inb(0x1f7);
-        if(!s || s==255)return 0;
-        if(s&128)continue;
-        if(s&33)return 0;
-        if(!drq || (s&8))return 1;
-    }
-    return 0;
-}
-static int document_sector(unsigned lba,void *buffer,int write){
-    if(lba>128 || (write && !lba))return 0;
-    outb(0x1f6,0xf0);
-    for(int j=0;j<4;j++)inb(0x3f6);
-    outb(0x1f2,1);outb(0x1f3,lba);outb(0x1f4,0);outb(0x1f5,0);
-    outb(0x1f7,write?0x30:0x20);
-    if(!wait_ata(1))return 0;
-    unsigned n=256;
-    if(write){
-        asm volatile("rep outsw":"+S"(buffer),"+c"(n):"d"(0x1f0):"memory");
-        if(!wait_ata(0))return 0;
-        outb(0x1f7,0xe7);
-        return wait_ata(0);
-    }
-    asm volatile("rep insw":"+D"(buffer),"+c"(n):"d"(0x1f0):"memory");
-    sectors++;return 1;
-}
-static int mounted(void){
-    char header[512];
-    const char *id="STATKY-ATLAS-01";
-    if(!document_sector(0,header,0))return 0;
-    for(int i=0;i<16;i++)if(header[i]!=id[i])return 0;
-    return 1;
-}
-int catalog(Catalog *out){
-    for(unsigned i=0;i<sizeof *out;i++)((u8*)out)[i]=0;
-    for(int i=0;i<16;i++){
-        out->files[i]=directory[i];out->files[i].name[23]=0;
-    }
-    if(!mounted())return 0;
-    for(unsigned i=0;i<128;i++){
-        Document *d=&out->docs[i];
-        if(!document_sector(i+1,d,0))return -1;
-        if(d->tag!=0x534b5954)d->name[0]=d->text[0]=0;
-        if(d->parent>128 || d->parent==i+1)d->parent=0;
-        d->slot=i;d->name[23]=d->text[475]=0;
-        for(int j=0;d->name[j];j++)if((u8)d->name[j]>126 || d->name[j]<32)d->name[j]='?';
-        for(int j=0;d->text[j];j++)if((u8)d->text[j]>126)d->text[j]='?';
-    }
-    out->writable=1;return 0;
-}
-int save_document(const Document *doc){
-    if(doc->slot>=128 || doc->parent>128 || doc->parent==doc->slot+1 || !mounted())return -1;
-    Document temp;
-    for(unsigned i=0;i<sizeof temp;i++)((u8*)&temp)[i]=((const u8*)doc)[i];
-    temp.tag=0x534b5954;temp.name[23]=temp.text[475]=0;
-    if(!document_sector(temp.slot+1,&temp,1))return -1;
-    logline("Atlas saved");return 0;
 }
 

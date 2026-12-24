@@ -26,9 +26,21 @@ static int shotNewest=-1,shotCount,shotW[2],shotH[2];
 static Clock clk;
 static unsigned lastClk;
 static int clkOk;
+static Config cfg;
+static int launcher,swOpen;
+static unsigned swTime,lastInput;
+static char pinBuf[4];
+static int pinLen,pinErr;
+static int maxed[8],snapSide[8],clipPanel,clipNum;
+static char clipText[5][80];
+static int lastTitleWin;
+static unsigned lastTitleClick;
+static const int launcherApps[]={3,1,2,5,6};
 static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
 static const char *wdname[]={"日","一","二","三","四","五","六"};
 static int app_icon(int i){return i==6?9:i==5?8:i;}
+static void read_cfg(void){cfg.cmd=0;call(CONFIG,(u32)&cfg);}
+static void save_cfg(void){cfg.cmd=1;call(CONFIG,(u32)&cfg);}
 static void blit(u32 *to,const u32 *from,unsigned n){
     asm volatile("rep movsl":"+D"(to),"+S"(from),"+c"(n)::"memory");
 }
@@ -41,6 +53,7 @@ static int text_w(const char *s,int zh,int asc){
     for(;*s;s++){u8 c=(u8)*s;if((c&0xc0)==0x80)continue;w+=c>=0x80?zh:asc;}
     return w;
 }
+static int slen(const char *s){int n=0;while(s[n])n++;return n;}
 static int sapp(char *d,int n,const char *s){while(*s)d[n++]=*s++;d[n]=0;return n;}
 static int appnum(char *d,int n,unsigned v){
     char b[12];int k=11;b[k]=0;
@@ -168,18 +181,43 @@ static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin)
         }
     }
 }
+static void fit_rect(int nw,int nh,int ax,int ay,int aw,int ah,int *rx,int *ry,int *rw,int *rh){
+    int dw=aw,dh=aw*nh/nw;
+    if(dh>ah){dh=ah;dw=ah*nw/nh;}
+    *rw=dw;*rh=dh;*rx=ax+(aw-dw)/2;*ry=ay+(ah-dh)/2;
+}
+static void display_rect(int i,int *rx,int *ry,int *rw,int *rh){
+    Window *p=win+i;
+    int nw=p->w,nh=p->h+46;
+    if(maxed[i]){fit_rect(nw,nh,8,46,sw-16,sh-46-80,rx,ry,rw,rh);return;}
+    if(snapSide[i]){
+        int aw=(sw-24)/2,ax=snapSide[i]==1?8:sw-8-aw;
+        fit_rect(nw,nh,ax,46,aw,sh-46-80,rx,ry,rw,rh);return;
+    }
+    *rx=p->x;*ry=p->y;*rw=nw;*rh=nh;
+}
+static int title_btn(int i,int x,int y){
+    Window *p=win+i;
+    if(!p->visible || animKind[i])return 0;
+    int rx,ry,rw,rh;display_rect(i,&rx,&ry,&rw,&rh);
+    if(!hit(x,y,rx,ry,rw,rh))return 0;
+    int lx=(x-rx)*p->w/rw,ly=(y-ry)*(p->h+46)/rh;
+    if(ly<46 && lx>=p->w-92)return lx>=p->w-50?2:1;
+    return 0;
+}
 static void draw_window(int i){
     Window *p=win+i;
     unsigned kind=animKind[i];
     if(!p->visible && !kind)return;
     int w=p->w,h=p->h+46;
     int light=(i==focus) || kind!=ANIM_NONE;
+    int hov=!kind && light?title_btn(i,mx,my):0;
     target(frame,w,h);
     box(0,0,w,46,0,light?0xf8fafe:0xeef1f7);
     icon(16,11,app_icon(i),24);
     label(49,11,titles[i],INK,1);
-    if(!kind && light && hit(mx,my,p->x+w-92,p->y+5,86,36)){
-        int close=mx>p->x+w-50;
+    if(hov){
+        int close=hov==2;
         box(w-(close?46:88),7,34,32,9,close?0xffe4e8:0xe4e9f1);
     }
     box(w-77,23,12,1,0,INK);
@@ -191,6 +229,8 @@ static void draw_window(int i){
     blit(frame+46*w,src,p->w*p->h);
     target(canvas,sw,sh);
     if(!kind){
+        int rx,ry,rw,rh;display_rect(i,&rx,&ry,&rw,&rh);
+        if(rw!=w || rh!=h){scaled_window(rx,ry,rw,rh,256,w,h);return;}
         int x=p->x,y=p->y,r=16;
         for(int b=-14;b<h+26;b++){
             int yy=y+b;
@@ -325,6 +365,7 @@ static void render_cc(void){
     int ny=py+52+3*(th+10)+2;
     box(px+24,ny,pw-48,1,0,LINE);
     label(px+24,ny+12,"通知",DIM,0);
+    if(notifCount)label(px+pw-70,ny+12,"清除全部",BLUE,0);
     if(!notifCount)label(px+24,ny+38,"暂无通知",DIM,0);
     else for(int i=0;i<3 && i<notifCount;i++){
         int yy=ny+38+i*30;
@@ -358,22 +399,35 @@ static void render_lock(void){
     target(canvas,sw,sh);
     blit(canvas,wall,sw*sh);
     for(int i=0;i<sw*sh;i++)canvas[i]=mix(canvas[i],0x0b1022,132);
-    int cw=520,cg=286;
+    int cw=540,cg=304;
     int x=(sw-cw)/2,y=(sh-cg)/2;
     box(x-5,y-5,cw+10,cg+10,26,0x2a3550);
     box(x,y,cw,cg,22,0xffffff);
-    icon(x+cw/2-24,y+20,0,48);
+    icon(x+cw/2-24,y+18,0,48);
     int tx=x+cw/2;
     char tm[12];clock_text(tm,1);
     int tw=text_w(tm,18,18);
-    label(tx-tw/2,y+86,tm,INK,3);
+    label(tx-tw/2,y+82,tm,INK,3);
     char dt[64];date_text(dt);
     tw=text_w(dt,16,8);
-    label(tx-tw/2,y+150,dt,DIM,1);
-    const char *hint="点击或按任意键解锁";
-    tw=text_w(hint,16,8);
-    box(tx-tw/2-18,y+210,tw+36,36,18,0xeef3ff);
-    label(tx-tw/2,y+219,hint,BLUE,0);
+    label(tx-tw/2,y+144,dt,DIM,1);
+    if(notifCount){
+        char nb[80];int n=sapp(nb,0,"通知: ");sapp(nb,n,notifs[0].text);
+        if(slen(nb)>32)nb[30]=0;
+        int nw=text_w(nb,14,8);
+        label(tx-nw/2,y+176,nb,0x7a879c,0);
+    }
+    if(cfg.pin){
+        for(int k=0;k<4;k++)box(tx-2*26+k*54,y+206,44,10,5,pinLen>k?BLUE:0xe4e9f1);
+        const char *hint=pinErr?"PIN 错误，请重试":"输入 4 位 PIN 后按回车解锁";
+        tw=text_w(hint,14,8);
+        label(tx-tw/2,y+234,hint,pinErr?0xc32943:DIM,0);
+    }else{
+        const char *hint="点击或按任意键解锁";
+        tw=text_w(hint,16,8);
+        box(tx-tw/2-18,y+216,tw+36,36,18,0xeef3ff);
+        label(tx-tw/2,y+225,hint,BLUE,0);
+    }
 }
 static void render_viewer(void){
     if(viewerSlot<0||!shotCount){
@@ -411,10 +465,87 @@ static void render_viewer(void){
     box(24,50,96,30,11,0x17233b);
     label(40,57,cnt,WHITE,0);
 }
+static void open_window(int i);
+static void launcher_rect(int *x,int *y){*x=(sw-460)/2;*y=sh-408;}
+static void render_launcher(void){
+    int x,y;launcher_rect(&x,&y);
+    int w=460,h=300;
+    box(x-4,y-4,w+8,h+8,24,0xd7e1f2);
+    box(x,y,w,h,20,WHITE);
+    label(x+26,y+18,"应用",INK,2);
+    label(x+w-101,y+25,"Super 键开关",DIM,0);
+    for(int k=0;k<5;k++){
+        int id=launcherApps[k],col=k%3,row=k/3;
+        int cx=x+26+col*138,cy=y+58+row*112,cw=126,ch=104;
+        if(hit(mx,my,cx,cy,cw,ch))box(cx,cy,cw,ch,14,0xeef3ff);
+        icon(cx+cw/2-24,cy+12,app_icon(id),48);
+        int tw=text_w(titles[id],16,8);
+        label(cx+cw/2-tw/2,cy+70,titles[id],INK,1);
+    }
+}
+static void render_switcher(void){
+    int apps[5],n=0;
+    static const int cand[]={3,1,2,5,6};
+    for(int k=0;k<5;k++)if(win[cand[k]].visible)apps[n++]=cand[k];
+    if(!n)return;
+    int cw=100,w=n*cw+40,h=150;
+    int x=(sw-w)/2,y=(sh-h)/2-30;
+    box(x-4,y-4,w+8,h+8,22,0xd7e1f2);
+    box(x,y,w,h,20,WHITE);
+    for(int k=0;k<n;k++){
+        int id=apps[k],cx=x+20+k*cw;
+        if(id==focus){box(cx+8,y+18,84,88,14,0xeef3ff);box(cx+8,y+18,84,3,1,BLUE);}
+        icon(cx+26,y+26,app_icon(id),48);
+        int tw=text_w(titles[id],16,8);
+        label(cx+50-tw/2,y+82,titles[id],id==focus?BLUE:INK,0);
+    }
+    label(x+20,y+118,"Alt+Tab 切换窗口",DIM,0);
+}
+static void switch_next_window(void){
+    int apps[5],n=0;
+    static const int cand[]={3,1,2,5,6};
+    for(int k=0;k<5;k++)if(win[cand[k]].visible)apps[n++]=cand[k];
+    if(!n)return;
+    int idx=-1;
+    for(int i=0;i<n;i++)if(apps[i]==focus)idx=i;
+    open_window(apps[(idx+1)%n]);
+    swOpen=1;swTime=st.uptime;refresh=1;
+}
+static void open_clip_panel(void){
+    Clip c={0};call(CLIP,(u32)&c);
+    clipNum=c.count>5?5:c.count;
+    for(int i=0;i<clipNum;i++){
+        Clip h={2,0,(unsigned)i,0,{0}};
+        call(CLIP,(u32)&h);
+        int n=0;while(n<78 && h.text[n]){clipText[i][n]=h.text[n];n++;}
+        clipText[i][n]=0;
+    }
+    clipPanel=1;launcher=0;panel=0;powerMenu=0;
+}
+static void render_clip_panel(void){
+    int w=440,h=84+clipNum*50;
+    if(h<160)h=160;
+    int x=(sw-w)/2,y=(sh-h)/2;
+    box(x-4,y-4,w+8,h+8,24,0xd7e1f2);
+    box(x,y,w,h,20,WHITE);
+    label(x+24,y+18,"剪贴板历史",INK,2);
+    label(x+w-142,y+25,"点击条目粘贴",DIM,0);
+    if(!clipNum)label(x+24,y+72,"剪贴板为空",DIM,1);
+    for(int i=0;i<clipNum;i++){
+        int yy=y+62+i*50;
+        if(hit(mx,my,x+20,yy,w-40,42))box(x+20,yy,w-40,42,10,0xeef3ff);
+        else box(x+20,yy,w-40,42,10,0xf5f7fb);
+        label(x+34,yy+11,clipText[i][0]?clipText[i]:"(空)",INK,0);
+    }
+    label(x+24,y+h-28,"按 Esc 关闭 · Super+V 打开",DIM,0);
+}
 static void render(void){
     if(viewer){render_viewer();return;}
     if(locked){render_lock();return;}
     render_desktop();
+    if(swOpen)render_switcher();
+    if(clipPanel)render_clip_panel();
+    if(launcher)render_launcher();
     if(panel)render_cc();
     if(powerMenu)render_power();
 }
@@ -441,21 +572,21 @@ static void open_window(int i){
 static void minimize_window(int i){
     Window *p=win+i;
     if(!p->visible || animKind[i]==ANIM_MIN || animKind[i]==ANIM_CLOSE)return;
-    animKind[i]=ANIM_MIN;anim[i]=st.uptime;p->visible=0;
+    animKind[i]=ANIM_MIN;anim[i]=st.uptime;p->visible=0;maxed[i]=snapSide[i]=0;
     if(drag==i)drag=0;
     finish_focus(i);refresh=1;
 }
 static void close_window(int i){
     Window *p=win+i;
     if(!p->visible && animKind[i]==ANIM_NONE)return;
-    animKind[i]=ANIM_CLOSE;anim[i]=st.uptime;p->visible=0;
+    animKind[i]=ANIM_CLOSE;anim[i]=st.uptime;p->visible=0;maxed[i]=snapSide[i]=0;
     if(drag==i)drag=0;
     finish_focus(i);refresh=1;
 }
 static void click(void){
     if(hover>=0){
         int id=dock[hover];
-        if(id==4){theme^=1;wallpaper();refresh=1;}
+        if(id==4){theme^=1;cfg.theme=(unsigned)theme;save_cfg();wallpaper();refresh=1;}
         else if(win[id].visible && focus==id && animKind[id]==ANIM_NONE)minimize_window(id);
         else open_window(id);
         return;
@@ -463,14 +594,23 @@ static void click(void){
     for(int n=4;n>=0;n--){
         int i=order[n];
         Window *p=win+i;
-        int x=mx-p->x,y=my-p->y;
-        if(!p->visible || animKind[i]!=ANIM_NONE || !hit(x,y,0,0,p->w,p->h+46))continue;
+        if(!p->visible || animKind[i]!=ANIM_NONE)continue;
+        int rx,ry,rw,rh;display_rect(i,&rx,&ry,&rw,&rh);
+        if(!hit(mx,my,rx,ry,rw,rh))continue;
+        int lx=(mx-rx)*p->w/rw,ly=(my-ry)*(p->h+46)/rh;
         open_window(i);
-        if(y<46){
-            if(x>=p->w-50)close_window(i);
-            else if(x>=p->w-92)minimize_window(i);
-            else{drag=i;dx=x;dy=y;}
-        }else if(i!=2)call(POST,CLICK|(i<<28)|x|((y-46)<<12));
+        if(ly<46){
+            if(lx>=p->w-50)close_window(i);
+            else if(lx>=p->w-92)minimize_window(i);
+            else{
+                if(lastTitleWin==i && st.uptime-lastTitleClick<45){
+                    maxed[i]=!maxed[i];snapSide[i]=0;lastTitleWin=-1;refresh=1;
+                }else{
+                    lastTitleWin=i;lastTitleClick=st.uptime;
+                    if(!maxed[i] && !snapSide[i]){drag=i;dx=lx;dy=ly;}
+                }
+            }
+        }else if(i!=2)call(POST,CLICK|(i<<28)|lx|((ly-46)<<12));
         return;
     }
 }
@@ -506,7 +646,7 @@ static void cycle_mode(void){
     push_notif(nb);
 }
 static void do_capture(void){
-    panel=0;powerMenu=0;viewer=0;
+    panel=0;powerMenu=0;viewer=0;launcher=0;swOpen=0;clipPanel=0;
     render_desktop();
     int slot=shotCount==0?0:(shotNewest==0?1:0);
     u32 *dst=(u32*)(slot?SHOT2:SHOT1);
@@ -527,13 +667,22 @@ static void handle_panel_click(int x,int y){
         int col=k%2,row=k/2;
         int tx=px+24+col*(tw+12),ty=py+52+row*(th+10);
         if(!hit(x,y,tx,ty,tw,th))continue;
-        if(k==0){theme^=1;wallpaper();push_notif("已切换壁纸主题");}
+        if(k==0){theme^=1;cfg.theme=(unsigned)theme;save_cfg();wallpaper();push_notif("已切换壁纸主题");}
         else if(k==1){cycle_mode();}
         else if(k==2){do_capture();return;}
         else if(k==3){if(shotCount>0){viewerSlot=shotNewest;viewer=1;panel=0;}}
-        else if(k==4){locked=1;panel=0;}
+        else if(k==4){locked=1;pinLen=0;pinErr=0;panel=0;}
         else if(k==5){powerMenu=1;panel=0;}
         refresh=1;return;
+    }
+    int ny=py+52+3*(th+10)+2;
+    if(notifCount && hit(x,y,px+pw-82,ny+6,68,26)){notifCount=0;refresh=1;return;}
+    for(int i=0;i<notifCount && i<3;i++){
+        int yy=ny+38+i*30;
+        if(hit(x,y,px+24,yy-3,pw-48,24)){
+            for(int j=i;j<notifCount-1;j++)notifs[j]=notifs[j+1];
+            notifCount--;refresh=1;return;
+        }
     }
 }
 static void handle_power_click(int x,int y){
@@ -544,7 +693,7 @@ static void handle_power_click(int x,int y){
         int col=k%2,row=k/2;
         int bx=px+32+col*(bw+12),by=py+102+row*(bh+12);
         if(!hit(x,y,bx,by,bw,bh))continue;
-        if(k==0){powerMenu=0;locked=1;}
+        if(k==0){powerMenu=0;locked=1;pinLen=0;pinErr=0;}
         else if(k==1){powerMenu=0;call(POWEROP,1);}
         else if(k==2){powerMenu=0;call(POWEROP,0);}
         else powerMenu=0;
@@ -578,12 +727,20 @@ void app(void){
     win[5]=(Window){(sw-SW)/2,85,SW,SH,0,0};
     win[6]=(Window){(sw-CW)/2,(sh-CH)/2,CW,CH,0,0};
     for(int i=0;i<5;i++)order[i]=order0[i];
-    focus=3;hover=-1;wallpaper();
+    focus=3;hover=-1;read_cfg();theme=cfg.theme?1:0;wallpaper();
+    lastInput=st.uptime;
     animKind[3]=ANIM_OPEN;anim[3]=st.uptime;
     unsigned old=0,sec=~0u;
     refresh=1;
     for(;;){
         call(QUERY,(u32)&st);
+        read_cfg();
+        if(theme!=(int)cfg.theme){theme=(int)cfg.theme;wallpaper();refresh=1;}
+        if(!locked && cfg.autoLock>0 && st.uptime-lastInput>=(u32)cfg.autoLock*100){
+            locked=1;pinLen=0;pinErr=0;panel=0;powerMenu=0;launcher=0;swOpen=0;viewer=0;refresh=1;
+        }
+        if(swOpen && st.uptime-swTime>90){swOpen=0;refresh=1;}
+        if(swOpen)refresh=1;
         if(st.uptime-lastClk>=100 || !clkOk){
             if(!call(CLOCK,(u32)&clk))clkOk=1;
             lastClk=st.uptime;
@@ -615,7 +772,7 @@ void app(void){
             }
         }
         unsigned req=call(REQUEST,0);
-        if(req && req<=6 && req!=4)open_window(req);
+        if(req && req<=6 && req!=4){launcher=0;open_window(req);}
         for(int i=1;i<=6;i++){
             if(i==4)continue;
             if(win[i].visible && win[i].seen!=st.proc[i].updates)refresh=1;
@@ -628,20 +785,44 @@ void app(void){
         if(m!=old && !refresh)cursor(0);
         mx=clamp(m&4095,0,sw-1);my=clamp((m>>12)&4095,0,sh-1);
         int clicked=(m&0x1000000) && !(old&0x1000000);
+        if(m!=old || clicked)lastInput=st.uptime;
         while((key=call(KEY,0))){
-            if(locked){locked=0;refresh=1;continue;}
+            lastInput=st.uptime;
+            if(locked){
+                if(cfg.pin){
+                    if(key>='0'&&key<='9'){if(pinLen<4){pinBuf[pinLen++]=(char)key;pinErr=0;}refresh=1;}
+                    else if(key==8){if(pinLen)pinLen--;refresh=1;}
+                    else if(key==10){
+                        if(pinLen==4){
+                            unsigned v=0;for(int i=0;i<4;i++)v=v*10+(unsigned)(pinBuf[i]-'0');
+                            if(v==cfg.pin){locked=0;pinLen=0;pinErr=0;}else{pinErr=1;pinLen=0;}
+                        }
+                        refresh=1;
+                    }
+                }else{locked=0;refresh=1;}
+                continue;
+            }
             if(viewer){
                 if(key==27||key==10)viewer=0;
                 refresh=1;continue;
             }
             if(powerMenu){if(key==27)powerMenu=0;refresh=1;continue;}
+            if(key==2){launcher=!launcher;panel=0;powerMenu=0;clipPanel=0;refresh=1;continue;}
+            if(clipPanel){if(key==27||key==10)clipPanel=0;refresh=1;continue;}
             if(panel){if(key==27)panel=0;refresh=1;continue;}
+            if(launcher){
+                if(key==27){launcher=0;refresh=1;}
+                else if(key=='v'||key=='V')open_clip_panel();
+                continue;
+            }
+            if(key==3){switch_next_window();continue;}
+            if(key==1){do_capture();refresh=1;continue;}
             if(key==9)open_window(next_focus(focus));
             else if(key==27 && focus)minimize_window(focus);
             else if(focus==2 || focus==3 || focus==5 || focus==6)call(POST,(focus<<28)|key);
         }
         if(locked){
-            if(clicked){locked=0;refresh=1;}
+            if(clicked && !cfg.pin){locked=0;refresh=1;}
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
             old=m;call(WAIT,0);
@@ -656,6 +837,51 @@ void app(void){
         }
         if(powerMenu){
             if(clicked)handle_power_click(mx,my);
+            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            old=m;call(WAIT,0);
+            continue;
+        }
+        if(clipPanel){
+            if(clicked){
+                int w=440,h=84+clipNum*50;if(h<160)h=160;
+                int x=(sw-w)/2,y=(sh-h)/2;
+                if(hit(mx,my,x,y,w,h)){
+                    for(int i=0;i<clipNum;i++){
+                        int yy=y+62+i*50;
+                        if(hit(mx,my,x+20,yy,w-40,42)){
+                            Clip cb={3,0,(unsigned)i,0,{0}};
+                            call(CLIP,(u32)&cb);
+                            break;
+                        }
+                    }
+                }
+                clipPanel=0;refresh=1;
+            }else if(old!=m){
+                int w=440,h=84+clipNum*50;if(h<160)h=160;
+                int x=(sw-w)/2,y=(sh-h)/2;
+                if(hit(mx,my,x,y,w,h)||hit(px,py,x,y,w,h))refresh=1;
+            }
+            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            old=m;call(WAIT,0);
+            continue;
+        }
+        if(launcher){
+            if(clicked){
+                int lx,ly;launcher_rect(&lx,&ly);
+                if(hit(mx,my,lx,ly,460,300)){
+                    int col=(mx-lx-26)/138,row=(my-ly-58)/112;
+                    if(col<0)col=0;
+                    if(row<0)row=0;
+                    int k=row*3+col;
+                    if(k<5)open_window(launcherApps[k]);
+                }
+                launcher=0;refresh=1;
+            }else if(old!=m){
+                int lx,ly;launcher_rect(&lx,&ly);
+                if(hit(mx,my,lx,ly,460,300)||hit(px,py,lx,ly,460,300))refresh=1;
+            }
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
             old=m;call(WAIT,0);
@@ -685,20 +911,24 @@ void app(void){
             if(diff){lift[i]+=clamp(diff,-2,2);refresh=1;}
         }
         if(focus && old!=m){
-            Window *p=win+focus;
-            if(p->visible && (hit(mx,my,p->x+p->w-92,p->y,92,46)||hit(px,py,p->x+p->w-92,p->y,92,46)))refresh=1;
+            if(title_btn(focus,mx,my)||title_btn(focus,px,py))refresh=1;
         }
         if(clicked){
             int ccx,pxx;topbar_buttons(&ccx,&pxx);
-            if(my<38 && mx>=pxx && mx<pxx+48){powerMenu=1;panel=0;refresh=1;}
-            else if(my<38 && mx>=ccx && mx<ccx+78){panel=!panel;refresh=1;}
+            if(my<38 && mx<130){launcher=1;panel=0;powerMenu=0;clipPanel=0;refresh=1;}
+            else if(my<38 && mx>=pxx && mx<pxx+48){powerMenu=1;panel=0;launcher=0;clipPanel=0;refresh=1;}
+            else if(my<38 && mx>=ccx && mx<ccx+78){panel=!panel;launcher=0;clipPanel=0;refresh=1;}
             else click();
         }
         if(!(m&0x1000000))drag=0;
         if(drag && old!=m && win[drag].visible){
             Window *p=win+drag;
-            int hi=sh-90-p->h-46;if(hi<39)hi=39;
-            p->x=clamp(mx-dx,0,sw-p->w);p->y=clamp(my-dy,39,hi);refresh=1;
+            if(mx<=4){snapSide[drag]=1;drag=0;refresh=1;}
+            else if(mx>=sw-5){snapSide[drag]=2;drag=0;refresh=1;}
+            else{
+                int hi=sh-90-p->h-46;if(hi<39)hi=39;
+                p->x=clamp(mx-dx,0,sw-p->w);p->y=clamp(my-dy,39,hi);refresh=1;
+            }
         }
         if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
         else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}

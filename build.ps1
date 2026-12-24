@@ -11,7 +11,7 @@ function Invoke-Compiler($tool, [string[]]$options) {
 }
 New-Item -ItemType Directory build -Force | Out-Null
 if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
-$flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
+$flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-Wno-unused-function','-c'
 function New-Binary($name,$sources,$link) {
     $objs = foreach($src in $sources){
         $obj="build/$([IO.Path]::GetFileNameWithoutExtension($src)).o"
@@ -44,31 +44,42 @@ New-PE Prism.exe user/desktop.c 0x4000000 app
 New-PE Memo.exe user/notes.c 0x4000000 app
 New-PE Atlas.exe user/files.c 0x4000000 app
 New-PE Pulse.exe user/taskmgr.c 0x4000000 app
+New-PE Settings.exe user/settings.c 0x4000000 app
+New-PE Tools.exe user/tools.c 0x4000000 app
 $atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $offset=4+2*[BitConverter]::ToInt32($atlas,0)
 [IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
-New-Binary kernel @('kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/panic.c') @('-T','kernel/layout.ld')
+New-Binary kernel @('kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/fs.c','kernel/panic.c') @('-T','kernel/layout.ld')
 
+# Disk 0: raw image whose first sectors hold the legacy boot area and whose
+# MBR at sector 0 points to the StatFS partition.
 $boot=[IO.File]::ReadAllBytes("$PWD\build\boot.bin")
 $payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")
 if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 262144) {throw 'Invalid image layout'}
-$image=[byte[]]::new(16MB)
+$image=[byte[]]::new(20MB)
 $boot.CopyTo($image,0)
 $payload.CopyTo($image,512)
-$dir=1024*512
-$lba=1025
-foreach ($name in 'Canvas.sys','Pointer.sys','Prism.exe','Memo.exe','Pulse.exe','Atlas.exe','Beacon.exe') {
-    $file=[IO.File]::ReadAllBytes("$PWD\build\system\$name")
-    if($file.Length -gt 768KB) {throw "Module too large: $name"}
-    [Text.Encoding]::ASCII.GetBytes($name).CopyTo($image,$dir)
-    [BitConverter]::GetBytes([int]$lba).CopyTo($image,$dir+24)
-    [BitConverter]::GetBytes([int]$file.Length).CopyTo($image,$dir+28)
-    $file.CopyTo($image,[int]($lba*512))
-    $dir+=32
-    $lba+=[int][math]::Ceiling($file.Length/512)
+$mods=@(
+    @("$PWD\build\system\Canvas.sys",'/System/Drivers/Canvas.sys'),
+    @("$PWD\build\system\Pointer.sys",'/System/Drivers/Pointer.sys'),
+    @("$PWD\build\system\Prism.exe",'/System/Apps/Prism.exe'),
+    @("$PWD\build\system\Memo.exe",'/System/Apps/Memo.exe'),
+    @("$PWD\build\system\Pulse.exe",'/System/Apps/Pulse.exe'),
+    @("$PWD\build\system\Atlas.exe",'/System/Apps/Atlas.exe'),
+    @("$PWD\build\system\Beacon.exe",'/System/Apps/Beacon.exe'),
+    @("$PWD\build\system\Settings.exe",'/System/Apps/Settings.exe'),
+    @("$PWD\build\system\Tools.exe",'/System/Apps/Tools.exe')
+)
+function Write-Volume($image,$offsetSectors,$mods){
+    $vol="$PWD\build\vol.img"
+    & node tools/mkfs.js $vol 19 @($mods | ForEach-Object { "$($_[0])=$($_[1])" })
+    if ($LASTEXITCODE) {throw "mkfs failed"}
+    $bytes=[IO.File]::ReadAllBytes($vol)
+    $off=$offsetSectors*512
+    [Array]::Copy($bytes,$off,$image,$off,$bytes.Length-$off)
+    [Array]::Copy($bytes,446,$image,446,16)
 }
-
-
+Write-Volume $image 1024 $mods
 [IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)
 Write-Host "Statky.img ready ($($payload.Length) bytes in boot payload)"
 New-Binary rom @('tools/rom.S') @('-Ttext=0xf0000')
@@ -78,18 +89,16 @@ $payload.CopyTo($rom,0)
 [IO.File]::WriteAllBytes("$PWD\build\test.rom",$rom)
 if ($TestHang) {
     # Only the test image gets a Pulse that stalls on its first launch.
-    $src=[IO.File]::ReadAllText("$PWD/user/taskmgr.c")
+    $src=[IO.File]::ReadAllText("$PWD\user\taskmgr.c")
     $src.Replace('void app(void){','void app(void){if(call(TIME,0)<300)for(;;)asm volatile("pause");') | Set-Content build/hang.c -Encoding UTF8
     New-PE Hang.exe build/hang.c 0x4000000 app
-    $data=[IO.File]::ReadAllBytes("$PWD/build/system/Hang.exe")
+    $data=[IO.File]::ReadAllBytes("$PWD\build\system\Hang.exe")
     Move-Item build/system/Hang.exe build/Hang.exe -Force
-    for ($pos=524288;$pos -lt $dir;$pos+=32) {
-        if ([Text.Encoding]::ASCII.GetString($image,$pos,9) -eq 'Pulse.exe') {
-            [BitConverter]::GetBytes([int]$lba).CopyTo($image,$pos+24)
-            [BitConverter]::GetBytes([int]$data.Length).CopyTo($image,$pos+28)
-            $data.CopyTo($image,[int]($lba*512))
-            [IO.File]::WriteAllBytes("$PWD/build/hang-test.img",$image)
-            break
-        }
-    }
+    $mods2=@()
+    foreach($m in $mods){ if($m[1] -eq '/System/Apps/Pulse.exe'){ $mods2+=,@("$PWD\build\Hang.exe",$m[1]) } else { $mods2+=,@($m[0],$m[1]) } }
+    $himage=[byte[]]::new(20MB)
+    $boot.CopyTo($himage,0)
+    $payload.CopyTo($himage,512)
+    Write-Volume $himage 1024 $mods2
+    [IO.File]::WriteAllBytes("$PWD\build\hang-test.img",$himage)
 }

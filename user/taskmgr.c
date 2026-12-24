@@ -1,7 +1,7 @@
 #include "ui.h"
 static Stats st;
 static u32 surface[TW*TH];
-static unsigned history[4][60],last,frames,reads,traffic,peak=10;
+static unsigned history[4][180],last,frames,reads,traffic,peak=10;
 static int view,metric,selected=-1;
 static unsigned confirm;
 static const int ids[]={0,4,1,3,2,5,6};
@@ -44,20 +44,20 @@ static void update(void){
     if(last && st.uptime-last<100)return;
     unsigned dt=st.uptime-last;
     if(!dt)return;
-    for(int k=0;k<4;k++)for(int j=0;j<59;j++)history[k][j]=history[k][j+1];
+    for(int k=0;k<4;k++)for(int j=0;j<179;j++)history[k][j]=history[k][j+1];
     unsigned mem=0;
     for(int i=0;i<7;i++)if(st.proc[i].alive)mem+=st.proc[i].privateKB;
-    history[0][59]=st.cpu;
-    history[1][59]=(mem+512)/1024;
-    history[2][59]=(st.frames-frames)*100/dt;
-    history[3][59]=(st.sectors-reads)*50/dt;
-    if(!last)history[2][59]=history[3][59]=0;
+    history[0][179]=st.cpu;
+    history[1][179]=(mem+512)/1024;
+    history[2][179]=(st.frames-frames)*100/dt;
+    history[3][179]=(st.sectors-reads)*50/dt;
+    if(!last)history[2][179]=history[3][179]=0;
     frames=st.frames;reads=st.sectors;last=st.uptime;
     traffic=st.blits;
 }
 static void chart(int x,int y,int w,int h,int k,int large){
     unsigned high=k==0?100:k==1?64:k==2?60:1;
-    for(int j=0;j<60;j++)if(history[k][j]>high)high=history[k][j];
+    for(int j=0;j<180;j++)if(history[k][j]>high)high=history[k][j];
     if(large){
         peak=high;
         for(int j=0;j<=5;j++)box(x,y+j*h/5,w,1,0,LINE);
@@ -65,8 +65,8 @@ static void chart(int x,int y,int w,int h,int k,int large){
     }
     int prev=h;
     for(int i=0;i<w;i++){
-        unsigned a=i*59/(w-1),b=(i*59)%(w-1);
-        unsigned value=history[k][a]*(w-1-b)+history[k][a+(a<59)]*b;
+        unsigned a=i*179/(w-1),b=(i*179)%(w-1);
+        unsigned value=history[k][a]*(w-1-b)+history[k][a+(a<179)]*b;
         int v=h-(int)(value*(h-2)/((w-1)*high));
         for(int j=v+1;j<=h;j++)blend(x+i,y+j,colors[k],large?38-(j-v)*24/h:38);
         if(i){line(x+i-1,y+prev,x+i,y+v,colors[k]);if(large)line(x+i-1,y+prev-1,x+i,y+v-1,colors[k]);}
@@ -81,7 +81,7 @@ static void performance(void){
         if(metric==k){box(12,y,189,74,10,0xeef3ff);box(12,y+22,3,30,1,BLUE);}
         chart(26,y+18,62,36,k,0);
         label(100,y+12,names[k],INK,1);
-        number(100,y+39,history[k][59],units[k],DIM,0);
+        number(100,y+39,history[k][179],units[k],DIM,0);
     }
     label(26,423,"Statky OS  0.4",DIM,0);
     int k=metric;
@@ -92,12 +92,12 @@ static void performance(void){
     label(245,130,what[k],DIM,0);
     chart(246,162,565,158,k,1);
     number(743,130,peak,units[k],DIM,0);
-    label(244,327,"60 秒",DIM,0);label(800,327,"0",DIM,0);
+    label(244,327,"180 秒",DIM,0);label(794,327,"0",DIM,0);
     const char *a[]={"使用率","私有映射","刷新速率","当前读取"};
     const char *b[]={"进程","虚拟机内存","累计提交","累计读取"};
     const char *c[]={"运行时间","共享窗口缓冲区","像素传输总量","磁盘容量"};
     label(245,370,a[k],DIM,0);label(428,370,b[k],DIM,0);label(611,370,c[k],DIM,0);
-    number(245,397,history[k][59],units[k],INK,2);
+    number(245,397,history[k][179],units[k],INK,2);
     if(k==0){
         number(428,397,st.proc[0].alive+st.proc[1].alive+st.proc[2].alive+st.proc[3].alive+st.proc[4].alive+st.proc[5].alive+st.proc[6].alive,"",INK,2);
         unsigned t=st.uptime/100;
@@ -141,6 +141,18 @@ static void processes(void){
         int end=label(66,370,files[selected],INK,1);
         const char *roles[]={"桌面合成与输入","活动监视器","临时便笺","文件管理器","故障监测与自动恢复","系统设置与分辨率","计算器与时钟"};
         label(end+20,372,roles[selected],DIM,0);
+        char cb[64];int cn=put(cb,0,"权限: ");
+        unsigned cp=st.proc[selected].caps;
+        if(cp&1u)cn=put(cb,cn,"显示 ");
+        if(cp&2u)cn=put(cb,cn,"输入 ");
+        if(cp&4u)cn=put(cb,cn,"窗口 ");
+        if(cp&8u)cn=put(cb,cn,"管理 ");
+        if(cp&16u)cn=put(cb,cn,"文件 ");
+        if(cp&32u)cn=put(cb,cn,"监控 ");
+        if(cp&64u)cn=put(cb,cn,"模式 ");
+        if(cp&128u)cn=put(cb,cn,"电源 ");
+        if(cn==7)cn=put(cb,cn,"无");
+        label(390,372,cb,BLUE,0);
     }
     number(label(28,423,"内核空闲  ",DIM,0),423,st.idleCPU,"%",INK,0);
     number(label(220,423,"空闲唤醒  ",DIM,0),423,st.idleRuns,"",INK,0);

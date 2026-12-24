@@ -85,20 +85,30 @@ function sample(id,x,y){
   return c;
  }
  if(id===8){
-  let c=grad(0xa9bcff,0x5450d8,(y+x*0.35)/58);
-  for(const [yy,kx] of [[13,18],[24,32],[35,19]]){
-   if(rr(8,yy,32,4,2))c=0xeef3ff;
-   if((x-kx)**2+(y-yy)**2<=42)c=0xffffff;
-   if((x-kx)**2+(y-yy)**2<=15)c=0x4c7be6;
+  let c=grad(0xd3e0ff,0x5f63f2,(y+x*0.35)/58);
+  const rows=[[13,17,0x77e9ff,0x1fa8e8],[24,33,0xffd27a,0xf0832f],[35,20,0xff9dbb,0xd94f88]];
+  for(const [yy,kx,tone,base] of rows){
+   if(rr(8,yy+1,32,5,2.5))c=0x4a57d4;
+   if(rr(8,yy,32,4,2))c=0xf7f9ff;
+   if(rr(8,yy,Math.max(1,kx-8),4,2))c=tone;
+   if((x-kx)**2+(y-yy)**2<=72)c=0x3d49bd;
+   if((x-kx)**2+(y-yy)**2<=49)c=0xffffff;
+   if((x-kx)**2+(y-yy)**2<=30)c=grad(tone,base,((x-kx)+(y-yy)+9)/18);
+   if((x-kx+2)**2+(y-yy+2)**2<=7)c=0xffffff;
   }
   return c;
  }
  if(id===9){
-  let c=grad(0xbef3ea,0x1f9d97,(y+x*0.3)/58);
-  if(rr(8,5,32,12,3))c=0x16323f;
-  if(rr(11,9,22,4,1))c=0x7ef7e4;
-  for(const yy of [23,32,41])for(const xx of [10,20,30]){
-   if(rr(xx,yy,9,6,2))c=yy===23?0xffffff:0xd7fff8;
+  let c=grad(0xffe6c4,0xffb45f,(y+x*0.25)/58);
+  if(rr(10,6,26,40,6))c=0xd58a44;
+  if(rr(11,5,26,39,6))c=grad(0xffffff,0xe8eef9,(y-5)/39);
+  if(rr(11,5,26,3,1.5))c=0xffffff;
+  if(rr(14,9,20,11,3))c=0x16324a;
+  if(rr(16,11,9,2,1)||rr(16,15,13,2,1))c=0x7ef7e4;
+  for(let r=0;r<3;r++)for(let q=0;q<3;q++){
+   let bx=14+q*7, by=23+r*7;
+   if(rr(bx,by+1,5,5,1.5))c=0xd3dceb;
+   if(rr(bx,by,5,5,1.5))c=(q===2)?grad(0xffc572,0xf4842e,(y-by)/5):(r===2&&q===0)?grad(0xc6ecff,0x5aabea,(y-by)/5):0xf9fbff;
   }
   return c;
  }

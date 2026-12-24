@@ -4,7 +4,7 @@ static Input *self;
 static unsigned sw=WIDTH, sh=HEIGHT;
 static int x=WIDTH/2,y=HEIGHT/2,buttons,shift;
 static u8 keys[64],head,tail;
-static int absolute,last;
+static int absolute,last,alt,ctrl;
 static void ready(void){
     for(int n=100000;n && (inb(0x64)&2);n--);
 }
@@ -33,8 +33,26 @@ static unsigned relative(void){return x|(y<<12)|(buttons<<24);}
 static void keyboard(u8 b){
     static const char map[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
+    if((b&127)==0x38){alt=!(b&128);return;}
+    if((b&127)==0x1d){ctrl=!(b&128);return;}
+    if((b&127)==0x58){
+        if(!(b&128) && ((tail+1)&63)!=head){keys[tail]=1;tail=(tail+1)&63;}
+        return;
+    }
+    if((b&127)==0x5b){
+        if(!(b&128) && ((tail+1)&63)!=head){keys[tail]=2;tail=(tail+1)&63;}
+        return;
+    }
     if(b>=sizeof map || !map[b])return;
     char c=map[b];
+    if(c=='\t' && alt){
+        if(((tail+1)&63)!=head){keys[tail]=3;tail=(tail+1)&63;}
+        return;
+    }
+    if(ctrl && (c=='c' || c=='v' || c=='x')){
+        if(((tail+1)&63)!=head){keys[tail]=c=='c'?4:c=='v'?5:6;tail=(tail+1)&63;}
+        return;
+    }
     if(shift && c>='a' && c<='z') c-=32;
     if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
 }
