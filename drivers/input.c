@@ -1,5 +1,7 @@
 #include "../kernel/drivers.h"
 #include "io.h"
+static Input *self;
+static unsigned sw=WIDTH, sh=HEIGHT;
 static int x=WIDTH/2,y=HEIGHT/2,buttons,shift;
 static u8 keys[64],head,tail;
 static int absolute,last;
@@ -14,6 +16,7 @@ static void command(u8 v){ ready();outb(0x64,v); }
 static void data(u8 v){ ready();outb(0x60,v); }
 static void mouse(u8 b){
     static u8 p[3],n;
+    if(self){sw=self->width?self->width:WIDTH;sh=self->height?self->height:HEIGHT;}
     if(!n && !(b&8)) return;
     p[n++]=b;
     if(n!=3)return;
@@ -23,8 +26,8 @@ static void mouse(u8 b){
     y-=p[2]-((p[0]&32)?256:0);
     if(x<0)x=0;
     if(y<0)y=0;
-    if(x>=WIDTH)x=WIDTH-1;
-    if(y>=HEIGHT)y=HEIGHT-1;
+    if(x>=(int)sw)x=sw-1;
+    if(y>=(int)sh)y=sh-1;
 }
 static unsigned relative(void){return x|(y<<12)|(buttons<<24);}
 static void keyboard(u8 b){
@@ -56,19 +59,21 @@ static Packet vm(u32 cmd,u32 arg){
     return p;
 }
 static unsigned pointer(void){
+    if(self){sw=self->width?self->width:WIDTH;sh=self->height?self->height:HEIGHT;}
     if(!absolute)return relative();
     for(int i=0;i<64;i++){
         unsigned n=vm(40,0).ax;
         if(n>=0xffff0000 || (n&65535)<4)break;
         Packet p=vm(39,4);
-        x=(p.bx&65535)*WIDTH/65536;
-        y=(p.cx&65535)*HEIGHT/65536;
+        x=(p.bx&65535)*sw/65536;
+        y=(p.cx&65535)*sh/65536;
         buttons=((p.ax&32)?1:0)|((p.ax&16)?2:0);
         if((int)(p.ax&32)!=last){last=p.ax&32;break;}
     }
     return relative();
 }
 int DriverEntry(Input *d){
+    self=d;
     command(0xad); command(0xa7);
     for(int i=0;i<32 && (inb(0x64)&1);i++)inb(0x60);
     command(0x60);data(0x47);command(0xae);command(0xa8);
@@ -80,4 +85,3 @@ int DriverEntry(Input *d){
     d->absolute=absolute;d->irq=interrupt;d->pointer=pointer;d->key=key;
     return 1;
 }
-
