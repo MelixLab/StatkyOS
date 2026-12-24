@@ -53,36 +53,6 @@ static void line(int x,int y,int a,int b,u32 c){
         else{blend(u>>8,v>>8,c,256-(u&255));blend((u>>8)+1,v>>8,c,u&255);}
     }
 }
-static void stroke(int x1,int y1,int x2,int y2,u32 c,int w){
-    for(int o=0;o<w;o++)line(x1+o,y1,x2+o,y2,c);
-}
-static int isqrt(int v){int s=0;while((s+1)*(s+1)<=v)s++;return s;}
-// Vector navigation glyphs: chevrons, up arrow and refresh ring.
-static void nav_icon(int x,int y,int id,u32 c){
-    int w=2;
-    if(id==0||id==1){
-        int a=x+1,b=x+15,mx=x+(id?9:7);
-        if(id==1){int t=a;a=b;b=t;}
-        stroke(a,y+1,mx,y+8,c,w);
-        stroke(mx,y+8,a,y+15,c,w);
-    }else if(id==2){
-        int cx=x+8;
-        stroke(cx,y+2,cx,y+14,c,w);
-        stroke(cx,y+2,cx-6,y+8,c,w);
-        stroke(cx,y+2,cx+6,y+8,c,w);
-    }else{
-        int r=7,cx=x+8,cy=y+8;
-        for(int dx=-r;dx<=r;dx++){
-            int dy=isqrt(r*r-dx*dx);
-            if(!(dx>=2 && dy<r))for(int k=0;k<w;k++)blend(cx+dx+k,cy-dy,c,256);
-            blend(cx+dx,cy+dy,c,256);
-            blend(cx+dx,cy+dy+1,c,256);
-        }
-        // Arrowhead at the open upper-right end of the ring.
-        stroke(cx+1,cy-4,cx+1,cy-9,c,w);
-        stroke(cx+1,cy-9,cx+5,cy-7,c,w);
-    }
-}
 static int glyph(const char **s){
     const u8 *p=(const u8*)*s;int k=*p++;
     if(k>=224){k=((k&15)<<12)|((p[0]&63)<<6)|(p[1]&63);p+=2;}
@@ -122,8 +92,8 @@ extern const u32 icons[];
 static void icon(int x,int y,int id,int w){
     const int sizes[]={48,36,24,20};
     int off=0;
-    for(int i=0;i<4 && sizes[i]!=w;i++)off+=8*sizes[i]*sizes[i];
-    if(off>=8*(2304+1296+576+400) || id<0 || id>=8)return;
+    for(int i=0;i<4 && sizes[i]!=w;i++)off+=10*sizes[i]*sizes[i];
+    if(off>=10*(2304+1296+576+400) || id<0 || id>=10)return;
     const u32 *s=icons+off+id*w*w;
     for(int j=0;j<w;j++)for(int i=0;i<w;i++){
         u32 p=*s++;if(p>>24)blend(x+i,y+j,p&0xffffff,(p>>24)+1);

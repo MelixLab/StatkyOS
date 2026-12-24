@@ -2,8 +2,9 @@
 #include "../drivers/io.h"
 extern const u8 emergency[];
 static volatile u32 *screen;
+static unsigned vw=WIDTH,vh=HEIGHT;
 static void print(int x,int y,const char *s,int scale){
-    while(*s && x+18*scale<WIDTH){
+    while(*s && x+18*scale<(int)vw){
         unsigned c=(u8)*s++;
         if(c<32 || c>126)c='?';
         const u8 *p=emergency+(c-32)*199;
@@ -14,7 +15,8 @@ static void print(int x,int y,const char *s,int scale){
             if(!a)continue;
             u32 color=((22+a*15)<<16)|((60+a*13)<<8)|(130+a*8);
             for(int b=0;b<scale;b++)for(int d=0;d<scale;d++)
-                screen[(y+j*scale+b)*WIDTH+x+i*scale+d]=color;
+                if((unsigned)(y+j*scale+b)<vh && (unsigned)(x+i*scale+d)<vw)
+                    screen[(y+j*scale+b)*vw+x+i*scale+d]=color;
         }
         x+=advance*scale;
     }
@@ -29,8 +31,9 @@ void fatal(const char *reason,unsigned v,unsigned error,unsigned ip,unsigned add
     asm volatile("cli; cld");
     logline("STATKY STOP");logline(reason);
     screen=(volatile u32*)video.base;
+    vw=video.width?video.width:WIDTH;vh=video.height?video.height:HEIGHT;
     if(screen){
-        for(int j=0;j<WIDTH*HEIGHT;j++)screen[j]=0x163c82;
+        for(unsigned j=0;j<vw*vh;j++)screen[j]=0x163c82;
         print(100,64,"Statky OS",4);
         print(104,177,reason,2);
         print(104,226,"The system stopped to protect your data.",2);

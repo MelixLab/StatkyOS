@@ -60,16 +60,16 @@ function sample(id,x,y){
   }
   return c;
  }
-  if(id===7){
-   let c=0;
-   if(rr(2,7,44,35,7))c=grad(0xb5c6d8,0x596d8b,y/45);
-   if(rr(2,6,44,28,6))c=grad(0xf4fbff,0xb7cfe9,(x+y)/78);
-   if(rr(8,36,17,2,1))c=0xe2ecff;
-   if(rr(36,35,5,4,2))c=0x56ffbe;
-   if(rr(18,12,12,12,5))c=0x92afce;
-   if(rr(21,15,6,6,3))c=0xe6f3ff;
-   return c;
-  }
+ if(id===7){
+  let c=0;
+  if(rr(2,7,44,35,7))c=grad(0xb5c6d8,0x596d8b,y/45);
+  if(rr(2,6,44,28,6))c=grad(0xf4fbff,0xb7cfe9,(x+y)/78);
+  if(rr(8,36,17,2,1))c=0xe2ecff;
+  if(rr(36,35,5,4,2))c=0x56ffbe;
+  if(rr(18,12,12,12,5))c=0x92afce;
+  if(rr(21,15,6,6,3))c=0xe6f3ff;
+  return c;
+ }
  if(id===4){
   let c=grad(0x7a81ff,0xffbd97,y/36);
   if((x-32)**2+(y-15)**2<28)c=0xfff2c7;
@@ -84,13 +84,31 @@ function sample(id,x,y){
   if(rr(15,15,17,3,1)||rr(15,22,17,3,1)||rr(15,29,11,3,1))c=0x698ced;
   return c;
  }
+ if(id===8){
+  let c=grad(0xa9bcff,0x5450d8,(y+x*0.35)/58);
+  for(const [yy,kx] of [[13,18],[24,32],[35,19]]){
+   if(rr(8,yy,32,4,2))c=0xeef3ff;
+   if((x-kx)**2+(y-yy)**2<=42)c=0xffffff;
+   if((x-kx)**2+(y-yy)**2<=15)c=0x4c7be6;
+  }
+  return c;
+ }
+ if(id===9){
+  let c=grad(0xbef3ea,0x1f9d97,(y+x*0.3)/58);
+  if(rr(8,5,32,12,3))c=0x16323f;
+  if(rr(11,9,22,4,1))c=0x7ef7e4;
+  for(const yy of [23,32,41])for(const xx of [10,20,30]){
+   if(rr(xx,yy,9,6,2))c=yy===23?0xffffff:0xd7fff8;
+  }
+  return c;
+ }
  let c=grad(0x8195b7,0x3a506e,y/48);
  if(rr(12,12,24,24,5))c=0xe5f1ff;
  if(rr(16,16,16,16,3))c=0x5d7192;
  for(let k=16;k<=32;k+=8)if(rr(k-1,7,2,34,1)&& (y<12||y>36)||rr(7,k-1,34,2,1)&&(x<12||x>36))c=0xe5f1ff;
  return c;
 }
-for(const size of [48,36,24,20])for(let id=0;id<8;id++){
+for(const size of [48,36,24,20])for(let id=0;id<10;id++){
  for(let y=0;y<size;y++)for(let x=0;x<size;x++){
   let r=0,g=0,b=0,n=0;
   for(let j=0;j<6;j++)for(let i=0;i<6;i++){
