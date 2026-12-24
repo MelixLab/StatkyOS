@@ -49,38 +49,36 @@ $offset=4+2*[BitConverter]::ToInt32($atlas,0)
 [IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
 New-Binary kernel @('kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/fs.c','kernel/panic.c') @('-T','kernel/layout.ld')
 
+# Disk 0: raw image whose first track (LBA 0..1023) is the legacy boot area and
+# whose MBR at sector 0 points to the StatFS partition at LBA 1024.
 $boot=[IO.File]::ReadAllBytes("$PWD\build\boot.bin")
 $payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")
 if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 262144) {throw 'Invalid image layout'}
-$image=[byte[]]::new(16MB)
+$image=[byte[]]::new(20MB)
 $boot.CopyTo($image,0)
 $payload.CopyTo($image,512)
-$dir=1024*512
-$lba=1027
-$modules=@(
-    @('System/Drivers/Canvas.sys','Canvas.sys'),
-    @('System/Drivers/Pointer.sys','Pointer.sys'),
-    @('System/Apps/Prism.exe','Prism.exe'),
-    @('System/Apps/Memo.exe','Memo.exe'),
-    @('System/Apps/Pulse.exe','Pulse.exe'),
-    @('System/Apps/Atlas.exe','Atlas.exe'),
-    @('System/Apps/Beacon.exe','Beacon.exe')
+$mods=@(
+    @("$PWD\build\system\Canvas.sys",'/System/Drivers/Canvas.sys'),
+    @("$PWD\build\system\Pointer.sys",'/System/Drivers/Pointer.sys'),
+    @("$PWD\build\system\Prism.exe",'/System/Apps/Prism.exe'),
+    @("$PWD\build\system\Memo.exe",'/System/Apps/Memo.exe'),
+    @("$PWD\build\system\Pulse.exe",'/System/Apps/Pulse.exe'),
+    @("$PWD\build\system\Atlas.exe",'/System/Apps/Atlas.exe'),
+    @("$PWD\build\system\Beacon.exe",'/System/Apps/Beacon.exe')
 )
-foreach ($m in $modules) {
-    $path=$m[0]; $name=$m[1]
-    $file=[IO.File]::ReadAllBytes("$PWD\build\system\$name")
-    if($file.Length -gt 768KB) {throw "Module too large: $name"}
-    [Text.Encoding]::ASCII.GetBytes($path).CopyTo($image,$dir)
-    [BitConverter]::GetBytes([int]$lba).CopyTo($image,$dir+56)
-    [BitConverter]::GetBytes([int]$file.Length).CopyTo($image,$dir+60)
-    $file.CopyTo($image,[int]($lba*512))
-    $dir+=64
-    $lba+=[int][math]::Ceiling($file.Length/512)
+function Write-Volume($image,$offsetSectors,$mods){
+    $vol="$PWD\build\vol.img"
+    & node tools/mkfs.js $vol 19 --mbr=1024 @($mods | ForEach-Object { "$($_[0])=$($_[1])" })
+    if ($LASTEXITCODE) {throw "mkfs failed"}
+    $bytes=[IO.File]::ReadAllBytes($vol)
+    $off=$offsetSectors*512
+    [Array]::Copy($bytes,$off,$image,$off,$bytes.Length-$off)
+    [Array]::Copy($bytes,446,$image,446,16)
 }
-
-
+Write-Volume $image 1024 $mods
 [IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)
 Write-Host "Statky.img ready ($($payload.Length) bytes in boot payload)"
+if (!(Test-Path Documents.img)) { & node tools/mkfs.js "$PWD\Documents.img" 1 --mbr=2048; Write-Host "Documents.img formatted (StatFS)" }
 New-Binary rom @('tools/rom.S') @('-Ttext=0xf0000')
 $rom=[byte[]]::new(512KB)
 $payload.CopyTo($rom,0)
@@ -88,18 +86,16 @@ $payload.CopyTo($rom,0)
 [IO.File]::WriteAllBytes("$PWD\build\test.rom",$rom)
 if ($TestHang) {
     # Only the test image gets a Pulse that stalls on its first launch.
-    $src=[IO.File]::ReadAllText("$PWD/user/taskmgr.c")
+    $src=[IO.File]::ReadAllText("$PWD\user\taskmgr.c")
     $src.Replace('void app(void){','void app(void){if(call(TIME,0)<300)for(;;)asm volatile("pause");') | Set-Content build/hang.c -Encoding UTF8
     New-PE Hang.exe build/hang.c 0x4000000 app
     $data=[IO.File]::ReadAllBytes("$PWD/build/system/Hang.exe")
     Move-Item build/system/Hang.exe build/Hang.exe -Force
-    for ($pos=524288;$pos -lt $dir+1024;$pos+=64) {
-        if ([Text.Encoding]::ASCII.GetString($image,$pos,20) -eq 'System/Apps/Pulse.exe') {
-            [BitConverter]::GetBytes([int]$lba).CopyTo($image,$pos+56)
-            [BitConverter]::GetBytes([int]$data.Length).CopyTo($image,$pos+60)
-            $data.CopyTo($image,[int]($lba*512))
-            [IO.File]::WriteAllBytes("$PWD/build/hang-test.img",$image)
-            break
-        }
-    }
+    $mods2=@()
+    foreach($m in $mods){ if($m[1] -eq '/System/Apps/Pulse.exe'){ $mods2+=,@("$PWD\build\Hang.exe",$m[1]) } else { $mods2+=,@($m[0],$m[1]) } }
+    $himage=[byte[]]::new(20MB)
+    $boot.CopyTo($himage,0)
+    $payload.CopyTo($himage,512)
+    Write-Volume $himage 1024 $mods2
+    [IO.File]::WriteAllBytes("$PWD\build\hang-test.img",$himage)
 }
