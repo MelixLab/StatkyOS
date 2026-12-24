@@ -1,0 +1,12 @@
+build/
+*.zip
+qemu/
+Documents.img
+*.lnk
+*.vmx
+*.vmdk
+*.img
+*.log
+.env
+.env.*
+.veyra-worker/

@@ -1,0 +1,105 @@
+param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang)
+$ErrorActionPreference='Stop'
+Set-Location $PSScriptRoot
+if (!$Bin) {
+    $Bin = Get-ChildItem 'D:\Android\Sdk\ndk\*\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe' -ErrorAction Ignore | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty DirectoryName
+    if (!$Bin) { $Bin = Split-Path (Get-Command clang.exe).Source }
+}
+function Invoke-Compiler($tool, [string[]]$options) {
+    & "$Bin\$tool.exe" @options
+    if ($LASTEXITCODE) { throw "$tool failed" }
+}
+New-Item -ItemType Directory build -Force | Out-Null
+if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+$flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
+function New-Binary($name,$sources,$link) {
+    $objs = foreach($src in $sources){
+        $obj="build/$([IO.Path]::GetFileNameWithoutExtension($src)).o"
+        $extra=@()
+        if($src -like 'user/*'){$extra=@('-DUSER')}
+        Invoke-Compiler clang ($flags+$extra+@($src,'-o',$obj))
+        $obj
+    }
+    Invoke-Compiler ld.lld (@('-m','elf_i386','--build-id=none','-o',"build/$name.elf")+$link+@($objs))
+    Invoke-Compiler llvm-objcopy @('-O','binary',"build/$name.elf","build/$name.bin")
+}
+New-Binary boot @('boot/start.S') @('-Ttext=0x7c00')
+function New-PE($name,$src,$base,$entry) {
+    $out="build/system/$name"
+    $opt=@('--target=i686-pc-windows-msvc','-march=i586','-mno-sse','-mno-mmx','-Os','-ffreestanding','-fno-stack-protector','-Wall','-Wextra','-Werror','-Wno-unused-function','-Iuser','-c')
+    $extra=@()
+    if($entry -eq 'app') { $opt+='-DUSER'; if($name -ne 'Beacon.exe'){$extra+='build/font.obj'} }
+    else { $extra+='/driver' }
+    Invoke-Compiler clang ($opt+@($src,'-o',"build/$name.obj"))
+    Invoke-Compiler ld.lld (@('-flavor','link','/machine:x86','/nodefaultlib','/fixed','/subsystem:native','/safeseh:no','/timestamp:0',"/entry:$entry","/base:$base","/out:$out","build/$name.obj")+$extra)
+}
+New-Item -ItemType Directory build/system -Force | Out-Null
+& node tools/icons.js
+if ($LASTEXITCODE) {throw "Icon build failed"}
+Invoke-Compiler clang @('--target=i686-pc-windows-msvc','-c','user/font.S','-o','build/font.obj')
+New-PE Canvas.sys drivers/display.c 0x200000 DriverEntry
+New-PE Pointer.sys drivers/input.c 0x240000 DriverEntry
+New-PE Beacon.exe user/beacon.c 0x4000000 app
+New-PE Prism.exe user/desktop.c 0x4000000 app
+New-PE Memo.exe user/notes.c 0x4000000 app
+New-PE Atlas.exe user/files.c 0x4000000 app
+New-PE Pulse.exe user/taskmgr.c 0x4000000 app
+$atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
+$offset=4+2*[BitConverter]::ToInt32($atlas,0)
+[IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
+New-Binary kernel @('kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/panic.c') @('-T','kernel/layout.ld')
+
+$boot=[IO.File]::ReadAllBytes("$PWD\build\boot.bin")
+$payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")
+if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 262144) {throw 'Invalid image layout'}
+$image=[byte[]]::new(16MB)
+$boot.CopyTo($image,0)
+$payload.CopyTo($image,512)
+$dir=1024*512
+$lba=1027
+$modules=@(
+    @('System/Drivers/Canvas.sys','Canvas.sys'),
+    @('System/Drivers/Pointer.sys','Pointer.sys'),
+    @('System/Apps/Prism.exe','Prism.exe'),
+    @('System/Apps/Memo.exe','Memo.exe'),
+    @('System/Apps/Pulse.exe','Pulse.exe'),
+    @('System/Apps/Atlas.exe','Atlas.exe'),
+    @('System/Apps/Beacon.exe','Beacon.exe')
+)
+foreach ($m in $modules) {
+    $path=$m[0]; $name=$m[1]
+    $file=[IO.File]::ReadAllBytes("$PWD\build\system\$name")
+    if($file.Length -gt 768KB) {throw "Module too large: $name"}
+    [Text.Encoding]::ASCII.GetBytes($path).CopyTo($image,$dir)
+    [BitConverter]::GetBytes([int]$lba).CopyTo($image,$dir+56)
+    [BitConverter]::GetBytes([int]$file.Length).CopyTo($image,$dir+60)
+    $file.CopyTo($image,[int]($lba*512))
+    $dir+=64
+    $lba+=[int][math]::Ceiling($file.Length/512)
+}
+
+
+[IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)
+Write-Host "Statky.img ready ($($payload.Length) bytes in boot payload)"
+New-Binary rom @('tools/rom.S') @('-Ttext=0xf0000')
+$rom=[byte[]]::new(512KB)
+$payload.CopyTo($rom,0)
+[IO.File]::ReadAllBytes("$PWD\build\rom.bin").CopyTo($rom,448KB)
+[IO.File]::WriteAllBytes("$PWD\build\test.rom",$rom)
+if ($TestHang) {
+    # Only the test image gets a Pulse that stalls on its first launch.
+    $src=[IO.File]::ReadAllText("$PWD/user/taskmgr.c")
+    $src.Replace('void app(void){','void app(void){if(call(TIME,0)<300)for(;;)asm volatile("pause");') | Set-Content build/hang.c -Encoding UTF8
+    New-PE Hang.exe build/hang.c 0x4000000 app
+    $data=[IO.File]::ReadAllBytes("$PWD/build/system/Hang.exe")
+    Move-Item build/system/Hang.exe build/Hang.exe -Force
+    for ($pos=524288;$pos -lt $dir+1024;$pos+=64) {
+        if ([Text.Encoding]::ASCII.GetString($image,$pos,20) -eq 'System/Apps/Pulse.exe') {
+            [BitConverter]::GetBytes([int]$lba).CopyTo($image,$pos+56)
+            [BitConverter]::GetBytes([int]$data.Length).CopyTo($image,$pos+60)
+            $data.CopyTo($image,[int]($lba*512))
+            [IO.File]::WriteAllBytes("$PWD/build/hang-test.img",$image)
+            break
+        }
+    }
+}

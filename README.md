@@ -1,0 +1,34 @@
+# Statky OS 0.4
+
+在 Windows 项目目录双击 Start-Statky.cmd。默认使用项目内 qemu 目录中的支持 GTK 显示的标准 QEMU，亦可通过 run.ps1 -Qemu 指定完整路径。虚拟机配置为 64 MiB、单核 x86、BIOS、IDE、Standard VGA、vmport 绝对指针，无网络。请在关闭虚拟机后再重编译。
+
+## 桌面
+
+- Atlas.exe 是启动时显示的文件管理器。应用和驱动列表直接读取系统盘目录。单击列表项检查文件大小和起始扇区，点击“打开”切换到对应的已运行应用。
+- “此电脑”列出只读系统盘 C: 和个人盘 D:。两者均为 QEMU 虚拟盘，不访问宿主盘符。支持前进、后退、上一级、刷新、当前目录搜索、按名称排序和分页。
+- D: 使用 Documents.img，最多 128 个文件和文件夹，目录最多 12 层。可新建、重命名、删除空目录、复制或剪切文档。新建文档时输入文件名，回车切换到正文，再点击保存。文件名限 23 个 ASCII 字符，正文限 240 个可打印 ASCII 字符。备份时先关机，再复制 Documents.img。
+- Pulse.exe 提供性能、进程和系统信息。CPU 时间来自虚拟时钟采样。私有内存是映射容量，显示合成统计软件提交和像素传输。在进程页单击任意一行可结束对应进程，确认框显示具体进程名和影响。便笺和文件管理器还可暂停或恢复。点击已结束的应用对应的底部图标可重新启动。
+- Memo.exe 为临时便笺，结束进程会丢失内容。长期保存文字请使用 Atlas。
+- Prism.exe 负责窗口合成、叠放、圆角、动效和输入分发。Tab 切换窗口，Esc 隐藏窗口。标题栏减号和关闭按钮均隐藏窗口，进程仍驻留。底部从左到右为文件、活动监视器、便笺、切换壁纸。
+
+## 故障处理
+
+进程页中 Prism 和 Beacon 是有独立地址空间的系统服务。内核空闲统计在下方显示。驱动在内核态执行，没有独立 PID。
+手动结束 Beacon 后，系统可以继续运行，进程页可重新启动 Beacon。结束 Prism 会中断显示和输入，运行中的 Beacon 会尝试重启它。若桌面服务持续缺失超过约 4 秒，内核会报告 DESKTOP SERVICE UNAVAILABLE（0x44534B01）。暂停不适用于监视器自身和系统服务。
+
+Beacon 每 250 毫秒检查桌面和监视器心跳，以及有待处理输入的便笺和文件管理器。超过约 3.5 秒无响应或出现用户态异常时尝试重启进程，未保存内容可能丢失。连续恢复次数受限。内核异常、不可屏蔽中断、守护服务失效等会触发停机。显示初始化后可见蓝色诊断页，按 R 重启，串口日志在 build/statky-04.log。若时钟中断或整个虚拟机停止工作，软件监测无法保证生效。
+
+## 构建与测试
+
+使用 Windows PowerShell、Node.js 22.2+、Noto Sans SC 以及含 clang、ld.lld、llvm-objcopy 的 LLVM。build.ps1 默认识别本机 Android NDK，可用 -Bin 手动指定工具目录。可执行模块为 Statky 自有 ABI 的 PE32 文件，不能直接在 Windows 上运行。Canvas.sys 与 Pointer.sys 是固定地址的内核态模块。
+
+```powershell
+.\build.ps1 -RefreshFont
+.\run.ps1 -Test
+.\build.ps1 -TestHang
+node tools/interaction.js --hang
+node tools/preview.js desktop notes processes recovery stop
+.\run.ps1
+```
+
+-TestHang 另行生成 build/hang-test.img，让监视器首次启动时故意卡住。交互测试会在 QEMU 内注入 NMI 并验证重启，检查五个进程的结束与重启、取消系统警告、桌面自动恢复、关闭守护后继续运行及桌面不可恢复时的停机行为。测试使用 build 下的测试盘，独立于 Documents.img。构建只替换系统镜像。系统启动扇区读取内核，内核从 LBA 1024 的目录加载应用和驱动。使用独立 CR3、用户态绘制和只读窗口缓冲区映射。系统仅针对 QEMU 验证，不适合物理机安装。

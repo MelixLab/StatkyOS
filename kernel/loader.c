@@ -1,0 +1,32 @@
+#include "drivers.h"
+// PE32 loader. Modules are read from the StatFS system volume (disk 0).
+static u8 *image;
+static u32 word(unsigned i){return *(u32*)(image+i);}
+static u16 half(unsigned i){return *(u16*)(image+i);}
+u32 load_pe(const char *path,u32 dest,u32 base,u32 limit,u32 *pt){
+    void *buf;
+    int n=fs_read_image(0,path,&buf);
+    if(n<0)panic("Missing module");
+    image=(u8*)buf;
+    unsigned size=(unsigned)n,h=word(60);
+    if(half(0)!=0x5a4d || h>size-136 || word(h)!=0x4550 || half(h+4)!=0x14c ||
+       half(h+24)!=0x10b || word(h+52)!=base || word(h+56)!=4096 ||
+       word(h+80)>limit || word(h+116)<2 || word(h+128)!=0)
+        panic("Bad PE32 header");
+    unsigned entry=word(h+40),s=h+24+half(h+20),n2=half(h+6),end=4096,ok=0;
+    if(n2>32 || s>size || n2*40>size-s)panic("Bad PE table");
+    for(unsigned i=0;i<n2;i++,s+=40){
+        unsigned rva=word(s+12),raw=word(s+20),len=word(s+16),mem=word(s+8),flags=word(s+36);
+        if(mem<len)mem=len;
+        if(rva<end || (rva&4095) || rva>=limit || mem>limit-rva ||
+           raw>size || len>size-raw || (flags&0xa0000000)==0xa0000000)
+            panic("Bad PE section");
+        end=rva+mem;
+        if(entry>=rva && entry-rva<len && (flags&0x20000000))ok=1;
+        if(pt && !(flags&0x80000000))for(unsigned j=rva;j<end;j+=4096)pt[j>>12]&=~2u;
+        for(unsigned j=0;j<mem;j++)*(u8*)(dest+rva+j)=j<len?image[raw+j]:0;
+    }
+    if(!ok)panic("Bad PE entry");
+    logline(path);
+    return base+entry;
+}

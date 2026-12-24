@@ -1,0 +1,339 @@
+#include "drivers.h"
+#include "../drivers/io.h"
+// StatFS: MBR partition table + block-based filesystem on both IDE disks.
+// Layout inside a partition: superblock, inode table, block bitmap, data blocks.
+// Files are stored as a contiguous block extent recorded in the inode.
+
+#define INODES 256
+#define INODE_BLOCKS 24
+#define MAX_BMAP 16
+#define FS_MAGIC "STATFS01"
+#define PART_TYPE 0x7a
+#define TYPE_FREE 0
+#define TYPE_FILE 1
+#define TYPE_DIR 2
+
+typedef struct {
+    u32 magic[2],version,blocks,inodeStart,inodeBlocks,bitmapStart,bitmapBlocks,dataStart,inodeCount;
+} Super;
+
+typedef struct {
+    u8 present;
+    DiskInfo info;
+    u32 start,sectors;
+    Super sb;
+    Inode inode[INODES];
+    u8 bitmap[MAX_BMAP*512];
+    u8 dirtyBmap;
+} VolumeState;
+
+static VolumeState vols[2];
+static u8 secbuf[512];
+static u8 iobuf[768*1024];
+
+static void zero(void *d,unsigned n){for(unsigned i=0;i<n;i++)((u8*)d)[i]=0;}
+static void copyb(void *d,const void *s,unsigned n){
+    asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
+}
+static int streq(const char *a,const char *b){
+    while(*a && *a==*b){a++;b++;}
+    return *a==*b;
+}
+static int slen(const char *s){int n=0;while(s[n])n++;return n;}
+
+// ---- ATA PIO ----
+static int ata_wait(int drq){
+    for(int n=0;n<200000;n++){
+        u8 s=inb(0x1f7);
+        if(!s || s==255)return 0;
+        if(s&128)continue;
+        if(s&33)return 0;
+        if(!drq || (s&8))return 1;
+    }
+    return 0;
+}
+static u8 device(int vol){return vol?0xf0:0xe0;}
+static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
+    while(count){
+        unsigned n=count>1?1:1;
+        outb(0x1f6,device(vol)|((lba>>24)&15));
+        for(int j=0;j<4;j++)inb(0x3f6);
+        outb(0x1f2,n);outb(0x1f3,lba);outb(0x1f4,lba>>8);outb(0x1f5,lba>>16);
+        outb(0x1f7,write?0x30:0x20);
+        if(!ata_wait(1))return 0;
+        unsigned w=256;
+        if(write){
+            asm volatile("rep outsw":"+S"(buf),"+c"(w):"d"(0x1f0):"memory");
+            if(!ata_wait(0))return 0;
+        }else{
+            asm volatile("rep insw":"+D"(buf),"+c"(w):"d"(0x1f0):"memory");
+            sectors++;
+        }
+        buf=(u8*)buf+512;lba++;count--;
+    }
+    if(write && !ata_wait(0))return 0;
+    if(write){outb(0x1f7,0xe7);if(!ata_wait(0))return 0;}
+    return 1;
+}
+static int vol_read(int vol,u32 block,void *buf){return ata_sector(vol,vols[vol].start+block,buf,0,1);}
+static int vol_write(int vol,u32 block,const void *buf){return ata_sector(vol,vols[vol].start+block,buf,1,1);}
+
+// Read the IDENTIFY block. Master = 0xe0, slave = 0xf0.
+int ata_identify(int vol,DiskInfo *out){
+    zero(out,sizeof *out);
+    outb(0x1f6,device(vol));
+    for(int j=0;j<4;j++)inb(0x3f6);
+    outb(0x1f2,0);outb(0x1f3,0);outb(0x1f4,0);outb(0x1f5,0);
+    outb(0x1f7,0xec);
+    u8 s=inb(0x1f7);
+    if(!s || s==255)return 0;
+    if(!ata_wait(1))return 0;
+    static u16 w[256];u16 *p=w;unsigned n=256;
+    asm volatile("rep insw":"+D"(p),"+c"(n):"d"(0x1f0):"memory");
+    if(!w[0] || w[0]==0xffff)return 0;
+    out->cyls=w[1];out->heads=w[3];
+    out->sectors=(u32)w[60]|((u32)w[61]<<16);
+    if(!out->sectors)out->sectors=w[1]*(u32)w[3]*(u32)w[6];
+    int ok=0;
+    for(int i=0;i<20;i++){char c=(char)(w[27+i]>>8);if(c&&c!=' ')ok=1;out->model[i*2]=c;}
+    for(int i=0;i<20;i++)out->model[i*2+1]=(char)(w[27+i]&255);
+    out->model[40]=0;
+    for(int i=0;i<10;i++){char c=(char)(w[10+i]>>8);if(c&&c!=' ')ok=1;out->serial[i*2]=c;}
+    for(int i=0;i<10;i++)out->serial[i*2+1]=(char)(w[10+i]&255);
+    out->serial[20]=0;
+    out->type=ok?1:0;
+    return ok;
+}
+
+// ---- Mount ----
+static int fs_mount_vol(int vol){
+    VolumeState *v=&vols[vol];
+    v->present=0;
+    if(!ata_identify(vol,&v->info))return 0;
+    if(!ata_sector(vol,0,secbuf,0,1))return 0;
+    if(secbuf[510]!=0x55 || secbuf[511]!=0xaa)return 0;
+    for(int p=0;p<4;p++){
+        u8 *e=secbuf+446+p*16;
+        if(e[4]!=PART_TYPE)continue;
+        v->start=*(u32*)(e+8);v->sectors=*(u32*)(e+12);
+        if(!v->start || !v->sectors || v->start+v->sectors>v->info.sectors)continue;
+        if(!vol_read(vol,0,&v->sb))continue;
+        static const char magic[8]=FS_MAGIC;
+        int ok=1;for(int i=0;i<8;i++)if(((u8*)&v->sb.magic)[i]!=magic[i])ok=0;
+        if(!ok || v->sb.version!=1 || v->sb.inodeCount!=INODES || v->sb.inodeBlocks!=INODE_BLOCKS)continue;
+        if(v->sb.bitmapBlocks>MAX_BMAP || v->sb.dataStart>=v->sectors)continue;
+        for(u32 b=0;b<INODE_BLOCKS;b++)
+            if(!vol_read(vol,v->sb.inodeStart+b,(u8*)v->inode+b*512))return 0;
+        for(u32 b=0;b<v->sb.bitmapBlocks;b++)
+            if(!vol_read(vol,v->sb.bitmapStart+b,v->bitmap+b*512))return 0;
+        v->present=1;v->dirtyBmap=0;
+        return 1;
+    }
+    return 0;
+}
+void fs_init(void){
+    for(int i=0;i<2;i++)fs_mount_vol(i);
+}
+
+// ---- Block bitmap ----
+static int bit_get(const u8 *m,u32 b){return (m[b>>3]>>(b&7))&1;}
+static void bit_set(u8 *m,u32 b,int on){
+    if(on)m[b>>3]|=1<<(b&7);else m[b>>3]&=~(1<<(b&7));
+}
+static int alloc_run(int vol,u32 n,u32 *out){
+    VolumeState *v=&vols[vol];
+    if(!n)return 0;
+    u32 run=0,start=0;
+    for(u32 b=v->sb.dataStart;b<v->sb.blocks;b++){
+        if(!bit_get(v->bitmap,b)){if(!run)start=b;if(++run==n){*out=start;return 1;}}
+        else run=0;
+    }
+    return 0;
+}
+static void mark_run(int vol,u32 start,u32 n,int on){
+    VolumeState *v=&vols[vol];
+    for(u32 b=start;b<start+n && b<v->sb.blocks;b++)bit_set(v->bitmap,b,on);
+    v->dirtyBmap=1;
+}
+static int flush_meta(int vol){
+    VolumeState *v=&vols[vol];
+    if(!v->present)return 0;
+    for(u32 b=0;b<INODE_BLOCKS;b++)
+        if(!vol_write(vol,v->sb.inodeStart+b,(u8*)v->inode+b*512))return 0;
+    if(v->dirtyBmap){
+        for(u32 b=0;b<v->sb.bitmapBlocks;b++)
+            if(!vol_write(vol,v->sb.bitmapStart+b,v->bitmap+b*512))return 0;
+        v->dirtyBmap=0;
+    }
+    return 1;
+}
+static int write_inode_block(int vol,int idx){
+    VolumeState *v=&vols[vol];
+    u32 blk=v->sb.inodeStart+idx/10;
+    int off=(idx%10)*48;
+    if(!vol_read(vol,blk,secbuf))return 0;
+    copyb(secbuf+off,&v->inode[idx],48);
+    return vol_write(vol,blk,secbuf);
+}
+
+// ---- Queries ----
+static u32 count_free(int vol){
+    VolumeState *v=&vols[vol];u32 n=0;
+    for(u32 b=v->sb.dataStart;b<v->sb.blocks;b++)if(!bit_get(v->bitmap,b))n++;
+    return n;
+}
+int fs_stat(int vol,Volume *out){
+    if(vol<0 || vol>1)return -1;
+    zero(out,sizeof *out);
+    VolumeState *v=&vols[vol];
+    copyb(out->model,v->info.model,41);copyb(out->serial,v->info.serial,21);
+    out->sectorSize=512;out->sectors=v->info.sectors;
+    if(!v->present)return 0;
+    out->partStart=v->start;out->partSectors=v->sectors;
+    out->fsSectors=v->sb.blocks-v->sb.dataStart;
+    out->dataSectors=count_free(vol);
+    out->freeSectors=out->dataSectors;
+    out->inodes=v->sb.inodeCount;
+    for(u32 i=0;i<INODES;i++)if(v->inode[i].type)out->usedInodes++;
+    out->mounted=1;
+    return 0;
+}
+int fs_table(int vol,u32 parent,FsReq *t){
+    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    VolumeState *v=&vols[vol];
+    t->count=0;
+    for(u32 i=0;i<INODES && t->count<256;i++){
+        Inode *n=&v->inode[i];
+        if(!n->type || n->parent!=parent || i==parent)continue;
+        FsEntry *e=&t->entries[t->count++];
+        zero(e,sizeof *e);
+        copyb(e->name,n->name,28);e->size=n->size;e->first=n->first;
+        e->parent=n->parent;e->inode=i;e->type=n->type;e->used=1;
+    }
+    return 0;
+}
+int fs_lookup(int vol,const char *path,u32 *inode){
+    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    VolumeState *v=&vols[vol];
+    u32 cur=0;
+    const char *p=path;
+    while(*p=='/')p++;
+    if(!*p){*inode=0;return 0;}
+    while(*p){
+        char comp[28];int n=0;
+        while(*p && *p!='/' && n<27)comp[n++]=*p++;
+        comp[n]=0;
+        while(*p=='/')p++;
+        int found=-1;
+        for(u32 i=1;i<INODES;i++){
+            if(v->inode[i].type && v->inode[i].parent==cur && streq(v->inode[i].name,comp)){found=i;break;}
+        }
+        if(found<0)return -1;
+        cur=found;
+    }
+    *inode=cur;return 0;
+}
+int fs_read(int vol,u32 inode,void *dst,u32 max){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(!n->type || n->type!=TYPE_FILE)return -1;
+    u32 size=n->size>max?max:n->size;
+    u32 blocks=(size+511)/512;
+    for(u32 b=0;b<blocks;b++){
+        if(!vol_read(vol,n->first+b,(u8*)dst+b*512))return -1;
+    }
+    return (int)size;
+}
+u32 fs_size(int vol,u32 inode){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return 0;
+    return vols[vol].inode[inode].size;
+}
+int fs_write(int vol,u32 inode,const void *src,u32 size){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(n->type!=TYPE_FILE)return -1;
+    u32 need=(size+511)/512;
+    u32 first=n->first,had=n->blocks;
+    if(need>had || !first){
+        if(!alloc_run(vol,need,&first))return -1;
+        if(had)mark_run(vol,n->first,had,0);
+        mark_run(vol,first,need,1);
+        n->first=first;n->blocks=need;
+    }else if(need<had){
+        mark_run(vol,first+need,had-need,0);
+        n->blocks=need;
+    }
+    n->size=size;
+    for(u32 b=0;b<need;b++){
+        u8 tmp[512];zero(tmp,512);
+        u32 off=b*512,n2=size-off>512?512:size-off;
+        copyb(tmp,(const u8*)src+off,n2);
+        if(!vol_write(vol,first+b,tmp))return -1;
+    }
+    if(!write_inode_block(vol,(int)inode))return -1;
+    if(!flush_meta(vol))return -1;
+    return (int)size;
+}
+static int free_inode(int vol,int idx){
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[idx];
+    if(n->blocks)mark_run(vol,n->first,n->blocks,0);
+    zero(n,sizeof *n);
+    return write_inode_block(vol,idx);
+}
+static int new_inode(int vol,u32 parent,const char *name,u8 type){
+    VolumeState *v=&vols[vol];
+    if(!name[0] || slen(name)>27)return -1;
+    for(u32 i=1;i<INODES;i++)
+        if(v->inode[i].type && v->inode[i].parent==parent && streq(v->inode[i].name,name))return -2;
+    int slot=-1;
+    for(u32 i=1;i<INODES;i++)if(!v->inode[i].type){slot=i;break;}
+    if(slot<0)return -3;
+    Inode *n=&v->inode[slot];
+    zero(n,sizeof *n);
+    copyb(n->name,name,slen(name)+1);
+    n->parent=parent;n->magic=INODE_MAGIC;n->type=type;
+    if(!write_inode_block(vol,slot) || !flush_meta(vol))return -4;
+    return slot;
+}
+int fs_create(int vol,u32 parent,const char *name,u8 type){
+    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    VolumeState *v=&vols[vol];
+    if(parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
+    return new_inode(vol,parent,name,type);
+}
+int fs_delete(int vol,u32 inode){
+    if(vol<0 || vol>1 || !vols[vol].present || inode==0 || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(!n->type)return -1;
+    if(n->type==TYPE_DIR){
+        for(u32 i=1;i<INODES;i++)
+            if(v->inode[i].type && v->inode[i].parent==inode)return -2;
+    }
+    if(free_inode(vol,(int)inode)<0)return -1;
+    return flush_meta(vol)?0:-1;
+}
+int fs_rename(int vol,u32 inode,const char *name){
+    if(vol<0 || vol>1 || !vols[vol].present || inode==0 || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(!n->type || !name[0] || slen(name)>27)return -1;
+    for(u32 i=1;i<INODES;i++)
+        if(i!=inode && v->inode[i].type && v->inode[i].parent==n->parent && streq(v->inode[i].name,name))return -2;
+    zero(n->name,28);copyb(n->name,name,slen(name)+1);
+    if(!write_inode_block(vol,(int)inode))return -1;
+    return flush_meta(vol)?0:-1;
+}
+
+// Module image access for the PE loader.
+int fs_read_image(int vol,const char *path,void **buf){
+    u32 inode;
+    if(fs_lookup(vol,path,&inode)<0)return -1;
+    u32 size=fs_size(vol,inode);
+    if(!size || size>sizeof iobuf)return -1;
+    if(fs_read(vol,inode,iobuf,size)<0)return -1;
+    *buf=iobuf;return (int)size;
+}
