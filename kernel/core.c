@@ -5,7 +5,7 @@ typedef struct {
 } Frame;
 typedef struct {
     u32 dir[1024],table[1024];
-    u8 stack[16384];
+    u8 stack[8192];
     Frame *saved;
     unsigned caps,alive,sleeping;
 } __attribute__((aligned(4096))) Task;

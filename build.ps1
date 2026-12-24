@@ -47,7 +47,7 @@ New-PE Pulse.exe user/taskmgr.c 0x4000000 app
 $atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $offset=4+2*[BitConverter]::ToInt32($atlas,0)
 [IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
-New-Binary kernel @('kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/panic.c') @('-T','kernel/layout.ld')
+New-Binary kernel @('kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/fs.c','kernel/panic.c') @('-T','kernel/layout.ld')
 
 $boot=[IO.File]::ReadAllBytes("$PWD\build\boot.bin")
 $payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")

@@ -41,9 +41,11 @@ typedef struct {
 } FsEntry;
 enum { FS_DIR=2, FS_FILE=1 };
 typedef struct {
-    u32 vol,inode,parent,size,result,count;
+    u32 vol,inode,parent,size,count;
+    int result;
     u8 type;u8 pad[3];
     char name[28];
+    char path[64];
     char data[4096];
     Volume volume;
     FsEntry entries[256];

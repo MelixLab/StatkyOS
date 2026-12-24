@@ -30,6 +30,7 @@ typedef struct {
 static VolumeState vols[2];
 static u8 secbuf[512];
 static u8 iobuf[768*1024];
+unsigned sectors;
 
 static void zero(void *d,unsigned n){for(unsigned i=0;i<n;i++)((u8*)d)[i]=0;}
 static void copyb(void *d,const void *s,unsigned n){
@@ -76,7 +77,7 @@ static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
     return 1;
 }
 static int vol_read(int vol,u32 block,void *buf){return ata_sector(vol,vols[vol].start+block,buf,0,1);}
-static int vol_write(int vol,u32 block,const void *buf){return ata_sector(vol,vols[vol].start+block,buf,1,1);}
+static int vol_write(int vol,u32 block,const void *buf){return ata_sector(vol,vols[vol].start+block,(void*)buf,1,1);}
 
 // Read the IDENTIFY block. Master = 0xe0, slave = 0xf0.
 int ata_identify(int vol,DiskInfo *out){
@@ -191,16 +192,34 @@ int fs_stat(int vol,Volume *out){
     if(!v->present)return 0;
     out->partStart=v->start;out->partSectors=v->sectors;
     out->fsSectors=v->sb.blocks-v->sb.dataStart;
-    out->dataSectors=count_free(vol);
-    out->freeSectors=out->dataSectors;
+    out->dataSectors=out->fsSectors;
+    out->freeSectors=count_free(vol);
     out->inodes=v->sb.inodeCount;
     for(u32 i=0;i<INODES;i++)if(v->inode[i].type)out->usedInodes++;
     out->mounted=1;
     return 0;
 }
+// Build the absolute path of a directory inode by walking parent links.
+static void dir_path(VolumeState *v,u32 node,char *out,unsigned max){
+    u32 chain[16];int n=0;
+    while(n<16){chain[n++]=(int)node;if(!node)break;
+        if(node>=INODES || v->inode[node].type!=TYPE_DIR)break;node=v->inode[node].parent;}
+    unsigned o=0;
+    if(chain[n-1]!=0){if(max>1){out[0]='/';out[1]=0;}o=1;return;}
+    while(--n>0){
+        Inode *d=&v->inode[chain[n-1]];
+        unsigned l=0;while(d->name[l] && l<27)l++;
+        if(o+l+2>=max)break;
+        out[o++]='/';for(unsigned i=0;i<l;i++)out[o++]=d->name[i];
+    }
+    if(!o && max>1){out[o++]='/';}
+    out[o]=0;
+}
 int fs_table(int vol,u32 parent,FsReq *t){
     if(vol<0 || vol>1 || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];
+    if(parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
+    dir_path(v,parent,t->path,sizeof t->path);
     t->count=0;
     for(u32 i=0;i<INODES && t->count<256;i++){
         Inode *n=&v->inode[i];
