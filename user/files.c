@@ -295,7 +295,13 @@ static void editor(void){
 }
 static void toolbar(void){
     box(0,0,FW,52,0,0xeef3fa);
-    for(int i=0;i<4;i++)nav_icon(21+i*40,18,i,(i==0&&!index)||(i==1&&index==top)||(i==2&&atHome)?0xa9b5c8:INK);
+    {
+        static const int navIds[]={IL_ARROW_LEFT,IL_ARROW_RIGHT,IL_ANGLE_UP,IL_REFRESH};
+        for(int i=0;i<4;i++){
+            u32 c=(i==0&&!index)||(i==1&&index==top)||(i==2&&atHome)?0xa9b5c8:INK;
+            lib_icon(21+i*40,18,navIds[i],24,c);
+        }
+    }
     box(176,8,416,36,5,WHITE);
     int x=label(190,15,"此电脑",INK,0);
     if(!atHome){
@@ -329,14 +335,15 @@ static void toolbar(void){
     label(741,64,sort==2?"大小排序":sort?"名称  ↓":"名称  ↑",BLUE,0);
     box(0,97,FW,1,0,LINE);
     box(177,106,1,FH-124,0,LINE);
-    const int ys[]={111,158,201,291,334},icons[]={11,7,7,3,6};
+    const int ys[]={111,158,201,291,334};
+    static const int icons[]={IL_DESKTOP,IL_HDD,IL_HDD,IL_FOLDER,IL_PUZZLE};
     const char *titles[]={"此电脑","系统 (C:)","个人 (D:)","应用","驱动"};
     box(20,248,136,1,0,LINE);
     label(25,256,"快速访问",DIM,0);
     for(int j=0;j<5;j++){
         int on=(j==0&&atHome)||(j==1&&!atHome&&vol==0)||(j==2&&!atHome&&vol==1);
         if(on){box(9,ys[j],159,39,5,0xf0f0f0);box(9,ys[j]+10,3,19,1,BLUE);}
-        icon(23,ys[j]+9,icons[j],20);label(54,ys[j]+8,titles[j],INK,0);
+        lib_icon(23,ys[j]+9,icons[j],20,INK);label(54,ys[j]+8,titles[j],INK,0);
     }
 
 }
@@ -344,7 +351,7 @@ static void home(void){
     label(205,122,"设备和驱动器",0x165d95,1);box(318,135,492,1,0,LINE);
     for(int j=0;j<2;j++){
         int x=201+310*j;Volume *d=&vols[j];
-        icon(x+8,190,7,48);
+        lib_icon(x+8,190,IL_HDD,48,INK);
         label(x+68,177,j?"个人 (D:)":"系统 (C:)",INK,1);
         unsigned total=d->dataSectors,free=d->freeSectors;
         if(d->mounted)box(x+69,205,196,10,1,0xe5e5e5);
@@ -370,7 +377,8 @@ static void home(void){
     const char *quick[]={"应用","驱动","个人文件"};
     for(int j=0;j<3;j++){
         int x=202+j*204;
-        icon(x+8,339,3,48);label(x+66,352,quick[j],INK,0);
+        static const int qIds[]={IL_FOLDER,IL_PUZZLE,IL_FOLDER};
+        lib_icon(x+8,339,qIds[j],48,INK);label(x+66,352,quick[j],INK,0);
     }
     number_text(205,424,2," 个驱动器",DIM);
 }
@@ -438,8 +446,11 @@ static void paint(void){
         int i=k+page*ROWS,y=140+k*39;
         FsEntry *e=&list[i];
         if(i==selected){box(199,y,626,39,3,ACTIVE);box(199,y+10,3,19,1,BLUE);}
-        int id=e->type==FS_DIR?3:app_icon(e->name);
-        icon(211,y+7,id,24);
+        if(e->type==FS_DIR)lib_icon(211,y+7,IL_FOLDER,24,INK);
+        else if(ends(e->name,".exe"))icon(211,y+7,app_icon(e->name),24);
+        else if(ends(e->name,".txt"))lib_icon(211,y+7,IL_DOCUMENT,24,INK);
+        else if(ends(e->name,".sys"))lib_icon(211,y+7,IL_PUZZLE,24,INK);
+        else lib_icon(211,y+7,IL_FILE,24,INK);
         label(245,y+8,e->name,INK,0);
         const char *type=e->type==FS_DIR?"文件夹":"文本文档";
         if(vol==0 && !compare(path,"/System/Drivers"))type="设备驱动";
@@ -451,9 +462,9 @@ static void paint(void){
         }
         int launchable=!compare(path,"/System/Apps") && launch_id(e->name)>0;
         if(i==selected)label(754,y+8,launchable?"启动":e->type==FS_DIR?"打开":ends(e->name,".exe")?"不可打开":"打开方式",BLUE,0);
-        else nav_icon(788,y+9,1,DIM);
+        else lib_icon(788,y+9,IL_ANGLE_RIGHT,20,DIM);
     }
-    if(!count){icon(476,214,3,48);label(452,280,filter[0]?"没有匹配项":"文件夹为空",DIM,1);}
+    if(!count){lib_icon(476,214,IL_OPENED_FOLDER,48,DIM);label(452,280,filter[0]?"没有匹配项":"文件夹为空",DIM,1);}
     box(196,416,622,1,0,LINE);
     if(error)label(207,425,errors[error],0xbb274b,0);
     else{

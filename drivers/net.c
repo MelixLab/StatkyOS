@@ -36,7 +36,7 @@ static void tx_frame(const u8 *frame, unsigned len) {
     copy_bytes(txbuf, frame, len);
     unsigned d = tx_desc & 3u;
     tx_desc++;
-    outl((u16)(iobase + 0x20 + d * 4), (u32)txbuf);   // TSAD[d]
+    outl((u16)(iobase + 0x20 + d * 4), (u32)(u64)txbuf);   // TSAD[d]
     outl((u16)(iobase + 0x10 + d * 4), len);          // TSD[d]: start transmit
 }
 static u16 csum_finish(u32 sum) {
@@ -140,7 +140,7 @@ static int poll_rx(const u8 *want_ip, unsigned *epoch) {
     return got;
 }
 
-static int net_ntp(unsigned *utc) {
+static int SYSV net_ntp(unsigned *utc) {
     static const u8 servers[2][4] = { { 216, 239, 35, 0 }, { 162, 159, 200, 1 } };
     int gw = 0;
     rx_off = 0;
@@ -167,7 +167,7 @@ static int net_ntp(unsigned *utc) {
     return 0;
 }
 
-int DriverEntry(Net *n) {
+int SYSV DriverEntry(Net *n) {
     n->present = 0;
     n->ntp = 0;
     rx_off = 0;
@@ -203,7 +203,7 @@ int DriverEntry(Net *n) {
 
             // RX ring: 8K with packet wrap, accept broadcast/multicast/physical.
             zero_bytes(rxbuf, sizeof rxbuf);
-            outl((u16)(iobase + 0x30), (u32)rxbuf);            // RBSTART
+            outl((u16)(iobase + 0x30), (u32)(u64)rxbuf);            // RBSTART
             outl((u16)(iobase + 0x44), 0x0000008fu);           // RCR: AB|AM|AP|AAP|WRAP
             outw((u16)(iobase + 0x3c), 0);                     // IntrMask: polled
             outw((u16)(iobase + 0x3e), 0xffff);                // clear IntrStatus

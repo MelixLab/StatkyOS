@@ -1327,9 +1327,11 @@ void app(void){
                 if(!refresh){
                     // Damage only the old and new window boxes (with shadow
                     // margin) plus the old and new cursor.
-                    int ww=win_w(p)+84,hh=win_h(p)+84;
-                    dam_add(p->x-42,p->y-42,p->x+ww,p->y+hh);
-                    dam_add(nx-42,ny-42,nx+ww,ny+hh);
+                    // Shadow extent is 20px sideways and 26px below, so a
+                    // 24px margin covers it without inflating the dirty rect.
+                    int ww=win_w(p)+48,hh=win_h(p)+52;
+                    dam_add(p->x-24,p->y-24,p->x+ww,p->y+hh);
+                    dam_add(nx-24,ny-24,nx+ww,ny+hh);
                     dam_add(px-4,py-4,px+32,py+36);
                     dam_add(mx-4,my-4,mx+32,my+36);
                     refresh=1;

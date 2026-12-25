@@ -1,5 +1,6 @@
 #pragma once
 #include "../abi.h"
+#include "iconlib.h"
 extern const u8 font[];
 enum { INK=0x202124, DIM=0x565b61, LINE=0xe5e6e8, PANEL=0xf5f6f8, ACTIVE=0xe5f1fc, BLUE=0x0067c0, WHITE=0xffffff, GREEN=0x078e79 };
 void *memcpy(void *d,const void *s,unsigned n){u8 *a=d;const u8 *b=s;while(n--)*a++=*b++;return d;}
@@ -98,12 +99,33 @@ static int number(int x,int y,u32 v,const char *unit,u32 color,int size){
     do{buf[--n]='0'+v%10;v/=10;}while(v);
     return label(label(x,y,buf+n,color,size),y,unit,color,size);
 }
+// ---- System icon library (build/iconlib.bin, source: icon/svg/dark) -----
+// u32 count; count * { char name[24]; u32 maskOffset; }; then per icon, in
+// SIZES order (48,36,24,20), size*size 8-bit alpha masks. Nonzero-winding
+// scanline rasterizer in tools/iconlib.js; tint here to any colour.
+extern const u8 iconlib[];
+static void lib_icon(int x,int y,int id,int size,u32 color){
+    const unsigned char *b=iconlib;
+    unsigned count=*(const unsigned*)b;
+    if((unsigned)id>=count)return;
+    int idx=size==48?0:size==36?1:size==24?2:size==20?3:-1;
+    if(idx<0)return;
+    unsigned base=*(const unsigned*)(b+4+id*28+24);
+    unsigned off=idx==0?0:idx==1?2304:idx==2?3600:4176;
+    const u8 *m=b+base+off;
+    for(int j=0;j<size;j++)for(int i=0;i<size;i++){
+        int a=m[j*size+i];
+        if(a)blend(x+i,y+j,color,a);
+    }
+}
 extern const u32 icons[];
+// App icon sheet: 10 filled app icons (0..9); system glyphs come from the
+// icon library (lib_icon) instead of the old Lucide sheet.
 static void icon(int x,int y,int id,int w){
     const int sizes[]={48,36,24,20};
     int off=0;
-    for(int i=0;i<4 && sizes[i]!=w;i++)off+=20*sizes[i]*sizes[i];
-    if(off>=20*(2304+1296+576+400) || id<0 || id>=20)return;
+    for(int i=0;i<4 && sizes[i]!=w;i++)off+=10*sizes[i]*sizes[i];
+    if(off>=10*(2304+1296+576+400) || id<0 || id>=10)return;
     const u32 *s=icons+off+id*w*w;
     for(int j=0;j<w;j++)for(int i=0;i<w;i++){
         u32 p=*s++;if(p>>24)blend(x+i,y+j,p&0xffffff,(p>>24)+1);

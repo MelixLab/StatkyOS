@@ -6,8 +6,7 @@ Net net;
 unsigned ticks;
 unsigned mem_total_kb=64*1024;
 void mem_init(void){
-    unsigned cnt;
-    asm volatile("movl 0x600,%0":"=r"(cnt));
+    unsigned cnt=*(volatile u32*)0x600;
     if(!cnt || cnt>64){mem_total_kb=64*1024;return;}
     unsigned long long total=0;
     unsigned base_addr=0x610;
@@ -64,9 +63,9 @@ void devices_init(void){
     outb(33,4);outb(161,2);outb(33,1);outb(161,1);
     outb(33,255);outb(161,255);
     fs_init();
-    int (*display_entry)(Display*)=(void*)load_pe("/System/Drivers/Canvas.sys",0x280000,0x280000,0x40000,0);
-    int (*input_entry)(Input*)=(void*)load_pe("/System/Drivers/Pointer.sys",0x2c0000,0x2c0000,0x40000,0);
-    int (*net_entry)(Net*)=(void*)load_pe("/System/Drivers/Net.sys",0x2c8000,0x2c8000,0x40000,0);
+    int (SYSV *display_entry)(Display*)=(void*)load_pe("/System/Drivers/Canvas.sys",0x300000,0x300000,0x40000,0);
+    int (SYSV *input_entry)(Input*)=(void*)load_pe("/System/Drivers/Pointer.sys",0x340000,0x340000,0x40000,0);
+    int (SYSV *net_entry)(Net*)=(void*)load_pe("/System/Drivers/Net.sys",0x380000,0x380000,0x40000,0);
     if(!display_entry(&video) || !input_entry(&input))panic("Device init failed");
     net.present=0;
     if(net_entry(&net))logline(net.name);

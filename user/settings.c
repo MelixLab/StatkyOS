@@ -91,19 +91,19 @@ static void heading(const char *title,int sub){
 }
 static void navcard(int y,int id,const char *title,const char *sub){
     panel(OX,y,OW,62);
-    if(id>=0)icon(OX+20,y+19+OY,id,24);
+    if(id>=0)lib_icon(OX+20,y+19+OY,id,24,INK);
     lab(OX+62,y+12,title,INK,1);
     lab(OX+62,y+34,sub,DIM,0);
     chevron(OX+OW-30,y+23+OY,0x8a99b3);
 }
 static void sidebar(void){
     const int ys[]={24,72,120,168};
-    const int ids[]={10,11,14,13};
+    const int ids[]={IL_SETTINGS,IL_MONITOR,IL_HDD,IL_INFO};
     const char *items[]={"系统","显示","存储","关于"};
     for(int i=0;i<4;i++){
         int on=(i==0 && nav==0) || (i>0 && nav==i);
         if(on){box(10,ys[i],162,38,10,CARD);box(10,ys[i]+9,3,20,1,BLUE);}
-        icon(24,ys[i]+7,ids[i],24);
+        lib_icon(24,ys[i]+7,ids[i],24,INK);
         label(58,ys[i]+9,items[i],on?INK:0x42506a,1);
     }
     label(22,436,"Statky 设置  0.5",DIM,0);
@@ -112,15 +112,15 @@ static void system_page(void){
     char gpu[40];
     gpu_name(gpu);
     heading("系统",0);
-    navcard(46,11,"屏幕","显示器、分辨率");
-    navcard(118,10,"图形处理器",gpu);
-    navcard(190,5,"系统信息","处理器、内存、显卡与存储");
-    navcard(262,14,"存储","磁盘、分区与系统卷");
-    navcard(334,13,"关于","版本、驱动与运行状态");
+    navcard(46,IL_MONITOR,"屏幕","显示器、分辨率");
+    navcard(118,IL_GAUGE,"图形处理器",gpu);
+    navcard(190,IL_DESKTOP,"系统信息","处理器、内存、显卡与存储");
+    navcard(262,IL_HDD,"存储","磁盘、分区与系统卷");
+    navcard(334,IL_INFO,"关于","版本、驱动与运行状态");
 }
 static void tile(int x,int y,int id,const char *title,const char *value,const char *sub){
     panel(x,y,240,112);
-    icon(x+20,y+14+OY,id,24);
+    lib_icon(x+20,y+14+OY,id,24,INK);
     lab(x+52,y+17,title,DIM,0);
     lab(x+20,y+52,value,INK,1);
     lab(x+20,y+84,sub,DIM,0);
@@ -136,10 +136,10 @@ static void about_page(void){
     fmt_mib(v1t,st.disk1Total);
     fmt_mib(v1u,st.disk1Total>st.disk1Free?st.disk1Total-st.disk1Free:0);
     heading("关于",1);
-    tile(OX,44,10,"处理器","QEMU Virtual CPU","x86  /  单核");
-    tile(OX+252,44,12,"内存",mem,"虚拟机物理内存");
-    tile(OX,168,11,"显卡",st.gpuName[0]?st.gpuName:"未识别","CPU 软件合成");
-    tile(OX+252,168,14,"存储","系统盘 + 个人盘","StatFS 卷  /  MBR 分区");
+    tile(OX,44,IL_GAUGE,"处理器","QEMU Virtual CPU","x86  /  单核");
+    tile(OX+252,44,IL_DATABASE,"内存",mem,"虚拟机物理内存");
+    tile(OX,168,IL_PROJECTOR,"显卡",st.gpuName[0]?st.gpuName:"未识别","CPU 软件合成");
+    tile(OX+252,168,IL_HDD,"存储","系统盘 + 个人盘","StatFS 卷  /  MBR 分区");
     panel(OX,292,OW,140);
     lab(OX+20,308,"显示",DIM,0);
     int tw=mtext(res,0);lab(OX+OW-20-tw,308,res,INK,0);
@@ -159,7 +159,7 @@ static void display_page(void){
     res_text(res,st.screenW?st.screenW:WIDTH,st.screenH?st.screenH:HEIGHT);
     heading("显示",1);
     panel(OX,40,222,344);
-    icon(OX+20,56+OY,10,24);lab(OX+54,60,"图形处理器",DIM,0);
+    lib_icon(OX+20,56+OY,IL_GAUGE,24,INK);lab(OX+54,60,"图形处理器",DIM,0);
     lab(OX+20,98,st.gpuName[0]?st.gpuName:"未识别",INK,1);
     const char *k[]={"当前分辨率","驱动","加速","调整分辨率"};
     const char *v[]={res,"Canvas.sys",st.gpuAccel?"SVGA 命令队列":"线性帧缓冲",st.gpuResize?"可用":"不可用"};
@@ -186,7 +186,7 @@ static void gpu_page(void){
     char info[24],res[24],vram[24];
     heading("图形处理器",1);
     panel(OX,40,OW,300);
-    icon(OX+20,58+OY,10,36);
+    lib_icon(OX+20,58+OY,IL_PROJECTOR,36,INK);
     lab(OX+68,62,"图形处理器",DIM,0);
     lab(OX+68,90,st.gpuName[0]?st.gpuName:"未识别",INK,2);
     box(OX+20,124+OY,OW-40,1,0,0xeef1f6);
@@ -215,7 +215,7 @@ static void drive_card(int y,int vol,u32 c){
     char t[16],u[16],f[16],line[72];
     fmt_mib(t,total);fmt_mib(u,used);fmt_mib(f,free);
     panel(OX,y,OW,106);
-    icon(OX+20,y+24+OY,14,36);
+    lib_icon(OX+20,y+24+OY,IL_HDD,36,INK);
     lab(OX+68,y+14,vol?"个人盘 (D:)":"系统盘 (C:)",INK,2);
     meter(OX+68,y+54,404,8,used,total,c);
     int n=put(line,0,"已使用 ");n=put(line,n,u);n=put(line,n,"   共 ");n=put(line,n,t);

@@ -1,7 +1,7 @@
 // Original filled app icons (0..9) and Lucide system symbols (10..19).
 // Lucide (ISC, https://lucide.dev). Rasterize each size independently.
 const fs=require('fs');
-const COUNT=20,TINT=0x2563eb,STROKE=1.75,SCALE=2;
+const COUNT=10,TINT=0x2563eb,STROKE=1.75,SCALE=2;
 // Filled symbols in a common 24-unit view box. The small system glyphs
 // below stay monochrome so they can sit next to labels.
 function artwork(id,x,y){

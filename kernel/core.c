@@ -2,11 +2,14 @@
 #include "../drivers/io.h"
 enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=10 };
 // Task slots: 0 Dwm (compositor), 1..3 apps, 4 Beacon, 5..7 apps, 8 Desktop shell, 9 peer test.
+// 64-bit interrupt frame as pushed by kernel/entry.S: registers then the CPU frame.
+// Applications stay 32-bit (IA-32e compatibility mode); user values fit in 32 bits.
 typedef struct {
-    u32 edi,esi,ebp,sp,ebx,edx,ecx,eax,vector,error,ip,cs,flags,usp,ss;
+    u64 rax,rcx,rdx,rbx,rbp,rsi,rdi,r8,r9,r10,r11,r12,r13,r14,r15;
+    u64 vector,error,ip,cs,flags,usp,ss;
 } Frame;
 typedef struct {
-    u32 dir[1024],table[1024];
+    u64 pml4[512],pdpt[512],pd[4][512],pt[1024];
     u8 stack[12288];
     Frame *saved;
     unsigned caps,alive,sleeping;
@@ -14,24 +17,27 @@ typedef struct {
 static Task tasks[COUNT];
 static unsigned current,tests,paging,instance;
 
-
-static u32 tss[26];
-static unsigned long long gdt[]={0,0xcf9a000000ffffULL,0xcf92000000ffffULL,
-    0xcffa000000ffffULL,0xcff2000000ffffULL,0};
-static u32 idt[256][2];
-extern u32 vectors[];
+// 64-bit TSS (104 bytes): RSP0 sits at byte offset 4.
+struct tss64 { u32 reserved; u64 rsp0,rsp1,rsp2; u64 reserved2; u64 ist[7]; u64 reserved3; u16 reserved4,iomap; } __attribute__((packed));
+static struct tss64 tss;
+// 0:null, 1:64-bit kernel code, 2:kernel data, 3:32-bit user compat code, 4:user data, 5-6:TSS
+unsigned long long kgdt[]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,
+    0x00cffa000000ffffULL,0x00cff2000000ffffULL,0,0};
+static unsigned long long idt[256][2];
+extern u64 vectors[];
 
 extern void launch(Frame *) __attribute__((noreturn));
-struct descriptor {u16 limit;u32 base;} __attribute__((packed));
+struct descriptor {u16 limit;u64 base;} __attribute__((packed));
 static void tables(void){
-    tss[2]=16;tss[25]=sizeof(tss)<<16;
-    u32 addr=(u32)tss;
-    gdt[5]=103ULL|((unsigned long long)(addr&0xffffff)<<16)|
-        (0x89ULL<<40)|((unsigned long long)(addr>>24)<<56);
-    struct descriptor gd={sizeof(gdt)-1,(u32)gdt},id={sizeof(idt)-1,(u32)idt};
+    u64 b=(u64)&tss;
+    tss.iomap=sizeof tss;
+    kgdt[5]=0x67ULL|((b&0xffffffULL)<<16)|(0x89ULL<<40)|(((b>>24)&0xffULL)<<56);
+    kgdt[6]=(b>>32)&0xffffffffULL;
+    struct descriptor gd={sizeof(kgdt)-1,(u64)kgdt},id={sizeof(idt)-1,(u64)idt};
     for(int i=0;i<=48;i++){
-        idt[i][0]=0x80000|(vectors[i]&65535);
-        idt[i][1]=(vectors[i]&0xffff0000)|(i==48?0xee00:0x8e00);
+        u64 off=vectors[i];
+        idt[i][0]=(off&0xffffULL)|((u64)0x08<<16)|((u64)(i==48?0xee:0x8e)<<40)|(((off>>16)&0xffffULL)<<48);
+        idt[i][1]=off>>32;
     }
     asm volatile("lgdt %0; lidt %1; ltr %%ax"::"m"(gd),"m"(id),"a"(40):"memory");
 }
@@ -45,14 +51,34 @@ static unsigned netBase,netSynced;
 // Pages touched since creation count as real in-use memory.
 extern char bss_start,bss_end;
 static unsigned memScan,scanTick,scanDone,censusTick;
-static unsigned slab_base(unsigned i){return i==9?0x3000000u:(i>=6?i+7:i+1)*SIZE;}
-static unsigned resident_kb(unsigned i){
-    // Physical slabs are not identity mapped in a task page directory, so map
-    // the slab temporarily through the scratch slot at 0x3000000.
-    u32 *dir=tasks[current].dir;
-    unsigned saved=dir[12];
-    dir[12]=slab_base(i)|0x83;
+// Task slabs live above the low shared-buffer area 0x1c00000..0x4000000 so they
+// never overlap the x86-64 kernel image, the relocated drivers (0x3c0000..0x480000)
+// or the canvas/back/TM/PAD/ATLAS regions.
+static unsigned slab_base(unsigned i){return 0x4000000u+i*SIZE;}
+static void map_scratch(unsigned phys){
+    u64 *pd=tasks[current].pd[0];
+    u64 p=(u64)(phys&~0x1fffffu);
+    pd[24]=p|0x83;pd[25]=(p+0x200000)|0x83;
     asm volatile("invlpg (%0)"::"r"(0x3000000u):"memory");
+    asm volatile("invlpg (%0)"::"r"(0x3200000u):"memory");
+}
+static void map_page2m(Task *p,u64 va,u64 pa,u64 flags){
+    p->pd[(va>>30)&3][(va>>21)&511]=((u64)pa&~0x1fffffULL)|flags;
+}
+static void *kmap_phys(u32 phys){
+    map_scratch(phys);
+    return (void*)(0x3000000u+(phys&0x1fffffu));
+}
+static void unmap_scratch(void){
+    u64 *pd=tasks[current].pd[0];
+    pd[24]=0;pd[25]=0;
+    asm volatile("invlpg (%0)"::"r"(0x3000000u):"memory");
+    asm volatile("invlpg (%0)"::"r"(0x3200000u):"memory");
+}
+static unsigned resident_kb(unsigned i){
+    // Physical slabs are not identity mapped in a task's page tables, so map
+    // the slab temporarily through the scratch slot at 0x3000000.
+    map_scratch(slab_base(i));
     const u8 *base=(const u8*)0x3000000u;
     unsigned kb=0;
     for(unsigned off=0;off<SIZE;off+=4096){
@@ -61,8 +87,7 @@ static unsigned resident_kb(unsigned i){
         for(unsigned k=0;k<1024;k+=8)if(q[k]){n=1;break;}
         if(n)kb+=4;
     }
-    dir[12]=saved;
-    asm volatile("invlpg (%0)"::"r"(0x3000000u):"memory");
+    unmap_scratch();
     return kb;
 }
 static unsigned heartbeat[10],pending[10],attempts[10],restartTime[10];
@@ -125,38 +150,64 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(paging){
         // Reload from a different task through a temporary supervisor mapping.
         dst=0x3000000;
-        tasks[current].dir[12]=phys|0x83;
-        asm volatile("invlpg (%0)"::"r"(dst):"memory");
+        map_scratch(phys);
     }
     for(unsigned j=0;j<SIZE;j+=4)*(volatile u32*)(dst+j)=0;
-    p->dir[0]=0x83;
-    p->dir[BASE>>22]=(u32)p->table|7;
-    for(unsigned j=0;j<1024;j++)p->table[j]=j==992?0:(phys+j*4096)|7;
-    p->dir[video.base>>22]=video.base|(video.wc?0x83u:0x9bu); // MTRR WC 写合并，失败则回退未缓存
+    // Build the 4-level tables: PML4[0] -> PDPT -> four PDs covering 4 GiB.
+    // The kernel image and task array stay identity mapped in the first 4 MiB.
+    p->pml4[0]=(u64)p->pdpt|7;
+    for(int k=0;k<4;k++)p->pdpt[k]=(u64)p->pd[k]|7;
+    map_page2m(p,0,0,0x83);
+    map_page2m(p,0x200000,0x200000,0x83);
+    // The 4 MiB user region spans two 2 MiB PDEs; pt[0..511] and pt[512..1023]
+    // are the two page tables behind them.
+    p->pd[0][BASE>>21]=(u64)&p->pt[0]|7;
+    p->pd[0][(BASE>>21)+1]=(u64)&p->pt[512]|7;
+    for(unsigned j=0;j<1024;j++)p->pt[j]=j==992?0:((u64)phys+j*4096)|7;
+    map_page2m(p,video.base,video.base,video.wc?0x83:0x9b); // MTRR WC 写合并，失败则回退未缓存
+    map_page2m(p,video.base+0x200000,video.base+0x200000,video.wc?0x83:0x9b);
     {
         unsigned pb=payload_base();
-        p->dir[14]=(pb&0xffc00000u)|0x83; // ISO 引导时的模块镜像区（E820 高地址）
-        p->dir[15]=((pb+0x400000u)&0xffc00000u)|0x83;
+        for(unsigned k=0;k<4;k++)
+            map_page2m(p,0x3800000u+k*0x200000u,pb+(u64)k*0x200000u,0x83); // ISO 引导时的模块镜像区
     }
     if(!i){
-        p->dir[CANVAS>>22]=0x1c00000|0x87;
-        p->dir[BACK>>22]=0x2000000|0x87;
-        p->dir[TM>>22]=0x2400000|0x85;
-        p->dir[ATLAS>>22]=0x2c00000|0x85;
-        p->dir[PAD>>22]=0x2800000|0x85;
-        p->dir[24]=0x3000000|0x87; // 截屏缓冲 1（48MB）
-        p->dir[25]=0x3c00000|0x87; // 截屏缓冲 2（60MB）
-    }else if(i<=3)p->dir[9+i-1]=(8+i)*SIZE|0x83;
-    else if(i==5)p->dir[9]=(8+1)*SIZE|0x83; // 设置窗口缓冲区位于 TM 区偏移 2MB
-    else if(i==6)p->dir[10]=(8+2)*SIZE|0x83; // 工具窗口缓冲区位于 PAD 区偏移 1MB
-    else if(i==7)p->dir[ATLAS>>22]=0x2c00000|0x83; // 查看器缓冲区位于 ATLAS 区尾部（VIEWBUF）
-    else if(i==8)p->dir[BACK>>22]=0x2000000|0x87; // 桌面层直接绘制到 BACK 缓冲区
+        map_page2m(p,CANVAS,0x1c00000,0x87);
+        map_page2m(p,CANVAS+0x200000,0x1e00000,0x87);
+        map_page2m(p,BACK,0x2000000,0x87);
+        map_page2m(p,BACK+0x200000,0x2200000,0x87);
+        map_page2m(p,TM,0x2400000,0x85);
+        map_page2m(p,TM+0x200000,0x2600000,0x85);
+        map_page2m(p,ATLAS,0x2c00000,0x85);
+        map_page2m(p,ATLAS+0x200000,0x2e00000,0x85);
+        map_page2m(p,PAD,0x2800000,0x85);
+        map_page2m(p,PAD+0x200000,0x2a00000,0x85);
+        map_page2m(p,0x6000000,0x3000000,0x87); // 截屏缓冲 1（48MB）
+        map_page2m(p,0x6200000,0x3200000,0x87);
+        map_page2m(p,0x6400000,0x3c00000,0x87); // 截屏缓冲 2（60MB）
+        map_page2m(p,0x6600000,0x3e00000,0x87);
+    }else if(i<=3){
+        map_page2m(p,(8+i)*SIZE,(8+i)*SIZE,0x83);
+        map_page2m(p,(8+i)*SIZE+0x200000,(8+i)*SIZE+0x200000,0x83);
+    }else if(i==5){
+        map_page2m(p,9*SIZE,9*SIZE,0x83);      // 设置窗口缓冲区位于 TM 区偏移 2MB
+        map_page2m(p,9*SIZE+0x200000,9*SIZE+0x200000,0x83);
+    }else if(i==6){
+        map_page2m(p,10*SIZE,10*SIZE,0x83);    // 工具窗口缓冲区位于 PAD 区偏移 1MB
+        map_page2m(p,10*SIZE+0x200000,10*SIZE+0x200000,0x83);
+    }else if(i==7){
+        map_page2m(p,ATLAS,0x2c00000,0x83);    // 查看器缓冲区位于 ATLAS 区尾部（VIEWBUF）
+        map_page2m(p,ATLAS+0x200000,0x2e00000,0x83);
+    }else if(i==8){
+        map_page2m(p,BACK,0x2000000,0x87);     // 桌面层直接绘制到 BACK 缓冲区
+        map_page2m(p,BACK+0x200000,0x2200000,0x87);
+    }
     Frame *f=(Frame*)(p->stack+sizeof p->stack)-1;
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
-    if(image){copy((void*)dst,image,bytes);p->table[0]&=~2u;f->ip=BASE;}
+    if(image){copy((void*)dst,image,bytes);p->pt[0]&=~2ULL;f->ip=BASE;}
     else{
         const char *names[]={"/System/Apps/Dwm.exe","/System/Apps/Pulse.exe","/System/Apps/Memo.exe","/System/Apps/Atlas.exe","/System/Apps/Beacon.exe","/System/Apps/Settings.exe","/System/Apps/Tools.exe","/System/Apps/Viewer.exe","/System/Apps/Desktop.exe","/System/Apps/Unused.exe"};
-        f->ip=load_pe(names[i],dst,BASE,0x3e0000,p->table);
+        f->ip=load_pe(names[i],dst,BASE,0x3e0000,p->pt);
         if(i<4 || i>=5)head[i]=tail[i]=0;
         heartbeat[i]=ticks;pending[i]=0;
         {
@@ -167,10 +218,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             stats.proc[i]=(Process){1,0,0,0,kb,0,++instance};
         }
     }
-    if(dst!=phys){
-        tasks[current].dir[12]=0;
-        asm volatile("invlpg (%0)"::"r"(dst):"memory");
-    }
+    if(paging)unmap_scratch();
     f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
         if(i<8){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
@@ -180,8 +228,8 @@ static Frame *activate(unsigned i){
     current=i;
     Task *p=tasks+i;
     if(i<5)stats.proc[i].runs++;
-    tss[1]=(u32)(p->stack+sizeof p->stack);
-    asm volatile("mov %0,%%cr3"::"r"(p->dir):"memory");
+    tss.rsp0=(u64)(p->stack+sizeof p->stack);
+    asm volatile("mov %0,%%cr3"::"r"((u64)p->pml4):"memory");
     stamp=clock_now();
     return p->saved;
 }
@@ -201,7 +249,7 @@ static int valid(unsigned a,unsigned n,int write){
     if(a<BASE || n>SIZE || a>BASE+SIZE-n)return 0;
     for(unsigned j=(a-BASE)>>12;j<=(a-BASE+n-1)>>12;j++){
         unsigned mask=write?7:5;
-        if((tasks[current].table[j]&mask)!=mask)return 0;
+        if((tasks[current].pt[j]&mask)!=mask)return 0;
     }
     return 1;
 }
@@ -599,7 +647,7 @@ static void tick_housekeeping(void){
 static void fault_task(unsigned v,Frame *f){
     Task *p=tasks+current;
     p->alive=0;if(current<10)stats.proc[current].alive=0;
-    unsigned fault;
+    u64 fault;
     asm volatile("mov %%cr2,%0":"=r"(fault));
     if(current==6 && !(tests&1) && v==13 && f->ip==BASE+14){
         tests|=1;logline("PASS denied input and port IO");
@@ -620,7 +668,7 @@ static void fault_task(unsigned v,Frame *f){
 }
 Frame *dispatch(Frame *f){
     unsigned v=f->vector;
-    if(v==2 || v==18)fatal(v==2?"NON-MASKABLE INTERRUPT":"MACHINE CHECK",v,f->error,f->ip,0,current);
+    if(v==2 || v==18)fatal(v==2?"NON-MASKABLE INTERRUPT":"MACHINE CHECK",v,(unsigned)f->error,(unsigned)f->ip,0,current);
     if(v>=32 && v<48){
         irq(v-32);
         if(v==32){
@@ -631,19 +679,20 @@ Frame *dispatch(Frame *f){
             if(ticks%25==0)tick_housekeeping();
         }
         if(!(f->cs&3) || v!=32)return f;
-    } else if(!(f->cs&3)){unsigned cr2;asm volatile("mov %%cr2,%0":"=r"(cr2));fatal("KERNEL EXCEPTION",v,f->error,f->ip,cr2,current);}
+    } else if(!(f->cs&3)){u64 cr2;asm volatile("mov %%cr2,%0":"=r"(cr2));fatal("KERNEL EXCEPTION",v,(unsigned)f->error,(unsigned)f->ip,(unsigned)cr2,current);}
     Task *p=tasks+current;
     p->saved=f;
     if(v<32) fault_task(v,f);
     else if(v==48){
-        f->eax=syscall(p,f->eax,f->ebx);
+        f->rax=(u64)(unsigned)syscall(p,(unsigned)f->rax,(u32)f->rbx);
         if(p->alive && !p->sleeping)return f;
     }
     return schedule();
 }
 void kmain(void){
-    serial_init();logline("Statky protected mode");
+    serial_init();logline("Statky 64-bit protected mode");
     tables();devices_init();
+    video.map=kmap_phys;
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
     create(1,CLIENT|MANAGE,0,0);create(2,CLIENT,0,0);
     // int 48(KEY), require -1, then attempt OUT. Unexpected success hits UD2.
@@ -659,8 +708,6 @@ void kmain(void){
     registry[0].app=7;regChosen[0]=0;regCount=1; // 系统默认关联：.txt 由文件查看器打开
     period=clock_now();
     Frame *f=activate(0);
-    asm volatile("mov %%cr4,%%eax; or $16,%%eax; mov %%eax,%%cr4;"
-                 "mov %%cr0,%%eax; or $0x80010004,%%eax; mov %%eax,%%cr0":::"eax","memory");
     paging=1;
     // Fetch the internet clock before any task runs. The driver only touches
     // its own identity-mapped buffers, so the kernel page directory is fine.

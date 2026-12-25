@@ -1,9 +1,10 @@
-param([switch]$Test,[switch]$Rom,[string]$Qemu=$env:STATKY_QEMU)
+param([switch]$Test,[switch]$Rom,[string]$Qemu=$env:STATKY_QEMU,[string]$Accel=$env:STATKY_ACCEL)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if (!(Test-Path 'build/Statky.img')) { & ./build.ps1 }
 if (!$Qemu) {
-    foreach ($name in 'qemu-system-i386.exe','qemu-system-x86_64.exe') {
+    # Prefer the x86_64 build: it is the one compiled with WHPX support.
+    foreach ($name in 'qemu-system-x86_64.exe','qemu-system-i386.exe') {
         if (Test-Path "$PSScriptRoot\qemu\$name") { $Qemu="$PSScriptRoot\qemu\$name"; break }
         $candidate=Get-Command $name -ErrorAction Ignore
         if ($candidate) { $Qemu=$candidate.Source; break }
@@ -13,7 +14,11 @@ if (!$Qemu) {
 if (!$Qemu -or !(Test-Path -LiteralPath $Qemu)) {
     throw 'Standard QEMU for Windows required. Install it or pass -Qemu C:\path\qemu-system-x86_64.exe'
 }
-$opts=@('-machine','pc,vmport=on','-accel','tcg','-cpu','qemu32','-m','64','-vga','vmware','-netdev','user,id=n0','-device','rtl8139,netdev=n0')
+# TCG software emulation is the default. WHPX is opt-in only (-Accel whpx):
+# do NOT enable the HypervisorPlatform Windows feature, it conflicts with
+# VMware Workstation on this machine.
+if (!$Accel) { $Accel='tcg' }
+$opts=@('-machine','pc,vmport=on','-accel',$Accel,'-cpu','qemu64','-m','512','-vga','vmware','-netdev','user,id=n0','-device','rtl8139,netdev=n0')
 $firmware=Join-Path (Split-Path -Parent $Qemu) "share"
 if (Test-Path "$firmware\bios-256k.bin") { $opts+=@("-L",$firmware) }
 if ($Rom) { $opts+=@('-bios','build/test.rom') }

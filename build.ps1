@@ -12,34 +12,43 @@ function Invoke-Compiler($tool, [string[]]$options) {
 New-Item -ItemType Directory build -Force | Out-Null
 if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
 $flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
-function New-Binary($name,$sources,$link) {
+function New-Binary($name,$sources,$link,[switch]$Kernel64) {
     $objs = foreach($src in $sources){
         $obj="build/$([IO.Path]::GetFileNameWithoutExtension($src)).o"
         $extra=@()
-        if($src -like 'user/*'){$extra=@('-DUSER')}
+        if($Kernel64){$extra=@('--target=x86_64-none-elf','-march=x86-64','-mno-mmx','-mno-sse','-mno-red-zone','-fno-pic','-mcmodel=small','-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast')}
+        elseif($src -like 'user/*'){$extra=@('-DUSER')}
         Invoke-Compiler clang ($flags+$extra+@($src,'-o',$obj))
         $obj
     }
-    Invoke-Compiler ld.lld (@('-m','elf_i386','--build-id=none','-o',"build/$name.elf")+$link+@($objs))
+    $em=if($Kernel64){'elf_x86_64'}else{'elf_i386'}
+    Invoke-Compiler ld.lld (@('-m',$em,'--build-id=none','-o',"build/$name.elf")+$link+@($objs))
     Invoke-Compiler llvm-objcopy @('-O','binary',"build/$name.elf","build/$name.bin")
 }
 New-Binary boot @('boot/start.S') @('-Ttext=0x7c00')
 function New-PE($name,$src,$base,$entry) {
     $out="build/system/$name"
-    $opt=@('--target=i686-pc-windows-msvc','-march=i586','-mno-sse','-mno-mmx','-Os','-ffreestanding','-fno-stack-protector','-Wall','-Wextra','-Werror','-Wno-unused-function','-Iuser','-c')
-    $extra=@()
-    if($entry -eq 'app') { $opt+='-DUSER'; if($name -ne 'Beacon.exe'){$extra+='build/font.obj'} }
-    else { $extra+='/driver' }
-    Invoke-Compiler clang ($opt+@($src,'-o',"build/$name.obj"))
-    Invoke-Compiler ld.lld (@('-flavor','link','/machine:x86','/nodefaultlib','/fixed','/subsystem:native','/safeseh:no','/timestamp:0',"/entry:$entry","/base:$base","/out:$out","build/$name.obj")+$extra)
+    if($entry -eq 'app') {
+        $opt=@('--target=i686-pc-windows-msvc','-march=i586','-mno-sse','-mno-mmx','-Os','-ffreestanding','-fno-stack-protector','-Wall','-Wextra','-Werror','-Wno-unused-function','-Iuser','-DUSER','-c')
+        $extra=@()
+        if($name -ne 'Beacon.exe'){$extra+='build/font.obj'}
+        Invoke-Compiler clang ($opt+@($src,'-o',"build/$name.obj"))
+        Invoke-Compiler ld.lld (@('-flavor','link','/machine:x86','/nodefaultlib','/fixed','/subsystem:native','/safeseh:no','/timestamp:0',"/entry:$entry","/base:$base","/out:$out","build/$name.obj")+$extra)
+    } else {
+        $opt=@('--target=x86_64-pc-windows-msvc','-march=x86-64','-mno-sse','-mno-mmx','-mno-red-zone','-Os','-ffreestanding','-fno-stack-protector','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast','-Iuser','-c')
+        Invoke-Compiler clang ($opt+@($src,'-o',"build/$name.obj"))
+        Invoke-Compiler ld.lld (@('-flavor','link','/machine:x64','/nodefaultlib','/fixed','/subsystem:native','/timestamp:0',"/entry:$entry","/base:$base","/out:$out","build/$name.obj"))
+    }
 }
 New-Item -ItemType Directory build/system -Force | Out-Null
 & node tools/icons.js
 if ($LASTEXITCODE) {throw "Icon build failed"}
+& node tools/iconlib.js
+if ($LASTEXITCODE) {throw "Icon library build failed"}
 Invoke-Compiler clang @('--target=i686-pc-windows-msvc','-c','user/font.S','-o','build/font.obj')
-New-PE Canvas.sys drivers/display.c 0x280000 DriverEntry
-New-PE Pointer.sys drivers/input.c 0x2c0000 DriverEntry
-New-PE Net.sys drivers/net.c 0x2c8000 DriverEntry
+New-PE Canvas.sys drivers/display.c 0x300000 DriverEntry
+New-PE Pointer.sys drivers/input.c 0x340000 DriverEntry
+New-PE Net.sys drivers/net.c 0x380000 DriverEntry
 New-PE Beacon.exe user/beacon.c 0x4000000 app
 New-PE Dwm.exe user/dwm.c 0x4000000 app
 New-PE Desktop.exe user/desktop.c 0x4000000 app
@@ -52,7 +61,7 @@ New-PE Viewer.exe user/viewer.c 0x4000000 app
 $atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $offset=4+2*[BitConverter]::ToInt32($atlas,0)
 [IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
-New-Binary kernel @('kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/fs.c','kernel/panic.c') @('-T','kernel/layout.ld')
+New-Binary kernel @('kernel/entry32.S','kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/fs.c','kernel/panic.c') @('-T','kernel/layout.ld') -Kernel64
 
 # Disk 0: legacy 512-byte boot sector + kernel payload at LBA 0..1023, with an
 # MBR partition entry inside sector 0 pointing at the StatFS volume at LBA 1024.

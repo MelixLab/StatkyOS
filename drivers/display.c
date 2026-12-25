@@ -64,17 +64,10 @@ static void svga_write(unsigned index, u32 value) {
     outl((u16)(iobase + 1), value);
 }
 
-/* VMware SVGA 命令 FIFO：页目录第 13 项临时把 0x3400000 指向 FIFO 所在 4MB 物理页 */
+/* VMware SVGA 命令 FIFO：内核通过 map 回调把临时窗口指向 FIFO 所在物理页 */
 static volatile u32 *fifo_view(void) {
-    unsigned cr0;
-    asm volatile("mov %%cr0,%0" : "=r"(cr0));
-    if (!(cr0 & 0x80000000u)) return (volatile u32 *)fifo_phys;
-    unsigned cr3;
-    asm volatile("mov %%cr3,%0" : "=r"(cr3));
-    volatile u32 *pd = (volatile u32 *)(cr3 & ~0xfffu);
-    pd[13] = (fifo_phys & 0xffc00000u) | 0x93u;
-    asm volatile("invlpg (%0)" :: "r"(0x3400000u) : "memory");
-    return (volatile u32 *)(0x3400000u + (fifo_phys & 0x3fffffu));
+    if (gpuSelf && gpuSelf->map) return (volatile u32 *)gpuSelf->map(fifo_phys);
+    return (volatile u32 *)(u64)fifo_phys;
 }
 static void svga_update(unsigned x, unsigned y, unsigned w, unsigned h) {
     volatile u32 *f = fifo_view();
@@ -105,10 +98,10 @@ static void gpu_account(unsigned pixels,int copy){
     }
 }
 
-static void paint(const u32 *buf, Rect *r) {
+static void SYSV paint(const u32 *buf, Rect *r) {
     for (unsigned j = 0; j < r->h; j++) {
         unsigned srcOff = (r->y + j) * scrw + r->x;
-        u32 *dst = (u32 *)((u8 *)fb + (unsigned long)(r->y + j) * stride) + r->x;
+        u32 *dst = (u32 *)((u8 *)fb + (u64)(r->y + j) * stride) + r->x;
         const u32 *src = buf + srcOff;
         unsigned n = r->w;
         asm volatile("rep movsl" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
@@ -141,7 +134,7 @@ static int vmware_mode(unsigned w, unsigned h) {
     stride = (bpl >= w * 4 && bpl <= w * 8) ? bpl : w * 4;
     return 1;
 }
-static int setmode(unsigned w, unsigned h) {
+static int SYSV setmode(unsigned w, unsigned h) {
     if (w < 640 || h < 480 || w > 2048 || h > 1280) return 0;
     if ((u32)w * h * 4 > SIZE || (u32)w * h * 4 > vram_bytes) return 0;
     return vmware ? vmware_mode(w, h) : qemu_mode(w, h);
@@ -159,7 +152,7 @@ static int qemu_vga(unsigned dev, unsigned fn, Display *d) {
     if (!vram) vram = 16384;
     vram_bytes = vram * 1024u;
     if (!qemu_mode(WIDTH, HEIGHT)) return 0;
-    fb = (u32 *)base;
+    fb = (u32 *)(u64)base;
     vmware = 0;
     gpu_name = "QEMU Standard VGA";
     d->base = base;
@@ -202,7 +195,7 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
     vram_bytes = vram ? vram : 16u * 1024u * 1024u;
     if ((u32)mem_size > 0x40000u) mem_size = 0x40000u;
 
-    volatile u32 *f = (volatile u32 *)mem_start;
+    volatile u32 *f = (volatile u32 *)(u64)mem_start;
     u32 min = 0x400u, max = mem_size & ~3u;
     f[0] = min; f[1] = max; f[2] = min; f[3] = min;
     asm volatile("" ::: "memory");
@@ -210,7 +203,7 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
     if (!vmware_mode(WIDTH, HEIGHT)) return 0;
 
     fifo_phys = mem_start;
-    fb = (u32 *)base;
+    fb = (u32 *)(u64)base;
     vmware = 1;
     gpu_name = devid == 0x0710u ? "VMware SVGA 3" : "VMware SVGA II";
     d->base = base;
@@ -226,7 +219,7 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
     return 1;
 }
 
-int DriverEntry(Display *d) {
+int SYSV DriverEntry(Display *d) {
     gpuSelf = d;
     for (unsigned dev = 0; dev < 32; dev++) {
         for (unsigned fn = 0; fn < 8; fn++) {

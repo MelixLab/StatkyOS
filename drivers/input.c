@@ -38,13 +38,13 @@ static void keyboard(u8 b){
     if(shift && c>='a' && c<='z') c-=32;
     if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
 }
-int key(void){
+int SYSV key(void){
     if(head==tail)return 0;
     int c=keys[head]; head=(head+1)&63;return c;
 }
 
 
-static void interrupt(void){
+static void SYSV interrupt(void){
     u8 status=inb(0x64);
     if(!(status&1))return;
     u8 b=inb(0x60);
@@ -58,7 +58,7 @@ static Packet vm(u32 cmd,u32 arg){
     asm volatile("inl %%dx,%%eax":"+a"(p.ax),"+b"(p.bx),"+c"(p.cx),"+d"(p.dx)::"memory");
     return p;
 }
-static unsigned pointer(void){
+static unsigned SYSV pointer(void){
     if(self){sw=self->width?self->width:WIDTH;sh=self->height?self->height:HEIGHT;}
     if(!absolute)return relative();
     for(int i=0;i<64;i++){
@@ -72,7 +72,7 @@ static unsigned pointer(void){
     }
     return relative();
 }
-int DriverEntry(Input *d){
+int SYSV DriverEntry(Input *d){
     self=d;
     command(0xad); command(0xa7);
     for(int i=0;i<32 && (inb(0x64)&1);i++)inb(0x60);

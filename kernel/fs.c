@@ -29,7 +29,7 @@ typedef struct {
 
 static VolumeState vols[2];
 static u8 secbuf[512];
-static u8 iobuf[1024*1024];
+static u8 iobuf[1280*1024];
 
 static void zero(void *d,unsigned n){for(unsigned i=0;i<n;i++)((u8*)d)[i]=0;}
 static void copyb(void *d,const void *s,unsigned n){
