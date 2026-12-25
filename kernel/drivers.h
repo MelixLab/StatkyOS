@@ -23,7 +23,7 @@ typedef struct {
 extern Display video;
 extern Input input;
 extern Net net;
-extern unsigned ticks,sectors,mem_total_kb,loaded_kb;
+extern unsigned ticks,sectors,mem_total_kb,loaded_kb,loaded_pe32;
 void mem_init(void);
 unsigned payload_base(void);
 void serial_init(void);

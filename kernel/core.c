@@ -215,7 +215,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             // framebuffer regions that only this process owns.
             unsigned kb=loaded_kb+(sizeof p->stack>>10);
             if(i==0)kb+=3*SIZE/1024;      // compositor: canvas, back buffer, window slots
-            stats.proc[i]=(Process){1,0,0,0,kb,0,++instance};
+            stats.proc[i]=(Process){1,0,0,0,kb,0,++instance,loaded_pe32?1u:0u};
         }
     }
     if(paging)unmap_scratch();

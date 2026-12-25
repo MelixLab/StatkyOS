@@ -33,7 +33,7 @@ typedef struct { char ext[8]; unsigned app,mask,chosen; int result; } RegReq;
 typedef struct { unsigned vol,inode,app; int result; char name[28]; } OpenReq;
 typedef struct { unsigned x,y,w,h; } Rect;
 typedef struct {
-    unsigned alive,paused,runs,cpu,privateKB,updates,instance;
+    unsigned alive,paused,runs,cpu,privateKB,updates,instance,compat;
 } Process;
 typedef struct {
     Process proc[10];

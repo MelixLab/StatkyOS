@@ -3,6 +3,7 @@
 // PE32 loader. Modules are read from the StatFS system volume (disk 0).
 static u8 *image;
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
+unsigned loaded_pe32; // 1 when the last loaded module is a 32-bit PE32 image
 unsigned sectors;
 unsigned payload_base(void){
     unsigned b=*(volatile u32*)0x504;
@@ -20,6 +21,7 @@ u32 load_pe(const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
     unsigned size=(unsigned)len,h=word(60);
     unsigned opt=h+24,magic=half(opt);
     int pe64=magic==0x20b;
+    loaded_pe32=half(h+4)==0x14c;
     if(half(0)!=0x5a4d || h>size-136 || word(h)!=0x4550 ||
        !(half(h+4)==0x14c || half(h+4)==0x8664) ||
        !(magic==0x10b || pe64) ||

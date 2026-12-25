@@ -215,7 +215,8 @@ static void row(int i,int y){
     box(693,y,130,ROW_H,0,mix(base,0x55b4ff,clamp(mem/42,0,190)));
     if(sel)box(214,y+7,3,20,1,BLUE);
     icon(238,y+5,i==4?6:i==5?8:i==6?9:i==7?5:i==8?3:i,24);
-    label(270,y+6,files[i],INK,0);
+    int ex=label(270,y+6,files[i],INK,0);
+    if(p->compat)label(ex+8,y+8,"兼容模式",DIM,0);
     if(p->paused)label(460,y+6,"已暂停",DIM,0);
     char buf[16];
     putnum(buf,0,cpu,"%");
