@@ -7,6 +7,9 @@ static u32 fifo_phys;
 static const char *gpu_name;
 static unsigned scrw=WIDTH, scrh=HEIGHT, stride=WIDTH*4;
 static u32 vram_bytes=16*1024*1024;
+// GPU usage accounting: pixels pushed per interval give the 3D/copy load.
+static unsigned gpuCmds,gpuPixels, copyPixels;
+static Display *gpuSelf;
 
 static void wrmsr(unsigned reg, u32 lo, u32 hi) {
     asm volatile("wrmsr" :: "c"(reg), "a"(lo), "d"(hi));
@@ -86,6 +89,21 @@ static void svga_update(unsigned x, unsigned y, unsigned w, unsigned h) {
     asm volatile("" ::: "memory");
     f[2] = next;
 }
+// GPU usage accounting: pixels pushed since the last kernel sample.
+static unsigned gpuCmds,gpuPixels,copyPixels;
+static Display *gpuSelf;
+static void gpu_account(unsigned pixels,int copy){
+    gpuCmds++;
+    gpuPixels+=pixels;
+    if(copy)copyPixels+=pixels;
+    if(gpuSelf){
+        gpuSelf->rawPixels=gpuPixels;
+        gpuSelf->rawCopyPixels=copyPixels;
+        gpuSelf->rawCommands=gpuCmds;
+        unsigned used=scrw*scrh*4/1024;
+        gpuSelf->vramUsedKB=used<vram_bytes/1024?used:vram_bytes/1024;
+    }
+}
 
 static void paint(const u32 *buf, Rect *r) {
     for (unsigned j = 0; j < r->h; j++) {
@@ -97,6 +115,7 @@ static void paint(const u32 *buf, Rect *r) {
     }
     asm volatile("sfence" ::: "memory");
     if (vmware) svga_update(r->x, r->y, r->w, r->h);
+    gpu_account(r->w*r->h,vmware);
 }
 
 static int qemu_mode(unsigned w, unsigned h) {
@@ -208,6 +227,7 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
 }
 
 int DriverEntry(Display *d) {
+    gpuSelf = d;
     for (unsigned dev = 0; dev < 32; dev++) {
         for (unsigned fn = 0; fn < 8; fn++) {
             if (qemu_vga(dev, fn, d)) return 1;

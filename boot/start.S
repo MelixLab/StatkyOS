@@ -12,6 +12,7 @@ real:
     mov $0x7c00,%sp
     sti
     mov %dl,disk
+    call e820
 read:
     mov disk,%dl
     mov $packet,%si
@@ -35,6 +36,33 @@ read:
     or $1,%al
     mov %eax,%cr0
     ljmpl $8,$protected
+
+# Collect the BIOS E820 memory map at 0x600 (count) / 0x610 (24-byte entries).
+e820:
+    movl $0,0x600
+    xor %ebx,%ebx
+    mov $0x610,%di
+    xor %ax,%ax
+    mov %ax,%es
+eloop:
+    xor %ax,%ax
+    mov %ax,%es
+    mov $0xe820,%eax
+    mov $0x534d4150,%edx
+    mov $24,%ecx
+    movl $1,0x610+20(%di)
+    int $0x15
+    jc edone
+    cmp $0x534d4150,%eax
+    jne edone
+    incl 0x600
+    add $24,%di
+    test %ebx,%ebx
+    jz edone
+    cmp $0x610+64*24,%di
+    jb eloop
+edone:
+    ret
 
 # Try a BIOS linear framebuffer before falling back to the PCI driver.
 video:

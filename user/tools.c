@@ -92,7 +92,7 @@ static void calc_key(unsigned k){
 static void calc_page(void){
     box(40,74,600,82,14,0xf4f7fd);
     if(op && !err){
-        char e[20];int n=0;fmt(acc,e);for(;e[n];n++);e[n++]=' ';e[n++]=op;e[n]=0;
+        char e[20];int n=0;fmt(acc,e);while(e[n])n++;e[n++]=' ';e[n++]=op;e[n]=0;
         label(58,83,e,DIM,0);
     }
     char buf[16];
@@ -182,7 +182,7 @@ static void tabs(void){
         if(i==view)box(32+i*96,50,42,3,1,BLUE);
     }
     box(0,53,CW,1,0,LINE);
-    box(CW-118,22,7,7,3,GREEN);label(CW-103,14,"实时更新",DIM,0);
+
 }
 static void paint(void){
     box(0,0,CW,CH,0,WHITE);

@@ -1,9 +1,17 @@
 #pragma once
 #include "../abi.h"
 extern const u8 font[];
-enum { INK=0x162137, DIM=0x5b6a82, LINE=0xe4e9f1, BLUE=0x325ee8, WHITE=0xffffff, GREEN=0x078e79 };
+enum { INK=0x202124, DIM=0x565b61, LINE=0xe5e6e8, PANEL=0xf5f6f8, ACTIVE=0xe5f1fc, BLUE=0x0067c0, WHITE=0xffffff, GREEN=0x078e79 };
+void *memcpy(void *d,const void *s,unsigned n){u8 *a=d;const u8 *b=s;while(n--)*a++=*b++;return d;}
+void *memset(void *d,int c,unsigned n){u8 *a=d;while(n--)*a++=(u8)c;return d;}
 static u32 *pixels;
 static int width,height;
+// Dirty-rectangle clip: active only when pixels == clipBase (the canvas).
+// Lets the compositor repaint just a damaged rectangle while dragging.
+static u32 *clipBase;
+static int clipOn,clipX0,clipY0,clipX1,clipY1,clipW,clipH;
+static void clip_to(u32 *base,int x0,int y0,int x1,int y1,int w,int h){clipBase=base;clipOn=1;clipX0=x0;clipY0=y0;clipX1=x1;clipY1=y1;clipW=w;clipH=h;}
+static void set_clip(u32 *base,int on,int x0,int y0,int x1,int y1){clipBase=base;clipOn=on;clipX0=x0;clipY0=y0;clipX1=x1;clipY1=y1;}
 static void target(u32 *buf,int w,int h){pixels=buf;width=w;height=h;}
 static int clamp(int a,int lo,int hi){return a<lo?lo:a>hi?hi:a;}
 static int ab(int a){return a<0?-a:a;}
@@ -13,9 +21,11 @@ static u32 mix(u32 a,u32 b,unsigned t){
     return rb|((((a&0xff00)*(256-t)+(b&0xff00)*t)>>8)&0xff00);
 }
 static void dot(int x,int y,u32 c){
+    if(clipOn && pixels==clipBase && (x<clipX0 || x>=clipX1 || y<clipY0 || y>=clipY1))return;
     if((unsigned)x<(unsigned)width && (unsigned)y<(unsigned)height)pixels[y*width+x]=c;
 }
 static void blend(int x,int y,u32 c,int a){
+    if(clipOn && pixels==clipBase && (x<clipX0 || x>=clipX1 || y<clipY0 || y>=clipY1))return;
     if((unsigned)x<(unsigned)width && (unsigned)y<(unsigned)height){
         u32 *p=pixels+y*width+x;*p=mix(*p,c,clamp(a,0,256));
     }
@@ -92,11 +102,52 @@ extern const u32 icons[];
 static void icon(int x,int y,int id,int w){
     const int sizes[]={48,36,24,20};
     int off=0;
-    for(int i=0;i<4 && sizes[i]!=w;i++)off+=10*sizes[i]*sizes[i];
-    if(off>=10*(2304+1296+576+400) || id<0 || id>=10)return;
+    for(int i=0;i<4 && sizes[i]!=w;i++)off+=20*sizes[i]*sizes[i];
+    if(off>=20*(2304+1296+576+400) || id<0 || id>=20)return;
     const u32 *s=icons+off+id*w*w;
     for(int j=0;j<w;j++)for(int i=0;i<w;i++){
         u32 p=*s++;if(p>>24)blend(x+i,y+j,p&0xffffff,(p>>24)+1);
     }
 }
 
+// Antialiased vector navigation glyphs on a 20x20 grid (1/8 pixel units).
+static int isqrt(int v){int lo=0,hi=1024;while(lo<hi){int m=(lo+hi+1)>>1;if(m*m<=v)lo=m;else hi=m-1;}return lo;}
+static int nav_dist(int px,int py,int ax,int ay,int bx,int by){
+    int dx=bx-ax,dy=by-ay,l=dx*dx+dy*dy;
+    int t=l?((px-ax)*dx+(py-ay)*dy)*256/l:0;
+    if(t<0)t=0;if(t>256)t=256;
+    int qx=ax+(dx*t>>8)-px,qy=ay+(dy*t>>8)-py;
+    return isqrt(qx*qx+qy*qy);
+}
+static void nav_line(int x,int y,int ax,int ay,int bx,int by,u32 c,int hw){
+    int x0=(ax<bx?ax:bx)-hw-8,x1=(ax>bx?ax:bx)+hw+8;
+    int y0=(ay<by?ay:by)-hw-8,y1=(ay>by?ay:by)+hw+8;
+    if(x0<0)x0=0;if(y0<0)y0=0;if(x1>152)x1=152;if(y1>152)y1=152;
+    for(int j=y0>>3;j<=y1>>3;j++)for(int i=x0>>3;i<=x1>>3;i++){
+        int d=nav_dist(i*8+4,j*8+4,ax,ay,bx,by);
+        int a=hw+4-d;if(a<=0)continue;if(a>8)a=8;
+        blend(x+i,y+j,c,a*32);
+    }
+}
+static void nav_icon(int x,int y,int id,u32 c){
+    if(id==0||id==1){          // back / forward chevrons
+        int ex=id?56:104,mx=id?104:56;
+        nav_line(x,y,ex,32,mx,80,c,7);
+        nav_line(x,y,mx,80,ex,128,c,7);
+        return;
+    }
+    if(id==2){                 // up one level
+        nav_line(x,y,80,136,80,36,c,7);
+        nav_line(x,y,32,84,80,36,c,7);
+        nav_line(x,y,80,36,128,84,c,7);
+        return;
+    }
+    // Refresh: 1.5px open ring with a clockwise arrowhead, same stroke weight.
+    static const short cs[15]={0,-265,-512,-724,-887,-989,-1024,-989,-887,-724,-512,-265,0,265,512};
+    static const short sn[15]={1024,989,887,724,512,265,0,-265,-512,-724,-887,-989,-1024,-989,-887};
+    int px[15],py[15];
+    for(int k=0;k<15;k++){px[k]=80+((cs[k]*48)>>10);py[k]=80-((sn[k]*48)>>10);}
+    for(int k=0;k<14;k++)nav_line(x,y,px[k],py[k],px[k+1],py[k+1],c,6);
+    nav_line(x,y,116,28,95,17,c,6);
+    nav_line(x,y,116,28,93,41,c,6);
+}

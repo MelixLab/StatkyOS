@@ -4,11 +4,22 @@ typedef struct {
     u32 base; void (*paint)(const u32 *,Rect *);
     u32 vendor,device,vramKB,accel,wc; const char *name;
     unsigned width,height,stride; int (*setmode)(unsigned,unsigned);
+    // Live GPU usage reported to the task manager (raw counters; the kernel
+    // turns them into percentages and memory figures).
+    unsigned gpu3d,copyPct,vramUsedKB,sharedTotalKB,sharedUsedKB,commands;
+    unsigned rawPixels,rawCopyPixels,rawCommands;
 } Display;
 typedef struct {void (*irq)(void); unsigned (*pointer)(void); int (*key)(void); unsigned absolute; unsigned width,height;} Input;
+typedef struct {
+    unsigned present,link,speed,rx,tx;
+    u8 mac[6];
+    char name[24];
+    int (*ntp)(unsigned *utc);
+} Net;
 extern Display video;
 extern Input input;
-extern unsigned ticks,sectors,mem_total_kb;
+extern Net net;
+extern unsigned ticks,sectors,mem_total_kb,loaded_kb;
 void mem_init(void);
 unsigned payload_base(void);
 void serial_init(void);
@@ -16,10 +27,20 @@ void logline(const char *);
 void panic(const char *) __attribute__((noreturn));
 void devices_init(void);
 void irq(unsigned);
-void mount(void);
 void read_rtc(Clock *c);
 u32 load_pe(const char *,u32,u32,u32,u32 *);
-int catalog(Catalog *);
-int save_document(const Document *);
+void fs_init(void);
+int ata_identify(int,DiskInfo *);
+int fs_stat(int,Volume *);
+int fs_table(int,u32,FsReq *);
+int fs_lookup(int,const char *,u32 *);
+int fs_read(int,u32,void *,u32);
+u32 fs_size(int,u32);
+int fs_write(int,u32,const void *,u32);
+int fs_create(int,u32,const char *,u8);
+int fs_delete(int,u32);
+int fs_rename(int,u32,const char *);
+int fs_read_image(int,const char *,void **);
+u32 fs_dir_bytes(int,const char *);
 
 void fatal(const char*, unsigned,unsigned,unsigned,unsigned,unsigned) __attribute__((noreturn));

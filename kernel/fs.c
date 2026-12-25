@@ -5,7 +5,7 @@
 // Files are stored as a contiguous block extent recorded in the inode.
 
 #define INODES 256
-#define INODE_BLOCKS 24
+#define INODE_BLOCKS 26
 #define MAX_BMAP 16
 #define FS_MAGIC "STATFS01"
 #define PART_TYPE 0x7a
@@ -29,8 +29,7 @@ typedef struct {
 
 static VolumeState vols[2];
 static u8 secbuf[512];
-static u8 iobuf[768*1024];
-unsigned sectors;
+static u8 iobuf[1024*1024];
 
 static void zero(void *d,unsigned n){for(unsigned i=0;i<n;i++)((u8*)d)[i]=0;}
 static void copyb(void *d,const void *s,unsigned n){
@@ -123,8 +122,11 @@ static int fs_mount_vol(int vol){
         int ok=1;for(int i=0;i<8;i++)if(((u8*)&v->sb.magic)[i]!=magic[i])ok=0;
         if(!ok || v->sb.version!=1 || v->sb.inodeCount!=INODES || v->sb.inodeBlocks!=INODE_BLOCKS)continue;
         if(v->sb.bitmapBlocks>MAX_BMAP || v->sb.dataStart>=v->sectors)continue;
-        for(u32 b=0;b<INODE_BLOCKS;b++)
-            if(!vol_read(vol,v->sb.inodeStart+b,(u8*)v->inode+b*512))return 0;
+        for(u32 b=0;b<INODE_BLOCKS;b++){
+            if(!vol_read(vol,v->sb.inodeStart+b,secbuf))return 0;
+            for(u32 k=0;k<10 && b*10+k<INODES;k++)
+                copyb(&v->inode[b*10+k],secbuf+k*sizeof(Inode),sizeof(Inode));
+        }
         for(u32 b=0;b<v->sb.bitmapBlocks;b++)
             if(!vol_read(vol,v->sb.bitmapStart+b,v->bitmap+b*512))return 0;
         v->present=1;v->dirtyBmap=0;
@@ -133,7 +135,10 @@ static int fs_mount_vol(int vol){
     return 0;
 }
 void fs_init(void){
-    for(int i=0;i<2;i++)fs_mount_vol(i);
+    for(int i=0;i<2;i++){
+        int ok=fs_mount_vol(i);
+        logline(ok?(i?"Disk1 mounted":"Disk0 mounted"):(i?"Disk1 unmounted":"Disk0 unmounted"));
+    }
 }
 
 // ---- Block bitmap ----
@@ -347,6 +352,24 @@ int fs_rename(int vol,u32 inode,const char *name){
     return flush_meta(vol)?0:-1;
 }
 
+// Recursive byte total of a directory subtree (used by Settings storage page).
+static u32 dir_bytes(VolumeState *v,u32 node,int depth){
+    if(depth>8)return 0;
+    u32 sum=0;
+    for(u32 i=1;i<INODES;i++){
+        Inode *n=&v->inode[i];
+        if(!n->type || n->parent!=node)continue;
+        if(n->type==TYPE_DIR)sum+=dir_bytes(v,i,depth+1);
+        else sum+=n->size;
+    }
+    return sum;
+}
+u32 fs_dir_bytes(int vol,const char *path){
+    if(vol<0 || vol>1 || !vols[vol].present)return 0;
+    u32 inode;
+    if(fs_lookup(vol,path,&inode)<0)return 0;
+    return dir_bytes(&vols[vol],inode,0);
+}
 // Module image access for the PE loader.
 int fs_read_image(int vol,const char *path,void **buf){
     u32 inode;

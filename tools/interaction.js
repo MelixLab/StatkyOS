@@ -9,7 +9,7 @@ function send(execute,args={}){
  });
 }
 async function boot(image='build/Statky.img'){
- vm=spawn('qemu/qemu-system-i386.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu32','-m','64','-vga','std','-net','none','-display','none','-qmp','stdio','-serial','file:build/interaction.log','-drive','file='+image+',format=raw,if=ide,snapshot=on','-drive','file=build/interaction.img,format=raw,if=ide,index=1'],{windowsHide:true});
+ vm=spawn('qemu/qemu-system-i386.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu32','-m','64','-vga','vmware','-net','none','-display','none','-qmp','stdio','-serial','file:build/interaction.log','-drive','file='+image+',format=raw,if=ide,snapshot=on','-drive','file=build/interaction.img,format=raw,if=ide,index=1'],{windowsHide:true});
  vm.stderr.pipe(process.stderr);
  readline.createInterface({input:vm.stdout}).on('line',line=>{
   const m=JSON.parse(line);

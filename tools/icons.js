@@ -1,121 +1,232 @@
-// Original 48-unit vector artwork. Rasterize each output size independently.
-const fs=require('fs'),out=[];
-function grad(a,b,t){
- t=Math.max(0,Math.min(1,t));
- let col=0;
- for(let k=0;k<=16;k+=8)col|=Math.round(((a>>k)&255)*(1-t)+((b>>k)&255)*t)<<k;
- return col;
+// Original filled app icons (0..9) and Lucide system symbols (10..19).
+// Lucide (ISC, https://lucide.dev). Rasterize each size independently.
+const fs=require('fs');
+const COUNT=20,TINT=0x2563eb,STROKE=1.75,SCALE=2;
+// Filled symbols in a common 24-unit view box. The small system glyphs
+// below stay monochrome so they can sit next to labels.
+function artwork(id,x,y){
+ const rect=(l,t,w,h,r=0)=>{
+  const a=Math.max(l+r-x,0,x-l-w+r),b=Math.max(t+r-y,0,y-t-h+r);
+  return a*a+b*b<=r*r;
+ };
+ const disc=(cx,cy,r)=>(x-cx)**2+(y-cy)**2<=r*r;
+ const ramp=(a,b,t)=>{
+  t=Math.max(0,Math.min(1,t));
+  return [16,8,0].reduce((v,k)=>v|(Math.round(((a>>k)&255)*(1-t)+((b>>k)&255)*t)<<k),0);
+ };
+ const blue=ramp(0x25c4ff,0x0951cc,(y+x*.35-4)/21);
+ switch(id){
+ case 0:{
+  // Folded S with a common diagonal through the two bands.
+  const u=x+(y-12)*.32;
+  if(u<3||u>21)return 0;
+  if(y>=2&&y<7)return 0x139de8;
+  if(y>=17&&y<22)return 0x0948b6;
+  if(y>=7&&y<17&&Math.abs(u-3-(y-5)*1.29)<5)return 0x086ad8;
+  return 0;
+ }
+ case 1:{
+  // Three independent columns with a common baseline.
+  if(rect(2,11,5.6,10,1.5))return 0x13b5c5;
+  if(rect(9.2,3,5.6,18,1.5))return 0x1579e6;
+  if(rect(16.4,7,5.6,14,1.5))return 0x4956cc;
+  return 0;
+ }
+ case 2:
+  if(rect(3,2,18,20,3)){
+   if(x+y>36)return 0xe78211;
+   if(rect(6,7,12,1.6,.8)||rect(6,11,10,1.6,.8)||rect(6,15,6,1.6,.8))return 0x974418;
+   return ramp(0xffec94,0xffb42e,y/22);
+  }return 0;
+ case 3:
+  if(rect(1,8,22,13,2))return ramp(0xffdf58,0xffb327,(y-8)/13);
+  if(rect(3,6.6,18,6,1))return 0xfff6cd;
+  if(rect(1,3,10,9,2)||rect(1,5.4,22,10,2))return 0xed8813;
+  return 0;
+ case 4:
+  if(!rect(1,2,22,20,3))return 0;
+  if(disc(16,8,2.5))return 0xffeba1;
+  if(y>13+Math.abs(x-17)*.65)return 0x174fbc;
+  return y>10+Math.abs(x-7)*.72?0x09a7ae:ramp(0x5486ff,0x82e4ff,y/14);
+ case 5:
+  if(!rect(4,1,16,22,2)||x-y>13)return 0;
+  if(x>=14&&y<=7)return 0x77b6ef;
+  if(rect(7,10,10,1.5,.7)||rect(7,14,10,1.5,.7)||rect(7,18,6,1.5,.7))return 0x2060ac;
+  return ramp(0xe5f5ff,0x93c7fd,y/23);
+ case 6:
+  if(rect(8,8,8,8,1))return blue;
+  if(rect(4,4,16,16,3))return 0x435879;
+  if((rect(6,2,12,20)||rect(2,6,20,12))&&(x%4<2&&x>=6&&x<=18||y%4<2&&y>=6&&y<=18))return 0x8fa5bb;
+  return 0;
+ case 7:
+  if(disc(18,16,1.15))return 0x42f2bc;
+  if(rect(2,12,20,7,2))return 0x445774;
+  if(y>=5&&y<15&&Math.abs(x-12)<=7+(y-5)/3)return ramp(0xb5cadf,0x859ab4,(y-5)/9);
+  return 0;
+ case 8:{
+  // Six broad teeth separated by circular recesses.
+  const dx=Math.abs(x-12),dy=Math.abs(y-12);
+  const r=Math.hypot(dx,dy);
+  if(r>10.7)return 0;
+  if(r<3.78)return ramp(0x074671,0x148ec9,(y-8.2)/7.6);
+  if(r<4.98)return 0xf5f7fa;
+  const recess=Math.max(dy,dx*.8660254+dy*.5);
+  if(r*r+11.75*11.75-23.5*recess<3.94*3.94)return 0;
+  return ramp(0x979aa3,0x424752,(y+.34*(x-12)-1)/22);
+ }
+ case 9:{
+  // Crossed screwdriver and open-end wrench, in local diagonal coordinates.
+  const u=(x-y)*Math.SQRT1_2,v=(x+y-24)*Math.SQRT1_2;
+  const a=Math.abs(u),b=Math.abs(v);
+  if(Math.hypot(u+9,v)<3.15)return Math.hypot(u+9,v)<1.18?0:0x0871ca;
+  if(u<1.4&&u>-9&&b<2.5)return ramp(0x085bbf,0x27b1f5,(u+9)/10);
+  if(Math.hypot(u-7.6,v)<4.95)return u>7.3&&b<2.3?0:0x536983;
+  if(u>=1.4&&u<7&&b<2.1)return 0x536983;
+  if(v>2.6&&v<12&&a<2.5&&Math.hypot(Math.max(0,v-9.5),u)<2.5)return 0xf19a18;
+  if(v>1.8&&v<3.5&&a<3.05)return 0xd26c0a;
+  if(v>-12&&v<3&&a<(v<-8?1.75:1.1))return 0x70839c;
+  return 0;
+ }
+
+ }
 }
-function sample(id,x,y){
- function rr(a,b,w,h,r){
-  const dx=Math.max(a+r-x,x-a-w+r,0),dy=Math.max(b+r-y,y-b-h+r,0);
-  return dx*dx+dy*dy<=r*r;
+// --- Lucide line icons ------------------------------------------------------
+const LUCIDE=[
+ // 10 cpu
+ ['d:M12 20v2m0-20v2m5 16v2m0-20v2M2 12h2m-2 5h2M2 7h2m16 5h2m-2 5h2M20 7h2M7 20v2M7 2v2',
+  'r:4,4,16,16,2','r:8,8,8,8,1'],
+ // 11 monitor
+ ['r:2,3,20,14,2','d:M8 21h8m-4-4v4'],
+ // 12 memory-stick
+ ['d:M12 12v-2m0 8v-2m4-4v-2m0 8v-2M2 11h1.5M20 18v-2m.5-5H22M4 18v-2m4-4v-2m0 8v-2',
+  'r:2,6,20,10,2'],
+ // 13 info
+ ['c:12,12,10','d:M12 16v-4m0-4h.01'],
+ // 14 hard-drive
+ ['d:M10 16h.01m-7.798-4.423a2 2 0 0 0-.212.896V18a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5.527a2 2 0 0 0-.212-.896L18.55 5.11A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11zm19.734.436H2.054M6 16h.01'],
+ // 15 power
+ ['d:M12 2v10m6.4-5.4a9 9 0 1 1-12.77.04'],
+ // 16 wifi (status connected)
+ ['d:M12 20h.01','d:M2 8.82a15 15 0 0 1 20 0','d:M5 12.859a10 10 0 0 1 14 0','d:M8.5 16.429a5 5 0 0 1 7 0'],
+ // 17 wifi-off (status disconnected)
+ ['d:M12 20h.01','d:M8.5 16.429a5 5 0 0 1 7 0','d:M5 12.859a10 10 0 0 1 5.17-2.69','d:M19 12.859a10 10 0 0 0-2.007-1.523','d:M2 8.82a15 15 0 0 1 4.177-2.643','d:M22 8.82a15 15 0 0 0-11.288-3.764','d:m2 2 20 20'],
+ // 18 ethernet-port (no adapter)
+ ['d:M10 8v1','d:M14 8v1','d:M18 8v1','d:M19 17a2 2 0 0 0-1.765 1.059l-.47.882A2 2 0 0 1 15 20H9a2 2 0 0 1-1.765-1.059l-.47-.882A2 2 0 0 0 5 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2z','d:M6 8v1'],
+ // 19 globe (internet reachable)
+ ['c:12,12,10','d:M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20','d:M2 12h20'],
+];
+function flattenPath(d){
+ const t=d.match(/[MmLlHhVvCcSsQqTtAaZz]|-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/g)||[];
+ const polys=[];let poly=null,x=0,y=0,sx=0,sy=0,pcx=0,pcy=0,prev='',i=0,cmd='';
+ const num=()=>Number(t[i++]);
+ const line=(nx,ny)=>{poly.push([nx,ny]);x=nx;y=ny;};
+ const cubic=(x1,y1,x2,y2,nx,ny)=>{
+  const s=Math.max(4,Math.min(32,Math.ceil(Math.hypot(x1-x,y1-y)+Math.hypot(x2-x1,y2-y1)+Math.hypot(nx-x2,ny-y2))));
+  for(let k=1;k<=s;k++){const u=k/s,v=1-u;
+   const px=v*v*v*x+3*v*v*u*x1+3*v*u*u*x2+u*u*u*nx,py=v*v*v*y+3*v*v*u*y1+3*v*u*u*y2+u*u*u*ny;
+   poly.push([px,py]);}
+  x=nx;y=ny;
+ };
+ const arc=(rx,ry,rot,large,sweep,nx,ny)=>{
+  if(!rx||!ry){line(nx,ny);return;}
+  rx=Math.abs(rx);ry=Math.abs(ry);const ph=rot*Math.PI/180,cs=Math.cos(ph),sn=Math.sin(ph);
+  const dx=(x-nx)/2,dy=(y-ny)/2,xp=cs*dx+sn*dy,yp=-sn*dx+cs*dy;
+  const lam=xp*xp/(rx*rx)+yp*yp/(ry*ry);if(lam>1){const q=Math.sqrt(lam);rx*=q;ry*=q;}
+  const n=rx*rx*ry*ry-rx*rx*yp*yp-ry*ry*xp*xp,dn=rx*rx*yp*yp+ry*ry*xp*xp;
+  const co=(large!==sweep?1:-1)*Math.sqrt(Math.max(0,n/dn));
+  const cxp=co*rx*yp/ry,cyp=-co*ry*xp/rx;
+  const cx=cs*cxp-sn*cyp+(x+nx)/2,cy=sn*cxp+cs*cyp+(y+ny)/2;
+  const ang=(ux,uy,vx,vy)=>{const a=Math.atan2(ux*vy-uy*vx,ux*vx+uy*vy);return a;};
+  const a1=ang(1,0,(xp-cxp)/rx,(yp-cyp)/ry);
+  let da=ang((xp-cxp)/rx,(yp-cyp)/ry,(-xp-cxp)/rx,(-yp-cyp)/ry);
+  if(!sweep&&da>0)da-=2*Math.PI;if(sweep&&da<0)da+=2*Math.PI;
+  const s=Math.max(2,Math.ceil(Math.abs(da)/(Math.PI/12)));
+  for(let k=1;k<=s;k++){const a=a1+da*k/s;
+   poly.push([cx+cs*rx*Math.cos(a)-sn*ry*Math.sin(a),cy+sn*rx*Math.cos(a)+cs*ry*Math.sin(a)]);}
+  x=nx;y=ny;
+ };
+ for(;;){
+  if(i>=t.length)break;
+  if(/[A-Za-z]/.test(t[i]))cmd=t[i++];
+  const rel=cmd===cmd.toLowerCase(),C=cmd.toUpperCase();
+  if(C==='Z'){if(poly){poly.push([sx,sy]);x=sx;y=sy;}prev='Z';continue;}
+  if(C==='M'){const nx=num(),ny=num();if(rel){x+=nx;y+=ny;}else{x=nx;y=ny;}sx=x;sy=y;poly=[[x,y]];polys.push(poly);prev='M';
+   cmd=rel?'l':'L';continue;}
+  if(C==='L'){const nx=num(),ny=num();line(rel?x+nx:nx,rel?y+ny:ny);prev='L';continue;}
+  if(C==='H'){const nx=num();line(rel?x+nx:nx,y);prev='H';continue;}
+  if(C==='V'){const ny=num();line(x,rel?y+ny:ny);prev='V';continue;}
+  if(C==='C'){const a=num(),b=num(),c=num(),e=num(),f=num(),g=num();
+   const x1=rel?x+a:a,y1=rel?y+b:b,x2=rel?x+c:c,y2=rel?y+e:e,nx=rel?x+f:f,ny=rel?y+g:g;
+   cubic(x1,y1,x2,y2,nx,ny);pcx=x2;pcy=y2;prev='C';continue;}
+  if(C==='S'){const c=num(),e=num(),f=num(),g=num();
+   const x1=prev==='C'||prev==='S'?2*x-pcx:x,y1=prev==='C'||prev==='S'?2*y-pcy:y;
+   const x2=rel?x+c:c,y2=rel?y+e:e,nx=rel?x+f:f,ny=rel?y+g:g;
+   cubic(x1,y1,x2,y2,nx,ny);pcx=x2;pcy=y2;prev='S';continue;}
+  if(C==='Q'){const a=num(),b=num(),nx0=num(),ny0=num();
+   const qx=rel?x+a:a,qy=rel?y+b:b,nx=rel?x+nx0:nx0,ny=rel?y+ny0:ny0;
+   const x1=x+2*(qx-x)/3,y1=y+2*(qy-y)/3,x2=nx+2*(qx-nx)/3,y2=ny+2*(qy-ny)/3;
+   cubic(x1,y1,x2,y2,nx,ny);pcx=qx;pcy=qy;prev='Q';continue;}
+  if(C==='T'){const nx0=num(),ny0=num();
+   const qx=prev==='Q'||prev==='T'?2*x-pcx:x,qy=prev==='Q'||prev==='T'?2*y-pcy:y;
+   const nx=rel?x+nx0:nx0,ny=rel?y+ny0:ny0;
+   const x1=x+2*(qx-x)/3,y1=y+2*(qy-y)/3,x2=nx+2*(qx-nx)/3,y2=ny+2*(qy-ny)/3;
+   cubic(x1,y1,x2,y2,nx,ny);pcx=qx;pcy=qy;prev='T';continue;}
+  if(C==='A'){const rx=num(),ry=num(),rot=num(),large=num(),sweep=num(),nx0=num(),ny0=num();
+   arc(rx,ry,rot,!!large,!!sweep,rel?x+nx0:nx0,rel?y+ny0:ny0);prev='A';continue;}
+  i++;
  }
- function poly(...pts){
-  let inside=false;
-  for(let i=0,j=pts.length-2;i<pts.length;j=i,i+=2)
-   if((pts[i+1]>y)!=(pts[j+1]>y) && x<(pts[j]-pts[i])*(y-pts[i+1])/(pts[j+1]-pts[i+1])+pts[i])inside=!inside;
-  return inside;
- }
- function path(r,...pts){
-  for(let i=2;i<pts.length;i+=2){
-   let a=pts[i-2],b=pts[i-1],u=pts[i]-a,v=pts[i+1]-b;
-   let t=Math.max(0,Math.min(1,((x-a)*u+(y-b)*v)/(u*u+v*v)));
-   if((x-a-u*t)**2+(y-b-v*t)**2<=r*r)return true;
-  }return false;
- }
- if(id===3){
-  let c=0;
-  if(rr(1,7,22,30,5)||rr(3,12,44,29,5)||poly(16,7,21,7,28,13,16,13))c=0x1b64dc;
-  if(rr(4,14,40,20,3))c=0xc2eaff;
-  if(rr(5,16,38,20,2))c=0xffffff;
-  if(rr(1,18,46,24,5))c=grad(0x75d9ff,0x1879fa,(y-18)/24);
-  return c;
- }
- if(id===2){
-  let c=0;
-  if(rr(4,2,36,44,8))c=grad(0xfff6bd,0xffbb32,y/45);
-  if(rr(9,9,26,29,3))c=0xfffef6;
-  if(rr(13,15,18,2,1)||rr(13,21,14,2,1)||rr(13,27,10,2,1))c=0xe5bd66;
-  if(poly(19,42,21,34,39,14,46,20,27,40))c=0x533797;
-  if(poly(21,34,39,14,46,20,27,40))c=grad(0xb998ff,0x5c44d6,(x+y-53)/12);
-  if(poly(19,42,21,34,27,40))c=x-y< -19?0x342559:0xffe0bc;
-  if(path(4.4,41,18,42,17))c=0x7654f2;
-  return c;
- }
- if(!rr(1,1,46,46,12))return 0;
- if(id===0){
-  let c=grad(0x878eff,0x4332ca,(y+x*0.35)/58);
-  for(let n=2;n>=0;n--){let b=8+n*8;if(poly(6,b+8,24,b,42,b+8,24,b+16))c=[0xffffff,0xb3cfff,0x84a0ff][n];}return c;
- }
- if(id===1){
-  // Porcelain instrument face, blue glass rim and raised gradient columns.
-  let c=grad(0xc5edff,0x4c7be6,(y+x*.16)/51);
-  if(rr(2,1,44,43,11))c=grad(0xffffff,0xc4e1ff,y/44);
-  if(rr(4,4,40,37,9))c=grad(0xe8f6ff,0xffffff,y/42);
-  for(const [a,b,tone,base] of [[8,23,0x6de9fa,0x1696db],[19,10,0x7296ff,0x3147dc],[30,16,0xb992ff,0x703de1]]){
-   if(rr(a+1,b+2,9,37-b,3))c=0xc1d3f7;
-   if(rr(a,b,9,36-b,3))c=grad(tone,base,(.35*(x-a)/9+.75*(y-b)/(36-b)));
-   if(rr(a+1.3,b+1.5,6.2,1.5,.75))c=grad(tone,0xffffff,.55);
-  }
-  return c;
- }
- if(id===7){
-  let c=0;
-  if(rr(2,7,44,35,7))c=grad(0xb5c6d8,0x596d8b,y/45);
-  if(rr(2,6,44,28,6))c=grad(0xf4fbff,0xb7cfe9,(x+y)/78);
-  if(rr(8,36,17,2,1))c=0xe2ecff;
-  if(rr(36,35,5,4,2))c=0x56ffbe;
-  if(rr(18,12,12,12,5))c=0x92afce;
-  if(rr(21,15,6,6,3))c=0xe6f3ff;
-  return c;
- }
- if(id===4){
-  let c=grad(0x7a81ff,0xffbd97,y/36);
-  if((x-32)**2+(y-15)**2<28)c=0xfff2c7;
-  if(y>21+Math.abs(x-15)*0.55)c=0x9366d9;
-  if(y>26+Math.abs(x-37)*0.38)c=0x5445b8;
-  if(y>33+Math.abs(x-12)*0.27)c=0x313278;
-  return c;
- }
- if(id===5){
-  let c=grad(0xe5eeff,0xbfd2ff,y/48);
-  if(rr(10,6,28,36,4))c=0xffffff;
-  if(rr(15,15,17,3,1)||rr(15,22,17,3,1)||rr(15,29,11,3,1))c=0x698ced;
-  return c;
- }
- if(id===8){
-  let c=grad(0xa9bcff,0x5450d8,(y+x*0.35)/58);
-  for(const [yy,kx] of [[13,18],[24,32],[35,19]]){
-   if(rr(8,yy,32,4,2))c=0xeef3ff;
-   if((x-kx)**2+(y-yy)**2<=42)c=0xffffff;
-   if((x-kx)**2+(y-yy)**2<=15)c=0x4c7be6;
-  }
-  return c;
- }
- if(id===9){
-  let c=grad(0xbef3ea,0x1f9d97,(y+x*0.3)/58);
-  if(rr(8,5,32,12,3))c=0x16323f;
-  if(rr(11,9,22,4,1))c=0x7ef7e4;
-  for(const yy of [23,32,41])for(const xx of [10,20,30]){
-   if(rr(xx,yy,9,6,2))c=yy===23?0xffffff:0xd7fff8;
-  }
-  return c;
- }
- let c=grad(0x8195b7,0x3a506e,y/48);
- if(rr(12,12,24,24,5))c=0xe5f1ff;
- if(rr(16,16,16,16,3))c=0x5d7192;
- for(let k=16;k<=32;k+=8)if(rr(k-1,7,2,34,1)&& (y<12||y>36)||rr(7,k-1,34,2,1)&&(x<12||x>36))c=0xe5f1ff;
- return c;
+ return polys;
 }
-for(const size of [48,36,24,20])for(let id=0;id<10;id++){
- for(let y=0;y<size;y++)for(let x=0;x<size;x++){
-  let r=0,g=0,b=0,n=0;
-  for(let j=0;j<6;j++)for(let i=0;i<6;i++){
-   const c=sample(id,(x+(i+.5)/6)*48/size,(y+(j+.5)/6)*48/size);
-   if(c){r+=c>>16;g+=c>>8&255;b+=c&255;n++;}
+function circlePoly(cx,cy,r){const p=[];const n=Math.max(24,Math.ceil(r*12));for(let k=0;k<=n;k++){const a=k*2*Math.PI/n;p.push([cx+r*Math.cos(a),cy+r*Math.sin(a)]);}return p;}
+function rrectPoly(x,y,w,h,r){
+ const d=`M${x+r} ${y}H${x+w-r}A${r} ${r} 0 0 1 ${x+w} ${y+r}V${y+h-r}A${r} ${r} 0 0 1 ${x+w-r} ${y+h}H${x+r}A${r} ${r} 0 0 1 ${x} ${y+h-r}V${y+r}A${r} ${r} 0 0 1 ${x+r} ${y}Z`;
+ return flattenPath(d)[0];
+}
+function segments(def){
+ const polys=[];
+ for(const el of def){
+  if(el[0]==='d')polys.push(...flattenPath(el.slice(2)));
+  else if(el[0]==='c'){const a=el.slice(2).split(',').map(Number);polys.push(circlePoly(a[0],a[1],a[2]));}
+  else if(el[0]==='r'){const a=el.slice(2).split(',').map(Number);polys.push(rrectPoly(a[0],a[1],a[2],a[3],a[4]||0));}
+ }
+ const segs=[];
+ for(const p of polys)for(let k=1;k<p.length;k++)
+  segs.push([p[k-1][0]*SCALE,p[k-1][1]*SCALE,p[k][0]*SCALE,p[k][1]*SCALE]);
+ return segs;
+}
+const SEGS=LUCIDE.map(segments);
+const HALF=STROKE*SCALE/2;
+function lineSample(segments,x,y,aa){
+ let best=Infinity;
+ for(let k=0;k<segments.length;k++){
+  const a=segments[k],dx=a[2]-a[0],dy=a[3]-a[1];
+  const l=dx*dx+dy*dy;
+  let u=l?((x-a[0])*dx+(y-a[1])*dy)/l:0;
+  if(u<0)u=0;else if(u>1)u=1;
+  const qx=a[0]+dx*u-x,qy=a[1]+dy*u-y,d2=qx*qx+qy*qy;
+  if(d2<best)best=d2;
+ }
+ if(best<=0)return 1;
+ const cov=(HALF-Math.sqrt(best))/aa+0.5;
+ return cov<=0?0:cov>=1?1:cov;
+}
+const out=[];
+for(const size of [48,36,24,20]){
+ for(let id=0;id<COUNT;id++){
+  for(let y=0;y<size;y++)for(let x=0;x<size;x++){
+   if(id<10){
+    let r=0,g=0,b=0,n=0;
+    for(let j=0;j<4;j++)for(let i=0;i<4;i++){
+     const c=artwork(id,(x+(i+.5)/4)*24/size,(y+(j+.5)/4)*24/size);
+     if(c){r+=c>>16;g+=c>>8&255;b+=c&255;n++;}
+    }
+    out.push(Math.round(b/(n||1)),Math.round(g/(n||1)),Math.round(r/(n||1)),Math.round(255*n/16));
+   }else{
+    const scale=48/size;
+    const cov=lineSample(SEGS[id-10],(x+.5)*scale,(y+.5)*scale,scale);
+    out.push(TINT&255,(TINT>>8)&255,(TINT>>16)&255,Math.round(255*cov));
+   }
   }
-  out.push(Math.round(b/n)||0,Math.round(g/n)||0,Math.round(r/n)||0,Math.round(255*n/36));
  }
 }
 fs.writeFileSync('build/icons.bin',Buffer.from(out));

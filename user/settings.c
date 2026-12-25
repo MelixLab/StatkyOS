@@ -1,9 +1,19 @@
 #include "ui.h"
+// Settings 0.5. Sidebar + title bar are one chrome surface; content pages live
+// on a rounded panel, each with its own heading row and back arrow.
 static Stats st;
 static u32 surface[SW*SH];
-static int view;
+static int nav,page;
 static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
 static const char *ratios[4]={"4:3","16:10","16:9","16:10"};
+#define CHROME 0xf3f5fa
+#define BG     0xfbfcfe
+#define CARD   0xffffff
+#define EDGE   0xdde4ef
+#define TRACK  0xdfe5ee
+#define OX     206
+#define OW     492
+#define OY     26
 
 static int put(char *d,int n,const char *s){
     while(*s && n<78)d[n++]=*s++;
@@ -19,119 +29,322 @@ static int hex4(char *d,int n,unsigned v){
     for(int i=12;i>=0;i-=4)d[n++]=h[(v>>i)&15];
     d[n]=0;return n;
 }
+static int mtext(const char *s,int size){
+    const int sizes[]={14,16,22,30};
+    int count=*(const int*)font,w=sizes[size]+4,h=w+4,x=0;
+    const u8 *start=font+4+count*2;
+    for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
+    while(*s){
+        const u8 *p=start+glyph(&s)*(1+w*h/2);
+        x+=*p++;
+    }
+    return x;
+}
 static int res_text(char *d,unsigned w,unsigned h){
     int n=putnum(d,0,w," × ");
     return putnum(d,n,h,"");
 }
-static void gpu_full(char *d){
-    if(!st.gpuName[0]){put(d,0,"未识别显卡");return;}
-    int n=put(d,0,st.gpuName);
-    n=put(d,n,"   /   ");
-    n=hex4(d,n,st.gpuVendor);
-    d[n++]=':';d[n]=0;
-    n=hex4(d,n,st.gpuDevice);
-    n=put(d,n,"   /   ");
-    if(st.gpuVramKB>=1024)putnum(d,n,st.gpuVramKB/1024," MiB");
-    else putnum(d,n,st.gpuVramKB," KiB");
+static void gpu_name(char *d){
+    put(d,0,st.gpuName[0]?st.gpuName:"未识别显卡");
 }
-static void tabs(void){
-    const char *t[]={"显示","关于"};
-    for(int i=0;i<2;i++){
-        label(36+i*96,14,t[i],i==view?BLUE:DIM,1);
-        if(i==view)box(32+i*96,50,42,3,1,BLUE);
+static void chevron(int x,int y,u32 c){
+    line(x,y,x+8,y+8,c);line(x+8,y+8,x,y+16,c);
+}
+static void back_arrow(int x,int y,u32 c){
+    line(x+8,y,x,y+8,c);line(x,y+8,x+8,y+16,c);
+}
+static void card(int x,int y,int w,int h){
+    box(x,y,w,h,12,EDGE);
+    box(x+1,y+1,w-2,h-2,11,CARD);
+}
+static void bar(int x,int y,int w,int h,unsigned used,unsigned total,u32 c){
+    box(x,y,w,h,h/2,TRACK);
+    if(!total)return;
+    int n=total?(int)(used*(unsigned)w/total):0;
+    if(n<0)n=0;if(n>w)n=w;
+    if(n>0)box(x,y,n,h,h/2,c);
+}
+// MiB with one decimal place, e.g. "4.5 MiB".
+static void fmt_mib(char *out,unsigned kib){
+    unsigned t=(kib*10+512)/1024;
+    int n=putnum(out,0,t/10,".");
+    putnum(out,n,t%10," MiB");
+}
+static void fmt_sz(char *out,unsigned kib){
+    if(kib>=1024)fmt_mib(out,kib);
+    else putnum(out,0,kib," KiB");
+}
+// Content helpers: every coordinate below is relative to the content panel.
+static int lab(int x,int y,const char *s,u32 c,int sz){return label(x,y+OY,s,c,sz);}
+static void panel(int x,int y,int w,int h){card(x,y+OY,w,h);}
+static void meter(int x,int y,int w,int h,unsigned used,unsigned total,u32 c){bar(x,y+OY,w,h,used,total,c);}
+static void row(const char *k,const char *v,int i){
+    int y=132+i*38;
+    lab(OX+20,y,k,DIM,0);
+    int tw=mtext(v,0);
+    lab(OX+OW-20-tw,y,v,INK,0);
+    box(OX+20,y+32+OY,OW-40,1,0,0xeef1f6);
+}
+static void heading(const char *title,int sub){
+    if(sub)back_arrow(208,33,INK);
+    label(sub?234:206,26,title,INK,2);
+}
+static void navcard(int y,int id,const char *title,const char *sub){
+    panel(OX,y,OW,62);
+    if(id>=0)icon(OX+20,y+19+OY,id,24);
+    lab(OX+62,y+12,title,INK,1);
+    lab(OX+62,y+34,sub,DIM,0);
+    chevron(OX+OW-30,y+23+OY,0x8a99b3);
+}
+static void sidebar(void){
+    const int ys[]={24,72,120,168};
+    const int ids[]={10,11,14,13};
+    const char *items[]={"系统","显示","存储","关于"};
+    for(int i=0;i<4;i++){
+        int on=(i==0 && nav==0) || (i>0 && nav==i);
+        if(on){box(10,ys[i],162,38,10,CARD);box(10,ys[i]+9,3,20,1,BLUE);}
+        icon(24,ys[i]+7,ids[i],24);
+        label(58,ys[i]+9,items[i],on?INK:0x42506a,1);
     }
-    box(0,53,SW,1,0,LINE);
-    box(SW-118,22,7,7,3,GREEN);label(SW-103,14,"实时更新",DIM,0);
+    label(22,436,"Statky 设置  0.5",DIM,0);
+}
+static void system_page(void){
+    char gpu[40];
+    gpu_name(gpu);
+    heading("系统",0);
+    navcard(46,11,"屏幕","显示器、分辨率");
+    navcard(118,10,"图形处理器",gpu);
+    navcard(190,5,"系统信息","处理器、内存、显卡与存储");
+    navcard(262,14,"存储","磁盘、分区与系统卷");
+    navcard(334,13,"关于","版本、驱动与运行状态");
+}
+static void tile(int x,int y,int id,const char *title,const char *value,const char *sub){
+    panel(x,y,240,112);
+    icon(x+20,y+14+OY,id,24);
+    lab(x+52,y+17,title,DIM,0);
+    lab(x+20,y+52,value,INK,1);
+    lab(x+20,y+84,sub,DIM,0);
+}
+static void about_page(void){
+    char gpu[40],res[24],mem[16];
+    char v0t[16],v0u[16],v1t[16],v1u[16],s0[40],s1[40],sysline[48];
+    gpu_name(gpu);
+    res_text(res,st.screenW?st.screenW:WIDTH,st.screenH?st.screenH:HEIGHT);
+    putnum(mem,0,(st.memTotalKB?st.memTotalKB:64*1024)/1024," MiB");
+    fmt_mib(v0t,st.disk0Total);
+    fmt_mib(v0u,st.disk0Total>st.disk0Free?st.disk0Total-st.disk0Free:0);
+    fmt_mib(v1t,st.disk1Total);
+    fmt_mib(v1u,st.disk1Total>st.disk1Free?st.disk1Total-st.disk1Free:0);
+    heading("关于",1);
+    tile(OX,44,10,"处理器","QEMU Virtual CPU","x86  /  单核");
+    tile(OX+252,44,12,"内存",mem,"虚拟机物理内存");
+    tile(OX,168,11,"显卡",st.gpuName[0]?st.gpuName:"未识别","CPU 软件合成");
+    tile(OX+252,168,14,"存储","系统盘 + 个人盘","StatFS 卷  /  MBR 分区");
+    panel(OX,292,OW,140);
+    lab(OX+20,308,"显示",DIM,0);
+    int tw=mtext(res,0);lab(OX+OW-20-tw,308,res,INK,0);
+    box(OX+20,340+OY,OW-40,1,0,0xeef1f6);
+    put(sysline,0,"Statky 0.4   /   x86   /   BIOS");
+    lab(OX+20,350,"系统",DIM,0);
+    tw=mtext(sysline,0);lab(OX+OW-20-tw,350,sysline,INK,0);
+    box(OX+20,382+OY,OW-40,1,0,0xeef1f6);
+    lab(OX+20,392,"存储使用",DIM,0);
+    int n=put(s0,0,"系统盘 ");n=put(s0,n,v0u);n=put(s0,n," / ");n=put(s0,n,v0t);
+    int m=put(s1,0,"个人盘 ");m=put(s1,m,v1u);m=put(s1,m," / ");m=put(s1,m,v1t);
+    int ex=lab(OX+20+96,392,s0,INK,0);
+    lab(ex+24,392,s1,INK,0);
 }
 static void display_page(void){
-    char res[20],full[80],info[24];
+    char res[24];
     res_text(res,st.screenW?st.screenW:WIDTH,st.screenH?st.screenH:HEIGHT);
-    gpu_full(full);
-    box(26,78,250,300,16,0xf4f7fd);
-    icon(44,96,8,36);
-    label(92,100,"图形处理器",DIM,0);
-    label(92,122,st.gpuName[0]?st.gpuName:"未识别",INK,1);
-    box(44,158,214,1,0,LINE);
-    label(44,172,"厂商 / 设备",DIM,0);
+    heading("显示",1);
+    panel(OX,40,222,344);
+    icon(OX+20,56+OY,10,24);lab(OX+54,60,"图形处理器",DIM,0);
+    lab(OX+20,98,st.gpuName[0]?st.gpuName:"未识别",INK,1);
+    const char *k[]={"当前分辨率","驱动","加速","调整分辨率"};
+    const char *v[]={res,"Canvas.sys",st.gpuAccel?"SVGA 命令队列":"线性帧缓冲",st.gpuResize?"可用":"不可用"};
+    for(int i=0;i<4;i++){
+        int y=136+i*58;
+        lab(OX+20,y,k[i],DIM,0);
+        lab(OX+20,y+22,v[i],INK,1);
+    }
+    lab(OX+246,48,"分辨率",INK,1);
+    lab(OX+246,76,"选择后立即应用，桌面自动重排",DIM,0);
+    for(int j=0;j<4;j++){
+        int y=106+j*74;
+        int cur=st.screenW==modes[j][0] && st.screenH==modes[j][1];
+        panel(OX+246,y,246,62);
+        if(cur){box(OX+247,y+1+OY,244,60,11,0xe7efff);box(OX+247,y+12+OY,3,36,1,BLUE);}
+        char r[24];res_text(r,modes[j][0],modes[j][1]);
+        lab(OX+266,y+10,r,cur?BLUE:INK,1);
+        lab(OX+266,y+34,ratios[j],DIM,0);
+        if(cur)lab(OX+438,y+22,"当前",BLUE,0);
+    }
+    if(!st.gpuResize)lab(OX+246,412,"当前显示驱动不支持在线切换分辨率。",0xb62640,0);
+}
+static void gpu_page(void){
+    char info[24],res[24],vram[24];
+    heading("图形处理器",1);
+    panel(OX,40,OW,300);
+    icon(OX+20,58+OY,10,36);
+    lab(OX+68,62,"图形处理器",DIM,0);
+    lab(OX+68,90,st.gpuName[0]?st.gpuName:"未识别",INK,2);
+    box(OX+20,124+OY,OW-40,1,0,0xeef1f6);
     if(st.gpuName[0]){
         int n=hex4(info,0,st.gpuVendor);info[n++]=':';info[n]=0;hex4(info,n,st.gpuDevice);
     }else put(info,0,"--");
-    label(152,172,info,INK,0);
-    label(44,200,"显存",DIM,0);
-    if(st.gpuVramKB>=1024)putnum(info,0,st.gpuVramKB/1024," MiB");
-    else putnum(info,0,st.gpuVramKB," KiB");
-    label(152,200,info,INK,0);
-    label(44,228,"加速",DIM,0);
-    label(152,228,st.gpuAccel?"SVGA 命令队列":"线性帧缓冲",INK,0);
-    label(44,256,"当前分辨率",DIM,0);
-    label(152,256,res,INK,0);
-    label(44,284,"驱动",DIM,0);
-    label(152,284,"Canvas.sys",INK,0);
-    label(44,312,"调整分辨率",DIM,0);
-    label(152,312,st.gpuResize?"可用":"不可用",st.gpuResize?GREEN:DIM,0);
-
-    label(300,84,"分辨率",INK,2);
-    label(300,118,"选择显示输出尺寸，切换后桌面自动重排",DIM,0);
-    for(int k=0;k<4;k++){
-        int y=150+k*58;
-        int cur=st.screenW==modes[k][0] && st.screenH==modes[k][1];
-        box(300,y,394,50,12,cur?0xeef3ff:0xf6f8fc);
-        if(cur)box(300,y+10,3,30,1,BLUE);
-        char r[20];res_text(r,modes[k][0],modes[k][1]);
-        label(320,y+8,r,cur?BLUE:INK,1);
-        label(320,y+28,ratios[k],DIM,0);
-        if(cur)label(646,y+15,"当前",BLUE,0);
-    }
-    if(!st.gpuResize)label(300,404,"当前显示驱动不支持在线切换分辨率。",0xb62640,0);
-    else label(300,404,"点击分辨率即可立即应用。",DIM,0);
-}
-static void about_page(void){
-    char res[20],full[80],disp[80];
     res_text(res,st.screenW?st.screenW:WIDTH,st.screenH?st.screenH:HEIGHT);
-    gpu_full(full);
-    int n=put(disp,0,"Canvas.sys   /   ");
-    n=put(disp,n,res);
-    put(disp,n,"   /   32 位");
-    const char *lhs[]={"内核","窗口合成器","显示驱动","图形处理器","输入驱动","进程隔离测试","网络"};
-    const char *rhs[]={"Statky 0.4   /   x86   /   BIOS","Prism.exe   /   动态布局","",
-        full,st.absolute?"Pointer.sys   /   绝对坐标":"Pointer.sys   /   PS/2 相对坐标",
-        st.checks==7?"3 / 3  已通过":"未全部通过","未启用"};
-    for(int i=0;i<7;i++){
-        int y=70+i*46;
-        label(32,y,lhs[i],DIM,1);
-        label(240,y,i==2?disp:rhs[i],INK,1);
-        box(32,y+36,656,1,0,LINE);
+    if(st.gpuVramKB>=1024)putnum(vram,0,st.gpuVramKB/1024," MiB");
+    else putnum(vram,0,st.gpuVramKB," KiB");
+    const char *k[]={"厂商 / 设备","显存","加速","驱动","当前分辨率"};
+    const char *v[]={info,vram,st.gpuAccel?"SVGA 命令队列":"线性帧缓冲","Canvas.sys",res};
+    row(k[0],v[0],0);
+    int i;
+    for(i=1;i<5;i++){
+        int y=132+i*38;
+        lab(OX+20,y,k[i],DIM,0);
+        int tw=mtext(v[i],0);lab(OX+OW-20-tw,y,v[i],INK,0);
+        box(OX+20,y+30+OY,OW-40,1,0,0xeef1f6);
     }
-    label(32,418,"Statky 设置   0.4   /   显示与系统",DIM,0);
+    lab(OX+20,376,"像素仍由 CPU 绘制，性能页统计合成负载。",DIM,0);
+}
+static void drive_card(int y,int vol,u32 c){
+    unsigned total=vol?st.disk1Total:st.disk0Total;
+    unsigned free=vol?st.disk1Free:st.disk0Free;
+    unsigned used=total>free?total-free:0;
+    char t[16],u[16],f[16],line[72];
+    fmt_mib(t,total);fmt_mib(u,used);fmt_mib(f,free);
+    panel(OX,y,OW,106);
+    icon(OX+20,y+24+OY,14,36);
+    lab(OX+68,y+14,vol?"个人盘 (D:)":"系统盘 (C:)",INK,2);
+    meter(OX+68,y+54,404,8,used,total,c);
+    int n=put(line,0,"已使用 ");n=put(line,n,u);n=put(line,n,"   共 ");n=put(line,n,t);
+    lab(OX+68,y+74,line,DIM,0);
+    char fl[24];int k=put(fl,0,f);k=put(fl,k," 可用");
+    int tw=mtext(fl,0);
+    lab(OX+OW-20-tw,y+74,fl,DIM,0);
+}
+static void storage_page(void){
+    char b[16];
+    heading("存储",1);
+    drive_card(40,0,BLUE);
+    drive_card(156,1,GREEN);
+    unsigned total=st.disk0Total;
+    unsigned used=total>st.disk0Free?total-st.disk0Free:0;
+    panel(OX,272,OW,158);
+    lab(OX+20,288,"系统盘占用",INK,1);
+    meter(OX+20,318,OW-40,8,used,total,BLUE);
+    const char *names[]={"系统文件","应用程序","设备驱动","空闲"};
+    unsigned vals[4]={(st.systemBytes+1023)/1024,(st.appsBytes+1023)/1024,(st.driversBytes+1023)/1024,st.disk0Free};
+    const u32 cols[4]={0x5577dd,0x2f6fe8,0x48a889,TRACK};
+    for(int i=0;i<4;i++){
+        int y=344+i*21;
+        box(OX+22,y+5+OY,8,8,2,cols[i]);
+        lab(OX+40,y,names[i],DIM,0);
+        fmt_sz(b,vals[i]);
+        int w=mtext(b,0);
+        lab(OX+OW-20-w,y,b,INK,0);
+    }
+}
+static void multitask_page(void){
+    heading("多任务处理",1);
+    const char *k[]={"窗口切换","隐藏窗口","底部停靠","自动恢复","进程隔离"};
+    const char *v[]={
+        "Tab 键在已隐藏的应用间切换",
+        "Esc 隐藏当前窗口，进程继续运行",
+        "点击图标切换或重新启动应用",
+        "Beacon 守护进程监视无响应与异常",
+        "每个应用使用独立地址空间"};
+    panel(OX,40,OW,344);
+    for(int i=0;i<5;i++){
+        int y=62+i*62;
+        lab(OX+20,y,k[i],INK,1);
+        lab(OX+20,y+22,v[i],DIM,0);
+        if(i<4)box(OX+20,y+48+OY,OW-40,1,0,0xeef1f6);
+    }
+}
+// Page transitions: the content sheet fades in and slides a few pixels from
+// the right, while chrome and sidebar stay put.
+#define ANIM_T 16
+static unsigned switchAt,animStart;
+static unsigned ease_out(unsigned t){
+    // cubic ease-out, 0..256
+    unsigned v=256-t;
+    return 256-v*v*v/65536;
+}
+static void animate(void){
+    if(!switchAt)return;
+    unsigned t=st.uptime-animStart;
+    unsigned e=t>=ANIM_T?256:ease_out(t*256/ANIM_T);
+    int dx=(int)((256-e)*22/256);
+    for(int y=0;y<SH;y++){
+        u32 *row=surface+y*SW;
+        if(dx){
+            for(int x=SW-1;x>=182+dx;x--)row[x]=row[x-dx];
+            for(int x=182;x<182+dx;x++)row[x]=BG;
+        }
+        if(e<256){
+            for(int x=182;x<SW;x++)row[x]=mix(BG,row[x],e);
+        }
+    }
+    if(e>=256)switchAt=0;
 }
 static void paint(void){
-    box(0,0,SW,SH,0,WHITE);
-    tabs();
-    if(!view)display_page();else about_page();
+    // Fused chrome: the sidebar colour continues into the title bar drawn by
+    // Prism, and the content panel is one rounded sheet below it.
+    box(0,0,SW,SH,0,CHROME);
+    box(182,0,SW-182,SH,14,BG);
+    sidebar();
+    if(nav==0 && page==0)system_page();
+    else if(nav==1 || page==1)display_page();
+    else if(nav==2 || page==4)storage_page();
+    else if(nav==3 || page==5)about_page();
+    else if(page==2)gpu_page();
+    else multitask_page();
+    animate();
 }
+static void go(int n,int p){
+    if(nav==n && page==p)return;
+    nav=n;page=p;
+    switchAt=1;animStart=st.uptime;
+}
+static WinStyle style={STYLE_FUSED,CHROME};
 void app(void){
     target(surface,SW,SH);
+    call(STYLE,(u32)&style);
+    nav=0;page=0;
     for(;;){
         call(QUERY,(u32)&st);
         unsigned e;
         while((e=call(EVENT,0))){
             if(!(e&CLICK))continue;
             int x=e&4095,y=(e>>12)&4095;
-            if(y<54 && x>=18 && x<210){
-                view=(x-18)/96;if(view>1)view=1;
+            if(x<182){
+                if(hit(x,y,10,24,164,38))go(0,0);
+                else if(hit(x,y,10,72,164,38))go(1,0);
+                else if(hit(x,y,10,120,164,38))go(2,0);
+                else if(hit(x,y,10,168,164,38))go(3,0);
                 continue;
             }
-            if(view==0 && st.gpuResize){
-                for(int k=0;k<4;k++) if(hit(x,y,300,150+k*58,394,50)){
-                    unsigned w=modes[k][0],h=modes[k][1];
-                    if(st.screenW!=w || st.screenH!=h){
-                        call(SETMODE,w|(h<<16));
-                        call(QUERY,(u32)&st);
+            if(nav>0 && nav!=1)continue;
+            if(page>0 || nav==1){
+                if(hit(x,y,200,16,40,34))go(0,0);
+                else if((page==1 || nav==1) && st.gpuResize){
+                    for(int k=0;k<4;k++) if(hit(x,y,OX+246,106+OY+k*74,246,62)){
+                        unsigned w=modes[k][0],h=modes[k][1];
+                        if(st.screenW!=w || st.screenH!=h){call(SETMODE,w|(h<<16));call(QUERY,(u32)&st);}
                     }
                 }
+                continue;
             }
+            if(hit(x,y,OX,46+OY,OW,62))go(0,1);
+            else if(hit(x,y,OX,118+OY,OW,62))go(0,2);
+            else if(hit(x,y,OX,190+OY,OW,62))go(0,3);
+            else if(hit(x,y,OX,262+OY,OW,62))go(0,4);
+            else if(hit(x,y,OX,334+OY,OW,62))go(0,5);
         }
         paint();
-        call(COMMIT,(u32)surface);call(WAIT,0);
+        call(COMMIT,(u32)surface);
+        if(!switchAt)call(WAIT,0);
     }
 }

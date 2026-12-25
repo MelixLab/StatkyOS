@@ -1,11 +1,12 @@
 #include "../abi.h"
 // Dedicated recovery service. Only the kernel can mark a target eligible.
+// Applications that crash or hang wait for the user's decision in Prism;
+// Beacon only brings back the compositor itself.
 void app(void){
     Stats s;
     for(;;){
         if(!call(QUERY,(u32)&s)){
-            for(unsigned i=0;i<7;i++)
-                if(i!=4 && ((s.late|s.failed)&(1u<<i)))call(RECOVER,i);
+            if((s.late|s.failed)&1u)call(RECOVER,0);
         }
         call(WAIT,0);
     }

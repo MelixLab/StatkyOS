@@ -13,21 +13,35 @@ if (!$Qemu) {
 if (!$Qemu -or !(Test-Path -LiteralPath $Qemu)) {
     throw 'Standard QEMU for Windows required. Install it or pass -Qemu C:\path\qemu-system-x86_64.exe'
 }
-$opts=@('-machine','pc,vmport=on','-accel','tcg','-cpu','qemu32','-m','64','-vga','std','-net','none')
+$opts=@('-machine','pc,vmport=on','-accel','tcg','-cpu','qemu32','-m','64','-vga','vmware','-netdev','user,id=n0','-device','rtl8139,netdev=n0')
 $firmware=Join-Path (Split-Path -Parent $Qemu) "share"
 if (Test-Path "$firmware\bios-256k.bin") { $opts+=@("-L",$firmware) }
 if ($Rom) { $opts+=@('-bios','build/test.rom') }
 $opts+=@('-drive','file=build/Statky.img,format=raw,if=ide,snapshot=on','-boot','c')
 if($Test) { $disk='build/test-data.img' } else { $disk='Documents.img' }
-if ($Test -or !(Test-Path $disk)) {
-    $volume=[byte[]]::new(1MB)
-    [Text.Encoding]::ASCII.GetBytes('STATKY-ATLAS-01').CopyTo($volume,0)
-    [IO.File]::WriteAllBytes("$PWD\$disk",$volume)
+if ($Test) {
+    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048
+    if ($LASTEXITCODE) { throw 'mkfs failed' }
+} elseif (!(Test-Path $disk)) {
+    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048
+    if ($LASTEXITCODE) { throw 'mkfs failed' }
+} else {
+    try {
+        $h=[IO.File]::ReadAllBytes("$PWD\$disk")
+        if ($h.Length -lt 2048*512 -or $h[446+4] -ne 0x7a -or [Text.Encoding]::ASCII.GetString($h,2048*512,8) -ne 'STATFS01') {
+            & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048
+        }
+    } catch { Write-Host "Documents.img is busy; using it as is" }
 }
 $opts+=@('-drive',"file=$disk,format=raw,if=ide,index=1")
 
 if ($Test) { & node tools/test.js $Qemu @opts }
-else { & $Qemu @opts -display gtk -name Statky-0.4 -serial file:build/statky-04.log }
+else {
+    $log='build/statky-04.log'
+    try { $fs=[IO.File]::Open((Join-Path $PWD $log),'OpenOrCreate','Write','None'); $fs.Close() }
+    catch { $log="build/statky-04-$(Get-Date -Format HHmmss).log" }
+    & $Qemu @opts -display gtk -name Statky-0.4 "-serial" "file:$log"
+}
 if ($LASTEXITCODE) { throw "QEMU run failed ($LASTEXITCODE)" }
 
 

@@ -2,6 +2,7 @@
 #include "../drivers/io.h"
 Display video;
 Input input;
+Net net;
 unsigned ticks;
 unsigned mem_total_kb=64*1024;
 void mem_init(void){
@@ -62,10 +63,14 @@ void devices_init(void){
     outb(32,17);outb(160,17);outb(33,32);outb(161,40);
     outb(33,4);outb(161,2);outb(33,1);outb(161,1);
     outb(33,255);outb(161,255);
-    mount();
-    int (*display_entry)(Display*)=(void*)load_pe("Canvas.sys",0x280000,0x280000,0x40000,0);
-    int (*input_entry)(Input*)=(void*)load_pe("Pointer.sys",0x2c0000,0x2c0000,0x40000,0);
+    fs_init();
+    int (*display_entry)(Display*)=(void*)load_pe("/System/Drivers/Canvas.sys",0x280000,0x280000,0x40000,0);
+    int (*input_entry)(Input*)=(void*)load_pe("/System/Drivers/Pointer.sys",0x2c0000,0x2c0000,0x40000,0);
+    int (*net_entry)(Net*)=(void*)load_pe("/System/Drivers/Net.sys",0x2c8000,0x2c8000,0x40000,0);
     if(!display_entry(&video) || !input_entry(&input))panic("Device init failed");
+    net.present=0;
+    if(net_entry(&net))logline(net.name);
+    else logline("No network adapter");
     input.width=video.width;input.height=video.height;
     logline(input.absolute?"Absolute pointer":"Relative pointer");
     outb(0x43,0x36);outb(0x40,11932&255);outb(0x40,11932>>8);

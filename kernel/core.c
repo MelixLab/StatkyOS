@@ -1,6 +1,7 @@
 #include "drivers.h"
 #include "../drivers/io.h"
-enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=9 };
+enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=10 };
+// Task slots: 0 Dwm (compositor), 1..3 apps, 4 Beacon, 5..7 apps, 8 Desktop shell, 9 peer test.
 typedef struct {
     u32 edi,esi,ebp,sp,ebx,edx,ecx,eax,vector,error,ip,cs,flags,usp,ss;
 } Frame;
@@ -38,9 +39,65 @@ static void copy(void *d,const void *s,unsigned n){
     asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
 }
 static Stats stats;
-static unsigned heartbeat[7],pending[7],attempts[7],restartTime[7];
-static unsigned events[7][64],head[7],tail[7],request;
-static u32 stamp,elapsed[7],period,idle;
+// Internet clock: UTC at ticks=0 (0 until the NTP sync succeeds).
+static unsigned netBase,netSynced;
+// Resident memory accounting: each task owns one 4 MiB physical slab.
+// Pages touched since creation count as real in-use memory.
+extern char bss_start,bss_end;
+static unsigned memScan,scanTick,scanDone,censusTick;
+static unsigned slab_base(unsigned i){return i==9?0x3000000u:(i>=6?i+7:i+1)*SIZE;}
+static unsigned resident_kb(unsigned i){
+    // Physical slabs are not identity mapped in a task page directory, so map
+    // the slab temporarily through the scratch slot at 0x3000000.
+    u32 *dir=tasks[current].dir;
+    unsigned saved=dir[12];
+    dir[12]=slab_base(i)|0x83;
+    asm volatile("invlpg (%0)"::"r"(0x3000000u):"memory");
+    const u8 *base=(const u8*)0x3000000u;
+    unsigned kb=0;
+    for(unsigned off=0;off<SIZE;off+=4096){
+        const u32 *q=(const u32*)(base+off);
+        unsigned n=0;
+        for(unsigned k=0;k<1024;k+=8)if(q[k]){n=1;break;}
+        if(n)kb+=4;
+    }
+    dir[12]=saved;
+    asm volatile("invlpg (%0)"::"r"(0x3000000u):"memory");
+    return kb;
+}
+static unsigned heartbeat[10],pending[10],attempts[10],restartTime[10];
+static unsigned events[10][64],head[10],tail[10],request;
+static WmState wm;
+static u32 stamp,elapsed[8],period,idle;
+// File association registry: extension -> application id.
+#define MAXREG 16
+static struct { char ext[8]; unsigned app; } registry[MAXREG];
+static unsigned regChosen[MAXREG];
+static unsigned regCount;
+static struct { unsigned valid,vol,inode,app; char name[28]; } openPending;
+static int lowerc(int c){return c>='A'&&c<='Z'?c+32:c;}
+static void copyreg_ext(char *d,const char *s){
+    int i=0;if(!s[0])return;
+    if(s[0]!='.' && i<7)d[i++]='.';
+    for(int k=0;s[k] && i<7;k++)d[i++]=lowerc((u8)s[k]);
+    d[i]=0;
+}
+static int regfind(const char *ext){
+    for(unsigned k=0;k<regCount;k++){
+        int i=0;while(ext[i] && registry[k].ext[i]==ext[i])i++;
+        if(!ext[i] && !registry[k].ext[i])return (int)k;
+    }
+    return -1;
+}
+static void regset(const char *ext,unsigned app){
+    int k=regfind(ext);
+    if(k<0){
+        if(regCount>=MAXREG)return;
+        k=(int)regCount++;
+        int i=0;while(ext[i] && i<7){registry[k].ext[i]=ext[i];i++;}registry[k].ext[i]=0;
+    }
+    registry[k].app=app;regChosen[k]=1;
+}
 static u32 clock_now(void){
     u32 lo,hi;asm volatile("rdtsc":"=a"(lo),"=d"(hi));return (hi<<22)|(lo>>10);
 }
@@ -62,7 +119,7 @@ static void sample(void){
 }
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     Task *p=tasks+i;
-    unsigned phys=(i>=6?i+7:i+1)*SIZE;
+    unsigned phys=slab_base(i);
     unsigned dst=phys;
     if(bytes>SIZE-0x20000)panic("Image too large");
     if(paging){
@@ -92,22 +149,32 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     }else if(i<=3)p->dir[9+i-1]=(8+i)*SIZE|0x83;
     else if(i==5)p->dir[9]=(8+1)*SIZE|0x83; // 设置窗口缓冲区位于 TM 区偏移 2MB
     else if(i==6)p->dir[10]=(8+2)*SIZE|0x83; // 工具窗口缓冲区位于 PAD 区偏移 1MB
+    else if(i==7)p->dir[ATLAS>>22]=0x2c00000|0x83; // 查看器缓冲区位于 ATLAS 区尾部（VIEWBUF）
+    else if(i==8)p->dir[BACK>>22]=0x2000000|0x87; // 桌面层直接绘制到 BACK 缓冲区
     Frame *f=(Frame*)(p->stack+sizeof p->stack)-1;
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
     if(image){copy((void*)dst,image,bytes);p->table[0]&=~2u;f->ip=BASE;}
     else{
-        const char *names[]={"Prism.exe","Pulse.exe","Memo.exe","Atlas.exe","Beacon.exe","Settings.exe","Tools.exe"};
+        const char *names[]={"/System/Apps/Dwm.exe","/System/Apps/Pulse.exe","/System/Apps/Memo.exe","/System/Apps/Atlas.exe","/System/Apps/Beacon.exe","/System/Apps/Settings.exe","/System/Apps/Tools.exe","/System/Apps/Viewer.exe","/System/Apps/Desktop.exe","/System/Apps/Unused.exe"};
         f->ip=load_pe(names[i],dst,BASE,0x3e0000,p->table);
-        if(i<4 || i==5 || i==6)head[i]=tail[i]=0;
+        if(i<4 || i>=5)head[i]=tail[i]=0;
         heartbeat[i]=ticks;pending[i]=0;
-        stats.proc[i]=(Process){1,0,0,0,i?4092:12284,0,++instance};
+        {
+            // Report the module's own mapped size: PE image + stack + private
+            // framebuffer regions that only this process owns.
+            unsigned kb=loaded_kb+(sizeof p->stack>>10);
+            if(i==0)kb+=3*SIZE/1024;      // compositor: canvas, back buffer, window slots
+            stats.proc[i]=(Process){1,0,0,0,kb,0,++instance};
+        }
     }
     if(dst!=phys){
         tasks[current].dir[12]=0;
         asm volatile("invlpg (%0)"::"r"(dst):"memory");
     }
     f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
-    p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
+            p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
+        if(i<8){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
+        if(i>=1 && i<8 && !wm.init)wm.visible[i]=0;
 }
 static Frame *activate(unsigned i){
     current=i;
@@ -162,6 +229,27 @@ static void power_off(void){
     }
     for(;;)asm volatile("cli;hlt");
 }
+static unsigned gpuPrevPixels,gpuPrevCopy,gpuPrevCmds,gpuPrevTick;
+static void gpu_sample(void){
+    unsigned pixels=video.rawPixels, copy=video.rawCopyPixels, cmds=video.rawCommands;
+    unsigned dp=pixels-gpuPrevPixels, dc=copy-gpuPrevCopy;
+    unsigned span=ticks-gpuPrevTick; if(!span)span=1;
+    unsigned base=video.width*video.height;
+    if(base){
+        // 32-bit scaled maths only: kernels have no 64-bit divide helper.
+        unsigned pd=dp>>5,cd=dc>>5,bd=base>>5;
+        unsigned pct=bd?(pd*100)/(bd?bd:1)/span:0;
+        unsigned cct=bd?(cd*100)/(bd?bd:1)/span:0;
+        video.gpu3d=pct>100?100:pct;
+        video.copyPct=cct>100?100:cct;
+    }
+    video.commands=cmds;
+    unsigned vram=video.vramKB?video.vramKB:16384;
+    unsigned over=video.vramUsedKB>vram?video.vramUsedKB-vram:0;
+    video.sharedTotalKB=mem_total_kb/2;
+    video.sharedUsedKB=over;
+    gpuPrevPixels=pixels;gpuPrevCopy=copy;gpuPrevCmds=cmds;gpuPrevTick=ticks;
+}
 static int syscall(Task *p,unsigned op,u32 a){
     unsigned caps=p->caps;
     switch(op){
@@ -179,7 +267,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     }
     case POST:{
         unsigned i=(a>>28)&7;
-        if(!(caps&INPUT) || !i || (i>3 && i!=5 && i!=6) || !tasks[i].alive || stats.proc[i].paused)break;
+        if(!(caps&INPUT) || !i || (i>3 && i!=5 && i!=6 && i!=7 && i!=8) || !tasks[i].alive || stats.proc[i].paused)break;
         if(((tail[i]+1)&63)==head[i])break;
         if(!pending[i]){pending[i]=1;heartbeat[i]=ticks;}
         events[i][tail[i]]=a&0x8fffffff;tail[i]=(tail[i]+1)&63;
@@ -191,74 +279,191 @@ static int syscall(Task *p,unsigned op,u32 a){
         {unsigned e=events[current][head[current]];head[current]=(head[current]+1)&63;return e;}
     case COMMIT:{
         if(!(caps&CLIENT))break;
-        unsigned n=(current==1?TW*TH:current==2?NW*NH:current==5?SW*SH:current==6?CW*CH:FW*FH)*4;
+        unsigned n=(current==1?TW*TH:current==2?NW*NH:current==5?SW*SH:current==6?CW*CH:current==7?VW*VH:current==8?video.width*video.height:FW*FH)*4;
         if(!valid(a,n,0))break;
-        copy((void*)(current==5?0x2600000u:current==6?0x2900000u:(8+current)*SIZE),(void*)a,n);
+        if(current!=8 || a!=(u32)BACK)copy((void*)(current==5?0x2600000u:current==6?0x2900000u:current==7?VIEWBUF:current==8?(u32)BACK:(8+current)*SIZE),(void*)a,n);
         if(current==2 && stats.proc[2].updates==1)logline("Notes IPC");
-        heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);
+        heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
         stats.proc[current].updates++;tasks[0].sleeping=0;
         return 0;
     }
     case RECOVER:{
-        if(!(caps&SUPERVISE) || a>6 || a==4 || !(stats.failed&(1u<<a) || stats.late&(1u<<a)))break;
-        if(ticks-restartTime[a]>3000)attempts[a]=0;
-        if(attempts[a]>=2){
-            if(!a)panic("COMPOSITOR RESTART LIMIT");
-            tasks[a].alive=stats.proc[a].alive=0;stats.late&=~(1u<<a);stats.failed&=~(1u<<a);
-            break;
-        }
-        restartTime[a]=ticks;attempts[a]++;
+        // Beacon restarts the render process; applications wait for the user.
+        if(!(caps&SUPERVISE) || a!=0 || !(stats.failed&1u || stats.late&1u))break;
+        if(ticks-restartTime[0]<100)break;
+        restartTime[0]=ticks;
         logline("Beacon restarting service");
-        create(a,tasks[a].caps,0,0);
-        stats.failed&=~(1u<<a);stats.late&=~(1u<<a);
-        stats.recoveries++;stats.lastRecovery=a;return 0;
+        if(!tasks[0].alive)create(0,VIDEO|INPUT|MODE|POWER,0,0);
+        stats.failed&=~1u;stats.late&=~1u;
+        stats.recoveries++;stats.lastRecovery=0;return 0;
+    }
+    case DECIDE:{
+        // Prism asks the user what to do with a failed or hung application.
+        if(current || a<1 || a>7 || a==4)break;
+        unsigned i=a&7,choice=(a>>8)&255;
+        if(!((stats.failed|stats.late)&(1u<<i)))break;
+        stats.ask&=~(1u<<i);stats.failed&=~(1u<<i);stats.late&=~(1u<<i);
+        if(choice==1){
+            if(ticks-restartTime[i]>3000)attempts[i]=0;
+            if(attempts[i]>=2){tasks[i].alive=stats.proc[i].alive=0;break;}
+            restartTime[i]=ticks;attempts[i]++;
+            logline("Application restarted by user");
+            create(i,tasks[i].caps,0,0);
+            stats.recoveries++;stats.lastRecovery=i;
+        }else{
+            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped"};
+            logline(reason[i]);
+            tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=pending[i]=0;
+            if(request==i)request=0;
+            stats.recoveries++;stats.lastRecovery=i;
+        }
+        return 0;
     }
     case QUERY:
         if(!current){heartbeat[0]=ticks;stats.late&=~1u;}
-        if(current>6 || !valid(a,sizeof stats,1))break;
+        if(current>8 || !valid(a,sizeof stats,1))break;
         stats.sectors=sectors;stats.uptime=ticks;stats.checks=tests;stats.absolute=input.absolute;
         stats.gpuVendor=video.vendor;stats.gpuDevice=video.device;
         stats.gpuVramKB=video.vramKB;stats.gpuAccel=video.accel;
         stats.gpuResize=video.setmode?1:0;stats.screenW=video.width;stats.screenH=video.height;
+        stats.gpu3d=video.gpu3d;stats.gpuCopy=video.copyPct;
+        stats.gpuVramUsedKB=video.vramUsedKB;stats.gpuSharedTotalKB=video.sharedTotalKB;
+        stats.gpuSharedUsedKB=video.sharedUsedKB;stats.gpuCmds=video.commands;
         stats.memTotalKB=mem_total_kb;
+        // QUERY is called on every pointer wake-up by several tasks, so the
+        // expensive probes are throttled: one resident slab scan every 10
+        // ticks, the disk census every 100 ticks.
+        if(ticks-scanTick>=10){
+            scanTick=ticks;
+            memScan=memScan>=8?0:memScan+1;
+            stats.proc[memScan].privateKB=tasks[memScan].alive?resident_kb(memScan):0;
+        }
+        if(!scanDone || ticks-censusTick>=100){
+            scanDone=1;censusTick=ticks;
+            Volume v0,v1;
+            stats.disk0Total=stats.disk0Free=stats.disk1Total=stats.disk1Free=0;
+            if(!fs_stat(0,&v0)){stats.disk0Total=v0.dataSectors/2;stats.disk0Free=v0.freeSectors/2;}
+            if(!fs_stat(1,&v1)){stats.disk1Total=v1.dataSectors/2;stats.disk1Free=v1.freeSectors/2;}
+            stats.appsBytes=fs_dir_bytes(0,"/System/Apps");
+            stats.driversBytes=fs_dir_bytes(0,"/System/Drivers");
+            stats.systemBytes=fs_dir_bytes(0,"/System")-stats.appsBytes-stats.driversBytes;
+        }
+        {
+            unsigned used=(unsigned)(&bss_end-&bss_start)/1024+4*SIZE/1024;
+            for(int i=0;i<10;i++)if(tasks[i].alive)used+=stats.proc[i].privateKB;
+            stats.memUsedKB=used;
+        }
         {
             const char *n=video.name?video.name:"";
             unsigned i=0;
             for(;i+1<sizeof stats.gpuName && n[i];i++)stats.gpuName[i]=n[i];
             for(;i<sizeof stats.gpuName;i++)stats.gpuName[i]=0;
         }
-        copy((void*)a,&stats,sizeof stats);return 0;
-    case LIST:
-        if((caps&FILES) && valid(a,sizeof(Catalog),1))return catalog((Catalog*)a);
-        break;
-    case STORE:
-        if((caps&FILES) && valid(a,sizeof(Document),0))return save_document((Document*)a);
-        break;
+        stats.netPresent=net.present;stats.netLink=net.link;
+        stats.netSpeed=net.speed;stats.netRx=net.rx;stats.netTx=net.tx;
+        stats.netTimeOk=netSynced;
+        // Show local time: China standard time (UTC+8).
+        stats.netTime=netSynced?netBase+ticks/100+8u*3600u:0;
+        {
+            const char *n=net.name;
+            unsigned i=0;
+            for(;i+1<sizeof stats.netName && n[i];i++)stats.netName[i]=n[i];
+            for(;i<sizeof stats.netName;i++)stats.netName[i]=0;
+        }
+        copy((void*)a,&stats,sizeof stats);
+        {Stats *s=(Stats*)a;copy(&s->wm,&wm,sizeof wm);s->focusApp=wm.focus;s->theme=wm.theme;}
+        return 0;
+    case FSSTAT:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_stat(r->vol,&r->volume);
+        return 0;
+    }
+    case FSTABLE:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_table(r->vol,r->parent,r);
+        return 0;
+    }
+    case FSREAD:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_read(r->vol,r->inode,r->data,sizeof r->data);
+        if(r->result>0)r->size=r->result;
+        return 0;
+    }
+    case FSWRITE:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1 || r->size>sizeof r->data)break;
+        r->result=fs_write(r->vol,r->inode,r->data,r->size);
+        return 0;
+    }
+    case FSMKDIR:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->name[27]=0;
+        r->result=fs_create(r->vol,r->parent,r->name,r->type==FS_DIR?2:1);
+        return 0;
+    }
+    case FSDELETE:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_delete(r->vol,r->inode);
+        return 0;
+    }
+    case FSRENAME:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->name[27]=0;
+        r->result=fs_rename(r->vol,r->inode,r->name);
+        return 0;
+    }
+    case STYLE:{
+        // An application requests its own window chrome style from the compositor.
+        if(current>9 || current==9)break;
+        unsigned flags=0,color=0;
+        if(a){
+            if(!valid(a,sizeof(WinStyle),0))break;
+            WinStyle *w=(WinStyle*)a;
+            flags=w->flags&(STYLE_FUSED|STYLE_BORDERLESS);color=w->color&0xffffff;
+            if(!(flags&STYLE_FUSED))color=0;
+        }
+        stats.styleFlags[current]=flags;stats.styleColor[current]=color;
+        if(current)tasks[0].sleeping=0;
+        return 0;
+    }
     case LAUNCH:
-        if((caps&FILES) && ((a>=1 && a<=3) || a==5 || a==6)){request=a;return 0;}
+        if((caps&FILES) && ((a>=1 && a<=3) || a==5 || a==6 || a==7)){request=a;return 0;}
         break;
     case REQUEST:
         if(!current){unsigned n=request;request=0;return n;}
         break;
     case CONTROL:{
         unsigned i=(a>>8)&255,action=a&255,expected=a>>16;
-        if(i>6)break;
-        // Prism may only launch stopped desktop applications.
-        if(!(caps&MANAGE) && !(current==0 && action==START && ((i>=1 && i<=3) || i==5 || i==6)))break;
+        // Dwm may launch stopped desktop applications and the shell.
+        if(i>8)break;
+        if(!(caps&MANAGE) && !(current==0 && action==START && ((i>=1 && i<=3) || (i>=5 && i<=7) || i==8)))break;
         Process *q=stats.proc+i;
         if(action==START){
             if(tasks[i].alive)break;
-            stats.failed&=~(1u<<i);stats.late&=~(1u<<i);attempts[i]=0;
-            create(i,i==6?CLIENT:tasks[i].caps,0,0);
+            stats.failed&=~(1u<<i);stats.late&=~(1u<<i);attempts[i]=0;stats.ask&=~(1u<<i);
+            create(i,i==8?CLIENT:(i==6?CLIENT:(i==7?(CLIENT|FILES):tasks[i].caps)),0,0);
             if(i==2)logline("Notes restarted");
             return 0;
         }
         if(!tasks[i].alive || expected!=(q->instance&65535))break;
         if(action==STOP){
-            const char *reason[]={"Prism stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped"};
+            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped"};
             logline(reason[i]);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
-            stats.late&=~(1u<<i);stats.failed&=~(1u<<i);
+            stats.late&=~(1u<<i);stats.failed&=~(1u<<i);stats.ask&=~(1u<<i);
             if(!i){stats.failed|=1;heartbeat[0]=ticks;}
             if(request==i)request=0;
             return 0;
@@ -300,9 +505,118 @@ static int syscall(Task *p,unsigned op,u32 a){
         p->sleeping=!(caps&CLIENT) || head[current]==tail[current];
         if(current==4)heartbeat[4]=ticks;
         return 0;
-    case EXIT:p->alive=0;if(current<7)stats.proc[current].alive=0;return 0;
+    case WINMOVE:{
+        // Only the compositor reports window layout; the kernel keeps it so a
+        // restarted compositor can restore every window.
+        if(current || !valid(a,sizeof(WmState),0))break;
+        copy(&wm,(void*)a,sizeof wm);
+        return 0;
+    }
+    case EXIT:p->alive=0;if(current<8)stats.proc[current].alive=0;return 0;
+    case REGISTER:{
+        // An application registers a file extension it can open.
+        if(!current || !(caps&CLIENT) || !valid(a,sizeof(RegReq),1))break;
+        RegReq *r=(RegReq*)a;
+        char ext[8];ext[0]=0;copyreg_ext(ext,r->ext);
+        if(ext[0]=='.' && ext[1]){
+            if(regfind(ext)<0 && regCount<MAXREG){
+                int i=0;while(ext[i] && i<7){registry[regCount].ext[i]=ext[i];i++;}registry[regCount].ext[i]=0;
+                registry[regCount].app=current;regCount++;
+            }
+            r->app=current;r->result=0;
+        }else r->result=-1;
+        return 0;
+    }
+    case REGSET:{
+        // A file manager saves the user's "always open with" choice.
+        if(!(caps&FILES) || !valid(a,sizeof(RegReq),1))break;
+        RegReq *r=(RegReq*)a;
+        char ext[8];ext[0]=0;copyreg_ext(ext,r->ext);
+        unsigned app=r->app;
+        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7)){
+            regset(ext,app);r->result=0;
+        }else r->result=-1;
+        return 0;
+    }
+    case REGQUERY:{
+        if(!(caps&FILES) || !valid(a,sizeof(RegReq),1))break;
+        RegReq *r=(RegReq*)a;
+        if(r->mask<regCount){
+            int i=0;while(registry[r->mask].ext[i] && i<7){r->ext[i]=registry[r->mask].ext[i];i++;}r->ext[i]=0;
+            r->app=registry[r->mask].app;r->chosen=regChosen[r->mask];r->result=(int)regCount;
+        }else{r->ext[0]=0;r->app=0;r->chosen=0;r->result=(int)regCount;}
+        return 0;
+    }
+    case OPENFILE:{
+        // A file manager hands a document to the application the user chose.
+        if(!(caps&FILES) || !valid(a,sizeof(OpenReq),0))break;
+        OpenReq *o=(OpenReq*)a;
+        if(o->vol>1 || o->app<1 || o->app>7)break;
+        openPending.valid=1;openPending.vol=o->vol;openPending.inode=o->inode;openPending.app=o->app;
+        for(int i=0;i<27 && o->name[i];i++)openPending.name[i]=o->name[i];
+        openPending.name[27]=0;
+        o->result=0;
+        return 0;
+    }
+    case GETOPEN:{
+        if(!current || !valid(a,sizeof(OpenReq),1))break;
+        OpenReq *o=(OpenReq*)a;
+        if(openPending.valid && openPending.app==current){
+            o->vol=openPending.vol;o->inode=openPending.inode;o->app=openPending.app;
+            for(int i=0;i<28;i++)o->name[i]=openPending.name[i];
+            openPending.valid=0;o->result=0;
+        }else o->result=-1;
+        return 0;
+    }
     }
     return -1;
+}
+static void tick_housekeeping(void){
+    tasks[4].sleeping=0;
+    for(unsigned i=0;i<9;i++){
+        if(i==4)continue;
+        if(tasks[i].alive && !stats.proc[i].paused && (i<2 || pending[i]) && ticks-heartbeat[i]>350){
+            stats.late|=1u<<i;
+            if(i>0 && i<8)stats.ask|=1u<<i;
+        }
+    }
+    // The render process is a service: it pulls itself back when it dies or
+    // stops responding, so losing it only costs the window chrome, never the OS.
+    if(tasks[0].alive && ticks-heartbeat[0]>400)stats.late|=1u;
+    if(!tasks[0].alive && ticks-restartTime[0]>50){
+        restartTime[0]=ticks;
+        logline("Render process restarting");
+        create(0,VIDEO|INPUT|MODE|POWER,0,0);
+        stats.failed&=~1u;stats.late&=~1u;
+        stats.recoveries++;stats.lastRecovery=0;
+    }
+    if(tasks[4].alive && ticks-heartbeat[4]>800){
+        logline("Beacon timeout, restarting");
+        tasks[4].alive=stats.proc[4].alive=0;
+        create(4,SUPERVISE,0,0);
+    }
+}
+static void fault_task(unsigned v,Frame *f){
+    Task *p=tasks+current;
+    p->alive=0;if(current<10)stats.proc[current].alive=0;
+    unsigned fault;
+    asm volatile("mov %%cr2,%0":"=r"(fault));
+    if(current==6 && !(tests&1) && v==13 && f->ip==BASE+14){
+        tests|=1;logline("PASS denied input and port IO");
+    }else if(current==7 && !(tests&2) && v==14 && fault==BASE && (f->error&7)==7){
+        tests|=2;logline("PASS read-only code");
+    }else if(current==9 && !(tests&4) && v==14 && fault==SIZE && (f->error&7)==4){
+        tests|=4;logline("PASS peer RAM unmapped");
+    }else if(current<4 || current==5 || current==6 || current==7){
+        stats.failed|=1u<<current;logline("User exception");if(current>0)stats.ask|=1u<<current;
+    }else if(current==4){
+        logline("Beacon exception, restarting");
+        create(4,SUPERVISE,0,0);
+    }else if(current==8){
+        logline("Desktop shell exception, restarting");
+        create(8,CLIENT,0,0);
+    }else logline("Unexpected user fault");
+    if(tests==7)logline("Isolation 3/3");
 }
 Frame *dispatch(Frame *f){
     unsigned v=f->vector;
@@ -311,48 +625,17 @@ Frame *dispatch(Frame *f){
         irq(v-32);
         if(v==32){
             if(f->cs&3)charge();
-            if(ticks%100==0)sample();
+            if(ticks%100==0){sample();gpu_sample();}
             tasks[0].sleeping=0;
-            if(ticks%50==0)tasks[1].sleeping=0;
-            if(ticks%25==0){
-                tasks[4].sleeping=0;
-                for(unsigned i=0;i<7;i++){
-                    if(i==4)continue;
-                    if(tasks[i].alive && !stats.proc[i].paused && (i<2 || pending[i]) && ticks-heartbeat[i]>350)
-                        stats.late|=1u<<i;
-                }
-                // A deliberately stopped supervisor disables automatic recovery.
-                // A missing compositor leaves the system without display or input.
-                if(!tasks[0].alive && ticks-heartbeat[0]>400)fatal("DESKTOP SERVICE UNAVAILABLE",0x44534b01,0,0,0,~0u);
-                if(tasks[4].alive && ticks-heartbeat[4]>800){
-                    logline("Beacon timeout, restarting");
-                    tasks[4].alive=stats.proc[4].alive=0;
-                    create(4,SUPERVISE,0,0);
-                }
-            }
+            if(ticks%50==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
+            if(ticks%25==0)tick_housekeeping();
         }
         if(!(f->cs&3) || v!=32)return f;
     } else if(!(f->cs&3)){unsigned cr2;asm volatile("mov %%cr2,%0":"=r"(cr2));fatal("KERNEL EXCEPTION",v,f->error,f->ip,cr2,current);}
     Task *p=tasks+current;
     p->saved=f;
-    if(v<32){
-        p->alive=0;if(current<7)stats.proc[current].alive=0;
-        unsigned fault;
-        asm volatile("mov %%cr2,%0":"=r"(fault));
-        if(current==6 && !(tests&1) && v==13 && f->ip==BASE+14){
-            tests|=1;logline("PASS denied input and port IO");
-        }else if(current==7 && !(tests&2) && v==14 && fault==BASE && (f->error&7)==7){
-            tests|=2;logline("PASS read-only code");
-        }else if(current==8 && !(tests&4) && v==14 && fault==SIZE && (f->error&7)==4){
-            tests|=4;logline("PASS peer RAM unmapped");
-        }else if(current<4 || current==5 || current==6){stats.failed|=1u<<current;logline("User exception");}
-        else if(current==4){
-            logline("Beacon exception, restarting");
-            create(4,SUPERVISE,0,0);
-            return schedule();
-        }else logline("Unexpected user fault");
-        if(tests==7)logline("Isolation 3/3");
-    }else if(v==48){
+    if(v<32) fault_task(v,f);
+    else if(v==48){
         f->eax=syscall(p,f->eax,f->ebx);
         if(p->alive && !p->sleeping)return f;
     }
@@ -370,12 +653,26 @@ void kmain(void){
     create(3,CLIENT|FILES,0,0);
     create(4,SUPERVISE,0,0);
     create(5,CLIENT|MODE,0,0);
-    create(6,0,io,sizeof io);create(7,0,ro,sizeof ro);create(8,0,peer,sizeof peer);
+    create(6,0,io,sizeof io);create(7,0,ro,sizeof ro);create(9,0,peer,sizeof peer);
+    create(8,CLIENT,0,0);
+    registry[0].ext[0]='.';registry[0].ext[1]='t';registry[0].ext[2]='x';registry[0].ext[3]='t';registry[0].ext[4]=0;
+    registry[0].app=7;regChosen[0]=0;regCount=1; // 系统默认关联：.txt 由文件查看器打开
     period=clock_now();
     Frame *f=activate(0);
     asm volatile("mov %%cr4,%%eax; or $16,%%eax; mov %%eax,%%cr4;"
                  "mov %%cr0,%%eax; or $0x80010004,%%eax; mov %%eax,%%cr0":::"eax","memory");
-    paging=1;launch(f);
+    paging=1;
+    // Fetch the internet clock before any task runs. The driver only touches
+    // its own identity-mapped buffers, so the kernel page directory is fine.
+    if(net.ntp && net.link){
+        unsigned utc;
+        if(net.ntp(&utc)){
+            netSynced=1;
+            netBase=utc-ticks/100;
+            logline("NTP time synced");
+        }else logline("NTP failed");
+    }
+    launch(f);
 }
 
 
