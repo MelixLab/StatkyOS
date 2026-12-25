@@ -351,6 +351,26 @@ int fs_rename(int vol,u32 inode,const char *name){
     if(!write_inode_block(vol,(int)inode))return -1;
     return flush_meta(vol)?0:-1;
 }
+// Move an entry to another directory (same volume) and optionally rename it.
+// Used by Atlas to put deleted items into the recycle bin.
+int fs_move(int vol,u32 inode,u32 parent,const char *name){
+    if(vol<0 || vol>1 || !vols[vol].present || inode==0 || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(!n->type || parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
+    if(!name[0] || slen(name)>27)return -1;
+    // Never move a directory into itself or one of its descendants.
+    for(u32 p=parent;p!=0;p=v->inode[p].parent){
+        if(p==inode)return -1;
+        if(p>=INODES)return -1;
+    }
+    for(u32 i=1;i<INODES;i++)
+        if(i!=inode && v->inode[i].type && v->inode[i].parent==parent && streq(v->inode[i].name,name))return -2;
+    n->parent=(u16)parent;
+    zero(n->name,28);copyb(n->name,name,slen(name)+1);
+    if(!write_inode_block(vol,(int)inode))return -1;
+    return flush_meta(vol)?0:-1;
+}
 
 // Recursive byte total of a directory subtree (used by Settings storage page).
 static u32 dir_bytes(VolumeState *v,u32 node,int depth){
@@ -371,6 +391,24 @@ u32 fs_dir_bytes(int vol,const char *path){
     return dir_bytes(&vols[vol],inode,0);
 }
 // Module image access for the PE loader.
+// Read a byte range of a file straight to dst (used by the PE loader so a
+// module of any size loads without a kernel-wide staging buffer).
+int fs_read_at(int vol,u32 inode,u32 off,u8 *dst,u32 n){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *in=&v->inode[inode];
+    if(!in->type || in->type!=TYPE_FILE)return -1;
+    if(off>in->size || n>in->size-off)return -1;
+    while(n){
+        u32 b=off/512,o=off%512,chunk=512-o;
+        if(chunk>n)chunk=n;
+        u8 sec[512];
+        if(!vol_read(vol,in->first+b,sec))return -1;
+        copyb(dst,sec+o,chunk);
+        dst+=chunk;off+=chunk;n-=chunk;
+    }
+    return 0;
+}
 int fs_read_image(int vol,const char *path,void **buf){
     u32 inode;
     if(fs_lookup(vol,path,&inode)<0)return -1;

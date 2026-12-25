@@ -13,7 +13,7 @@ typedef struct {
     unsigned rawPixels,rawCopyPixels,rawCommands;
     void *(SYSV *map)(u32 phys); // map a physical MMIO page into a kernel window
 } Display;
-typedef struct {void (SYSV *irq)(void); unsigned (SYSV *pointer)(void); int (SYSV *key)(void); unsigned absolute; unsigned width,height;} Input;
+typedef struct {void (SYSV *irq)(void); unsigned (SYSV *pointer)(void); int (SYSV *key)(void); int (SYSV *wheel)(void); unsigned absolute; unsigned width,height;} Input;
 typedef struct {
     unsigned present,link,speed,rx,tx;
     u8 mac[6];
@@ -44,7 +44,9 @@ int fs_write(int,u32,const void *,u32);
 int fs_create(int,u32,const char *,u8);
 int fs_delete(int,u32);
 int fs_rename(int,u32,const char *);
+int fs_move(int,u32,u32,const char *);
 int fs_read_image(int,const char *,void **);
+int fs_read_at(int,u32,u32,u8 *,u32);
 u32 fs_dir_bytes(int,const char *);
 
 void fatal(const char*, unsigned,unsigned,unsigned,unsigned,unsigned) __attribute__((noreturn));

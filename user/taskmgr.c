@@ -9,7 +9,7 @@ static int pausable(void){return selected==2 || selected==3;}
 static const u32 colors[]={BLUE,0x8651db,0x008f86,0xd0742b,0x2b8fd0,0xc2577a};
 static const char *names[]={"CPU","内存","显示合成","磁盘读取","GPU"};
 static const char *units[]={"%"," MiB"," 帧/秒"," KiB/s"};
-static const char *files[]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe","Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe"};
+static const char *files[]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe","Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe","测试","Terminal.exe"};
 static char gpu_sub[32];
 
 static int put(char *d,int n,const char *s){
@@ -187,7 +187,7 @@ static void performance(void){
     else number(245,397,history[k][59],units[k],INK,2);
     if(k==0){
         int alive=0;
-        for(int i=0;i<9;i++)alive+=!!st.proc[i].alive;
+        for(int i=0;i<11;i++)if(i!=9)alive+=!!st.proc[i].alive;
         number(428,397,alive,"",INK,2);
         unsigned t=st.uptime/100;
         char clock[]="00:00:00";
@@ -214,7 +214,7 @@ static void row(int i,int y){
     box(580,y,112,ROW_H,0,mix(base,0x55b4ff,cpu*2));
     box(693,y,130,ROW_H,0,mix(base,0x55b4ff,clamp(mem/42,0,190)));
     if(sel)box(214,y+7,3,20,1,BLUE);
-    icon(238,y+5,i==4?6:i==5?8:i==6?9:i==7?5:i==8?3:i,24);
+                    icon(238,y+5,i==4?6:i==5?8:i==6?9:i==7?5:i==8?3:i,24);
     int ex=label(270,y+6,files[i],INK,0);
     if(p->compat)label(ex+8,y+8,"兼容模式",DIM,0);
     if(p->paused)label(460,y+6,"已暂停",DIM,0);
@@ -242,17 +242,17 @@ static void confirm_dialog(void){
     button(418,306,108,40,"取消",0xeef2f7,INK);
     button(536,306,88,40,"结束任务",0xd93a46,WHITE);
 }
-static int rows[9],rowCount,rowY[9],appCount,sysCount;
+static int rows[10],rowCount,rowY[10],appCount,sysCount;
 // Only live processes are listed; stopped ones disappear like in Windows.
 static void build_rows(void){
-    static const int appIds[]={1,2,3,5,6,7};
+    static const int appIds[]={1,2,3,5,6,7,10};
     static const int sysIds[]={0,4,8};
     int y=FIRST_Y;
     rowCount=0;
     for(int groupId=0;groupId<2;groupId++){
         const int *ids=groupId?sysIds:appIds;
         int first=rowCount;
-        for(int k=0;k<(groupId?3:6);k++){
+        for(int k=0;k<(groupId?3:7);k++){
             if(!st.proc[ids[k]].alive)continue;
             if(rowCount==first)y+=GROUP_H;
             rows[rowCount]=ids[k];
@@ -344,7 +344,8 @@ void app(void){
         for(int i=0;i<2;i++){
             int y=8+i*42;
             if(i==view){box(10,y,191,38,5,0xdfe7f0);box(10,y+9,3,20,1,BLUE);}
-            icon(25,y+9,i?1:11,20);
+            if(i)icon(25,y+9,1,20);
+            else lib_icon(25,y+9,IL_INFO,20,INK);
             label(58,y+8,tabs[i],INK,0);
         }
         label(236,15,tabs[view],INK,1);

@@ -87,8 +87,8 @@ static void taskbar(void){
     // ':' advances 4px, the other glyphs 8px: subtract the 4px overcount.
     int tw=text_w(tb,14,8)-4;
     label(sw-20-tw+2,sh-37,tb,INK,0);
-    int id=18;
-    if(st.netPresent)id=st.netLink?19:17;
+    int id=19;
+    if(st.netPresent)id=st.netLink?20:18;
     icon(status_net_rect_x()+12,sh-36,id,20);
 }
 static unsigned net_sig(void){

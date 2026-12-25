@@ -1,7 +1,7 @@
 // Original filled app icons (0..9) and Lucide system symbols (10..19).
 // Lucide (ISC, https://lucide.dev). Rasterize each size independently.
 const fs=require('fs');
-const COUNT=10,TINT=0x2563eb,STROKE=1.75,SCALE=2;
+const COUNT=21,TINT=0x2563eb,STROKE=1.75,SCALE=2;
 // Filled symbols in a common 24-unit view box. The small system glyphs
 // below stay monochrome so they can sit next to labels.
 function artwork(id,x,y){
@@ -87,7 +87,25 @@ function artwork(id,x,y){
   if(v>-12&&v<3&&a<(v<-8?1.75:1.1))return 0x70839c;
   return 0;
  }
-
+ case 10:{
+  // Terminal: a rounded terminal window, dark body, blue title band and a
+  // bold prompt chevron + cursor block.
+  if(!rect(1.5,3,21,18,3.5))return 0;
+  const outline=!rect(2.85,4.35,18.3,15.3,2.6);
+  if(outline)return ramp(0x5387ff,0x1a58d8,(y-3)/18);
+  if(y<6.6)return ramp(0x4b86ff,0x1f62e0,(y-4.35)/2.2);
+  const body=ramp(0x2b2f36,0x15181d,(y-6.6)/13);
+  const seg=(ax,ay,bx,by)=>{
+   const dx=bx-ax,dy=by-ay,l=dx*dx+dy*dy;
+   let u=l?((x-ax)*dx+(y-ay)*dy)/l:0;
+   if(u<0)u=0;else if(u>1)u=1;
+   return Math.hypot(ax+dx*u-x,ay+dy*u-y);
+  };
+  if(seg(7.2,9.6,10.4,12.6)<0.68)return 0xeaf2ff;
+  if(seg(10.4,12.6,7.2,15.6)<0.68)return 0xeaf2ff;
+  if(rect(12.2,14.95,4.8,1.3,0.65))return 0xeaf2ff;
+  return body;
+ }
  }
 }
 // --- Lucide line icons ------------------------------------------------------
@@ -214,7 +232,7 @@ const out=[];
 for(const size of [48,36,24,20]){
  for(let id=0;id<COUNT;id++){
   for(let y=0;y<size;y++)for(let x=0;x<size;x++){
-   if(id<10){
+   if(id<11){
     let r=0,g=0,b=0,n=0;
     for(let j=0;j<4;j++)for(let i=0;i<4;i++){
      const c=artwork(id,(x+(i+.5)/4)*24/size,(y+(j+.5)/4)*24/size);
@@ -223,7 +241,7 @@ for(const size of [48,36,24,20]){
     out.push(Math.round(b/(n||1)),Math.round(g/(n||1)),Math.round(r/(n||1)),Math.round(255*n/16));
    }else{
     const scale=48/size;
-    const cov=lineSample(SEGS[id-10],(x+.5)*scale,(y+.5)*scale,scale);
+    const cov=lineSample(SEGS[id-11],(x+.5)*scale,(y+.5)*scale,scale);
     out.push(TINT&255,(TINT>>8)&255,(TINT>>16)&255,Math.round(255*cov));
    }
   }

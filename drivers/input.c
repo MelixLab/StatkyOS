@@ -2,7 +2,7 @@
 #include "io.h"
 static Input *self;
 static unsigned sw=WIDTH, sh=HEIGHT;
-static int x=WIDTH/2,y=HEIGHT/2,buttons,shift;
+static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,wheel;
 static u8 keys[64],head,tail;
 static int absolute,last;
 static void ready(void){
@@ -29,7 +29,13 @@ static void mouse(u8 b){
     if(x>=(int)sw)x=sw-1;
     if(y>=(int)sh)y=sh-1;
 }
+// Wheel notches are packed as a signed 4-bit value in bits 27..30.
 static unsigned relative(void){return x|(y<<12)|(buttons<<24);}
+// Wheel delta since the last poll: positive = scroll up.
+int SYSV take_wheel(void){
+    if(!absolute)return 0;
+    int w=wheel;wheel=0;return w;
+}
 static void keyboard(u8 b){
     static const char map[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
@@ -68,6 +74,7 @@ static unsigned SYSV pointer(void){
         x=(p.bx&65535)*sw/65536;
         y=(p.cx&65535)*sh/65536;
         buttons=((p.ax&32)?1:0)|((p.ax&16)?2:0);
+        {int z=(int)(p.dx&255);if(z>127)z-=256;wheel+=z;}
         if((int)(p.ax&32)!=last){last=p.ax&32;break;}
     }
     return relative();
@@ -82,6 +89,6 @@ int SYSV DriverEntry(Input *d){
     if((vm(40,0).ax&65535)==1 && vm(39,1).ax==0x3442554a){
         vm(41,0x53424152);absolute=1;
     }
-    d->absolute=absolute;d->irq=interrupt;d->pointer=pointer;d->key=key;
+    d->absolute=absolute;d->irq=interrupt;d->pointer=pointer;d->key=key;d->wheel=take_wheel;
     return 1;
 }

@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<Foundry>
+<VM>
+<VMId type="string">52 15 c7 5a 77 c1 e6 49-ee 9c 21 e3 5e 2e 8f db</VMId>
+<ClientMetaData>
+<clientMetaDataAttributes/>
+<HistoryEventList/></ClientMetaData>
+<vmxPathName type="string">Statky.vmx</vmxPathName></VM></Foundry>

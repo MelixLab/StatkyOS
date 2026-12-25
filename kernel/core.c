@@ -1,6 +1,8 @@
 #include "drivers.h"
 #include "../drivers/io.h"
-enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=10 };
+enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=11 };
+// Task 10 is the Terminal; its UI buffer lives at TERMPHYS (0x3400000).
+#define TERMPHYS 0x3400000u
 // Task slots: 0 Dwm (compositor), 1..3 apps, 4 Beacon, 5..7 apps, 8 Desktop shell, 9 peer test.
 // 64-bit interrupt frame as pushed by kernel/entry.S: registers then the CPU frame.
 // Applications stay 32-bit (IA-32e compatibility mode); user values fit in 32 bits.
@@ -45,6 +47,8 @@ static void copy(void *d,const void *s,unsigned n){
     asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
 }
 static Stats stats;
+extern unsigned load_error;
+// 1 = file missing, 2 = image is not a valid PE module.
 // Internet clock: UTC at ticks=0 (0 until the NTP sync succeeds).
 static unsigned netBase,netSynced;
 // Resident memory accounting: each task owns one 4 MiB physical slab.
@@ -90,8 +94,8 @@ static unsigned resident_kb(unsigned i){
     unmap_scratch();
     return kb;
 }
-static unsigned heartbeat[10],pending[10],attempts[10],restartTime[10];
-static unsigned events[10][64],head[10],tail[10],request;
+static unsigned heartbeat[COUNT],pending[COUNT],attempts[COUNT],restartTime[COUNT];
+static unsigned events[COUNT][64],head[COUNT],tail[COUNT],request;
 static WmState wm;
 static u32 stamp,elapsed[8],period,idle;
 // File association registry: extension -> application id.
@@ -100,6 +104,12 @@ static struct { char ext[8]; unsigned app; } registry[MAXREG];
 static unsigned regChosen[MAXREG];
 static unsigned regCount;
 static struct { unsigned valid,vol,inode,app; char name[28]; } openPending;
+// Terminal service mailbox: a program submits one command, Terminal executes
+// it and fills the reply. See TermReply in abi.h.
+static char termCmd[TERM_CMD+1];
+static unsigned termCmdBusy;
+static char termReply[TERM_TEXT];
+static unsigned termReplyLen,termReplyDone;
 static int lowerc(int c){return c>='A'&&c<='Z'?c+32:c;}
 static void copyreg_ext(char *d,const char *s){
     int i=0;if(!s[0])return;
@@ -186,6 +196,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,0x6200000,0x3200000,0x87);
         map_page2m(p,0x6400000,0x3c00000,0x87); // 截屏缓冲 2（60MB）
         map_page2m(p,0x6600000,0x3e00000,0x87);
+        map_page2m(p,TERMBUF,TERMPHYS,0x87); // 终端窗口缓冲区（48MB 空闲区）
+        map_page2m(p,TERMBUF+0x200000,TERMPHYS+0x200000,0x87);
     }else if(i<=3){
         map_page2m(p,(8+i)*SIZE,(8+i)*SIZE,0x83);
         map_page2m(p,(8+i)*SIZE+0x200000,(8+i)*SIZE+0x200000,0x83);
@@ -201,13 +213,29 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     }else if(i==8){
         map_page2m(p,BACK,0x2000000,0x87);     // 桌面层直接绘制到 BACK 缓冲区
         map_page2m(p,BACK+0x200000,0x2200000,0x87);
+    }else if(i==10){
+        map_page2m(p,TERMPHYS,TERMPHYS,0x83);  // 终端输出缓冲区（COMMIT 目标）
+        map_page2m(p,TERMPHYS+0x200000,TERMPHYS+0x200000,0x83);
     }
     Frame *f=(Frame*)(p->stack+sizeof p->stack)-1;
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
     if(image){copy((void*)dst,image,bytes);p->pt[0]&=~2ULL;f->ip=BASE;}
     else{
-        const char *names[]={"/System/Apps/Dwm.exe","/System/Apps/Pulse.exe","/System/Apps/Memo.exe","/System/Apps/Atlas.exe","/System/Apps/Beacon.exe","/System/Apps/Settings.exe","/System/Apps/Tools.exe","/System/Apps/Viewer.exe","/System/Apps/Desktop.exe","/System/Apps/Unused.exe"};
+        const char *names[]={"/System/Apps/Dwm.exe","/System/Apps/Pulse.exe","/System/Apps/Memo.exe","/System/Apps/Atlas.exe","/System/Apps/Beacon.exe","/System/Apps/Settings.exe","/System/Apps/Tools.exe","/System/Apps/Viewer.exe","/System/Apps/Desktop.exe","/System/Apps/Unused.exe","/System/Apps/Terminal.exe"};
         f->ip=load_pe(names[i],dst,BASE,0x3e0000,p->pt);
+        if(!f->ip){
+            // Not a valid PE image: never panic. Record the path so the
+            // desktop shows a Windows-style error dialog for the user.
+            unsigned n=0;
+            while(names[i][n] && n<63){stats.loadErrPath[n]=names[i][n];n++;}
+            stats.loadErrPath[n]=0;
+            stats.loadErrPid=i;stats.loadErrSeq++;stats.loadErrCode=load_error;
+            if(paging)unmap_scratch();
+            p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;
+            stats.proc[i]=(Process){0,0,0,0,0,0,++instance,0};
+            logline("Bad module image");
+            return;
+        }
         if(i<4 || i>=5)head[i]=tail[i]=0;
         heartbeat[i]=ticks;pending[i]=0;
         {
@@ -221,7 +249,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(paging)unmap_scratch();
     f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
-        if(i<8){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
+        if(i<11){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
         if(i>=1 && i<8 && !wm.init)wm.visible[i]=0;
 }
 static Frame *activate(unsigned i){
@@ -314,11 +342,19 @@ static int syscall(Task *p,unsigned op,u32 a){
         stats.proc[0].updates++;return 0;
     }
     case POST:{
-        unsigned i=(a>>28)&7;
-        if(!(caps&INPUT) || !i || (i>3 && i!=5 && i!=6 && i!=7 && i!=8) || !tasks[i].alive || stats.proc[i].paused)break;
+        // Bits 28..31 carry the slot. For slots 0..7 bit 31 is CLICK, so a
+        // click to slot i arrives as nibble 8|i and the slot is the low three
+        // bits. Slot 10 (Terminal) owns nibble 0xA and receives no clicks.
+        unsigned n=(a>>28)&0xf,i,click=0;
+        if(n==0xA){i=10;}
+        else if(n&8){i=n&7;click=1;}
+        else i=n;
+        if(!(caps&INPUT) || !i || (i>3 && i!=5 && i!=6 && i!=7 && i!=8 && i!=10) || !tasks[i].alive || stats.proc[i].paused)break;
         if(((tail[i]+1)&63)==head[i])break;
         if(!pending[i]){pending[i]=1;heartbeat[i]=ticks;}
-        events[i][tail[i]]=a&0x8fffffff;tail[i]=(tail[i]+1)&63;
+        unsigned ev=a&0x0fffffff;
+        if(click)ev|=CLICK;
+        events[i][tail[i]]=ev;tail[i]=(tail[i]+1)&63;
         stats.events++;tasks[i].sleeping=0;return 0;
     }
     case EVENT:
@@ -327,9 +363,9 @@ static int syscall(Task *p,unsigned op,u32 a){
         {unsigned e=events[current][head[current]];head[current]=(head[current]+1)&63;return e;}
     case COMMIT:{
         if(!(caps&CLIENT))break;
-        unsigned n=(current==1?TW*TH:current==2?NW*NH:current==5?SW*SH:current==6?CW*CH:current==7?VW*VH:current==8?video.width*video.height:FW*FH)*4;
+        unsigned n=(current==1?TW*TH:current==2?NW*NH:current==5?SW*SH:current==6?CW*CH:current==7?VW*VH:current==8?video.width*video.height:current==10?TW*TH:FW*FH)*4;
         if(!valid(a,n,0))break;
-        if(current!=8 || a!=(u32)BACK)copy((void*)(current==5?0x2600000u:current==6?0x2900000u:current==7?VIEWBUF:current==8?(u32)BACK:(8+current)*SIZE),(void*)a,n);
+        if(current!=8 || a!=(u32)BACK)copy((void*)(current==5?0x2600000u:current==6?0x2900000u:current==7?VIEWBUF:current==8?(u32)BACK:current==10?TERMPHYS:(8+current)*SIZE),(void*)a,n);
         if(current==2 && stats.proc[2].updates==1)logline("Notes IPC");
         heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
         stats.proc[current].updates++;tasks[0].sleeping=0;
@@ -347,8 +383,8 @@ static int syscall(Task *p,unsigned op,u32 a){
     }
     case DECIDE:{
         // Prism asks the user what to do with a failed or hung application.
-        if(current || a<1 || a>7 || a==4)break;
-        unsigned i=a&7,choice=(a>>8)&255;
+        if(current || a<1 || a>10 || a==4 || a==8 || a==9)break;
+        unsigned i=a&15,choice=(a>>8)&255;
         if(!((stats.failed|stats.late)&(1u<<i)))break;
         stats.ask&=~(1u<<i);stats.failed&=~(1u<<i);stats.late&=~(1u<<i);
         if(choice==1){
@@ -359,7 +395,7 @@ static int syscall(Task *p,unsigned op,u32 a){
             create(i,tasks[i].caps,0,0);
             stats.recoveries++;stats.lastRecovery=i;
         }else{
-            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped"};
+            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped"};
             logline(reason[i]);
             tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=pending[i]=0;
             if(request==i)request=0;
@@ -369,7 +405,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     }
     case QUERY:
         if(!current){heartbeat[0]=ticks;stats.late&=~1u;}
-        if(current>8 || !valid(a,sizeof stats,1))break;
+        if(current>10 || !valid(a,sizeof stats,1))break;
         stats.sectors=sectors;stats.uptime=ticks;stats.checks=tests;stats.absolute=input.absolute;
         stats.gpuVendor=video.vendor;stats.gpuDevice=video.device;
         stats.gpuVramKB=video.vramKB;stats.gpuAccel=video.accel;
@@ -383,7 +419,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         // ticks, the disk census every 100 ticks.
         if(ticks-scanTick>=10){
             scanTick=ticks;
-            memScan=memScan>=8?0:memScan+1;
+            memScan=memScan>=10?0:memScan+1;
             stats.proc[memScan].privateKB=tasks[memScan].alive?resident_kb(memScan):0;
         }
         if(!scanDone || ticks-censusTick>=100){
@@ -398,7 +434,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         }
         {
             unsigned used=(unsigned)(&bss_end-&bss_start)/1024+4*SIZE/1024;
-            for(int i=0;i<10;i++)if(tasks[i].alive)used+=stats.proc[i].privateKB;
+            for(int i=0;i<COUNT;i++)if(tasks[i].alive)used+=stats.proc[i].privateKB;
             stats.memUsedKB=used;
         }
         {
@@ -470,12 +506,14 @@ static int syscall(Task *p,unsigned op,u32 a){
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
         r->name[27]=0;
-        r->result=fs_rename(r->vol,r->inode,r->name);
+        // type==2 asks for a move to req.parent (rename + reparent in one step).
+        if(r->type==2)r->result=fs_move(r->vol,r->inode,r->parent,r->name);
+        else r->result=fs_rename(r->vol,r->inode,r->name);
         return 0;
     }
     case STYLE:{
         // An application requests its own window chrome style from the compositor.
-        if(current>9 || current==9)break;
+        if(current>10 || current==9)break;
         unsigned flags=0,color=0;
         if(a){
             if(!valid(a,sizeof(WinStyle),0))break;
@@ -488,27 +526,78 @@ static int syscall(Task *p,unsigned op,u32 a){
         return 0;
     }
     case LAUNCH:
-        if((caps&FILES) && ((a>=1 && a<=3) || a==5 || a==6 || a==7)){request=a;return 0;}
+        if((caps&FILES) && ((a>=1 && a<=3) || a==5 || a==6 || a==7 || a==10)){request=a;return 0;}
         break;
+    case LOADERACK:
+        // The desktop acknowledged the module load error dialog.
+        if(!current && a==stats.loadErrSeq)stats.loadErrPid=0;
+        return 0;
+    case TERMSUBMIT:{
+        // Any client program may ask Terminal to run a command line.
+        if(!current || current==9)break;
+        if(termCmdBusy)break;
+        if(!valid(a,1,0))break;
+        unsigned n=0;
+        while(n<TERM_CMD && valid(a+n,1,0) && *(const char*)(u64)(a+n)){termCmd[n]=*(const char*)(u64)(a+n);n++;}
+        if(n>=TERM_CMD)break;
+        termCmd[n]=0;
+        termCmdBusy=1;termReplyLen=0;termReplyDone=0;
+        if(!tasks[10].alive)create(10,CLIENT|FILES,0,0);
+        tasks[10].sleeping=0;
+        return 0;
+    }
+    case TERMGET:{
+        if(current!=10)break;
+        if(!termCmdBusy)return 0;
+        unsigned n=0;while(n<TERM_CMD && termCmd[n])n++;
+        if(!valid(a,n+1,1))break;
+        for(unsigned k=0;k<=n;k++)((char*)(u64)a)[k]=termCmd[k];
+        termCmdBusy=0;termReplyLen=0;termReplyDone=0;
+        return n;
+    }
+    case TERMPUT:{
+        if(current!=10)break;
+        if(!valid(a,1,0))break;
+        unsigned n=0;
+        while(n<TERM_TEXT-1 && valid(a+n,1,0) && *(const char*)(u64)(a+n) && termReplyLen<TERM_TEXT-1){
+            termReply[termReplyLen++]=*(const char*)(u64)(a+n);n++;
+        }
+        return 0;
+    }
+    case TERMDONE:
+        if(current!=10)break;
+        termReplyDone=1;
+        return 0;
+    case TERMREAD:{
+        if(!current || current==9)break;
+        if(!valid(a,sizeof(TermReply),1))break;
+        TermReply *r=(TermReply*)a;
+        if(!termReplyDone){r->len=0;r->done=0;r->text[0]=0;return 0;}
+        r->len=termReplyLen;r->done=1;
+        for(unsigned k=0;k<termReplyLen;k++)r->text[k]=termReply[k];
+        r->text[termReplyLen]=0;
+        termReplyDone=0;termReplyLen=0;
+        return 1;
+    }
     case REQUEST:
         if(!current){unsigned n=request;request=0;return n;}
         break;
     case CONTROL:{
         unsigned i=(a>>8)&255,action=a&255,expected=a>>16;
         // Dwm may launch stopped desktop applications and the shell.
-        if(i>8)break;
-        if(!(caps&MANAGE) && !(current==0 && action==START && ((i>=1 && i<=3) || (i>=5 && i<=7) || i==8)))break;
+        if(i>10 || i==9)break;
+        if(!(caps&MANAGE) && !(current==0 && action==START && ((i>=1 && i<=3) || (i>=5 && i<=7) || i==8 || i==10)))break;
         Process *q=stats.proc+i;
         if(action==START){
             if(tasks[i].alive)break;
             stats.failed&=~(1u<<i);stats.late&=~(1u<<i);attempts[i]=0;stats.ask&=~(1u<<i);
-            create(i,i==8?CLIENT:(i==6?CLIENT:(i==7?(CLIENT|FILES):tasks[i].caps)),0,0);
+            create(i,i==8?CLIENT:(i==6?CLIENT:(i==7?(CLIENT|FILES):i==10?(CLIENT|FILES):tasks[i].caps)),0,0);
             if(i==2)logline("Notes restarted");
             return 0;
         }
         if(!tasks[i].alive || expected!=(q->instance&65535))break;
         if(action==STOP){
-            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped"};
+            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped"};
             logline(reason[i]);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
             stats.late&=~(1u<<i);stats.failed&=~(1u<<i);stats.ask&=~(1u<<i);
@@ -553,6 +642,11 @@ static int syscall(Task *p,unsigned op,u32 a){
         p->sleeping=!(caps&CLIENT) || head[current]==tail[current];
         if(current==4)heartbeat[4]=ticks;
         return 0;
+    case WHEELDELTA:{
+        // The compositor polls the mouse wheel and forwards notches to apps.
+        if(!(caps&INPUT) || !input.wheel)break;
+        return (unsigned)input.wheel();
+    }
     case WINMOVE:{
         // Only the compositor reports window layout; the kernel keeps it so a
         // restarted compositor can restore every window.
@@ -560,7 +654,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         copy(&wm,(void*)a,sizeof wm);
         return 0;
     }
-    case EXIT:p->alive=0;if(current<8)stats.proc[current].alive=0;return 0;
+    case EXIT:p->alive=0;if(current<COUNT)stats.proc[current].alive=0;return 0;
     case REGISTER:{
         // An application registers a file extension it can open.
         if(!current || !(caps&CLIENT) || !valid(a,sizeof(RegReq),1))break;
@@ -581,7 +675,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         RegReq *r=(RegReq*)a;
         char ext[8];ext[0]=0;copyreg_ext(ext,r->ext);
         unsigned app=r->app;
-        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7)){
+        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7 || app==10)){
             regset(ext,app);r->result=0;
         }else r->result=-1;
         return 0;
@@ -599,7 +693,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         // A file manager hands a document to the application the user chose.
         if(!(caps&FILES) || !valid(a,sizeof(OpenReq),0))break;
         OpenReq *o=(OpenReq*)a;
-        if(o->vol>1 || o->app<1 || o->app>7)break;
+        if(o->vol>1 || o->app<1 || o->app>10 || o->app==4 || o->app==8 || o->app==9)break;
         openPending.valid=1;openPending.vol=o->vol;openPending.inode=o->inode;openPending.app=o->app;
         for(int i=0;i<27 && o->name[i];i++)openPending.name[i]=o->name[i];
         openPending.name[27]=0;
@@ -621,11 +715,11 @@ static int syscall(Task *p,unsigned op,u32 a){
 }
 static void tick_housekeeping(void){
     tasks[4].sleeping=0;
-    for(unsigned i=0;i<9;i++){
-        if(i==4)continue;
+    for(unsigned i=0;i<COUNT;i++){
+        if(i==4 || i==8 || i==9)continue;
         if(tasks[i].alive && !stats.proc[i].paused && (i<2 || pending[i]) && ticks-heartbeat[i]>350){
             stats.late|=1u<<i;
-            if(i>0 && i<8)stats.ask|=1u<<i;
+            if((i>0 && i<8) || i==10)stats.ask|=1u<<i;
         }
     }
     // The render process is a service: it pulls itself back when it dies or
@@ -655,7 +749,7 @@ static void fault_task(unsigned v,Frame *f){
         tests|=2;logline("PASS read-only code");
     }else if(current==9 && !(tests&4) && v==14 && fault==SIZE && (f->error&7)==4){
         tests|=4;logline("PASS peer RAM unmapped");
-    }else if(current<4 || current==5 || current==6 || current==7){
+    }else if(current<4 || current==5 || current==6 || current==7 || current==10){
         stats.failed|=1u<<current;logline("User exception");if(current>0)stats.ask|=1u<<current;
     }else if(current==4){
         logline("Beacon exception, restarting");
@@ -704,8 +798,14 @@ void kmain(void){
     create(5,CLIENT|MODE,0,0);
     create(6,0,io,sizeof io);create(7,0,ro,sizeof ro);create(9,0,peer,sizeof peer);
     create(8,CLIENT,0,0);
+    create(10,CLIENT|FILES,0,0);
     registry[0].ext[0]='.';registry[0].ext[1]='t';registry[0].ext[2]='x';registry[0].ext[3]='t';registry[0].ext[4]=0;
-    registry[0].app=7;regChosen[0]=0;regCount=1; // 系统默认关联：.txt 由文件查看器打开
+    registry[0].app=7;regChosen[0]=0; // 系统默认关联：.txt 由文件查看器打开
+    registry[1].ext[0]='.';registry[1].ext[1]='c';registry[1].ext[2]='m';registry[1].ext[3]='d';registry[1].ext[4]=0;
+    registry[1].app=10;regChosen[1]=1; // .cmd 脚本由终端直接运行
+    registry[2].ext[0]='.';registry[2].ext[1]='s';registry[2].ext[2]='h';registry[2].ext[3]=0;
+    registry[2].app=10;regChosen[2]=1; // .sh 脚本由终端直接运行
+    regCount=3;
     period=clock_now();
     Frame *f=activate(0);
     paging=1;

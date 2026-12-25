@@ -1,51 +1,70 @@
 #include "drivers.h"
 #include "../drivers/io.h"
 // PE32 loader. Modules are read from the StatFS system volume (disk 0).
-static u8 *image;
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
 unsigned loaded_pe32; // 1 when the last loaded module is a 32-bit PE32 image
 unsigned sectors;
+// Why the last load_pe failed: 0 ok, 1 file missing/unreadable, 2 not a valid PE.
+unsigned load_error;
 unsigned payload_base(void){
     unsigned b=*(volatile u32*)0x504;
     return b?b:0x4000000u;
 }
 // 从 ISO 引导时，引导程序把 BOOT.IMG 的 0x80000 起载入 E820 选定的高地址内存，并在 0x500 写入魔数。
 // 内核页目录第 14/15 项把虚拟 0x3800000..0x4000000 映射到该物理地址起的 8MB。
-static u32 word(unsigned i){return *(u32*)(image+i);}
-static u16 half(unsigned i){return *(u16*)(image+i);}
+// PE loader. Section bytes are read straight into their destination, so a
+// module of any size is only limited by the mapped image region, not by any
+// kernel-side staging buffer.
+// Returns 0 when the image is missing or not a valid PE32/PE32+ module for
+// this image base: the caller reports it through the system error dialog
+// instead of panicking. load_error tells the two cases apart.
 u32 load_pe(const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
-    void *buf;
-    int len=fs_read_image(0,path,&buf);
-    if(len<0)panic("Missing module");
-    image=(u8*)buf;
-    unsigned size=(unsigned)len,h=word(60);
-    unsigned opt=h+24,magic=half(opt);
+    load_error=1;
+    u32 inode;
+    if(fs_lookup(0,path,&inode)<0)return 0;
+    u32 size=fs_size(0,inode);
+    static u8 hdr[64];
+    // The file exists: from here on any failure means "not a valid PE image".
+    load_error=2;
+    if(size<64 || size>16u*1024*1024)return 0;
+    if(fs_read_at(0,inode,0,hdr,64)<0)return 0;
+    u32 pe=*(u32*)(hdr+60);
+    if(hdr[0]!='M' || hdr[1]!='Z' || pe>size-24 || (pe&3))return 0;
+    // Header copy: DOS header + PE header + optional header + section table.
+    // 2 KiB is far more than any module here needs and still O(1).
+    static u8 buf[2048];
+    u32 head=size<sizeof buf?size:sizeof buf;
+    if(pe+24>head)return 0;
+    if(fs_read_at(0,inode,0,buf,head)<0)return 0;
+    if(*(u32*)(buf+pe)!=0x4550)return 0;
+    u16 mach=*(u16*)(buf+pe+4);
+    unsigned opt=pe+24,magic=*(u16*)(buf+opt);
     int pe64=magic==0x20b;
-    loaded_pe32=half(h+4)==0x14c;
-    if(half(0)!=0x5a4d || h>size-136 || word(h)!=0x4550 ||
-       !(half(h+4)==0x14c || half(h+4)==0x8664) ||
-       !(magic==0x10b || pe64) ||
-       word(opt+(pe64?24:28))!=base || word(opt+32)!=4096 ||
-       word(opt+56)>limit || word(opt+(pe64?108:92))<2 ||
-       word(opt+(pe64?108:92)+12)!=0)
-        panic("Bad PE32 header");
-    unsigned entry=word(h+40),s=h+24+half(h+20),n=half(h+6),end=4096,ok=0;
-    if(n>32 || s>size || n*40>size-s)panic("Bad PE table");
+    if(pe64!=(mach==0x8664) || (mach!=0x14c && mach!=0x8664) || !(magic==0x10b || pe64))return 0;
+    if(*(u32*)(buf+opt+(pe64?24:28))!=base || *(u32*)(buf+opt+32)!=4096 ||
+       *(u32*)(buf+opt+56)>limit || *(u32*)(buf+opt+60)<2 ||
+       *(u32*)(buf+opt+(pe64?108:92))<2 || *(u32*)(buf+opt+(pe64?108:92)+12)!=0)
+        return 0;
+    unsigned entry=*(u32*)(buf+opt+16),n=*(u16*)(buf+pe+6),s=pe+24+*(u16*)(buf+pe+20),end=4096,ok=0;
+    if(n>32 || s>sizeof buf || n*40>sizeof buf-s)return 0;
     for(unsigned i=0;i<n;i++,s+=40){
-        unsigned rva=word(s+12),raw=word(s+20),len=word(s+16),mem=word(s+8),flags=word(s+36);
+        u8 *sh=buf+s;
+        unsigned rva=*(u32*)(sh+12),raw=*(u32*)(sh+20),len=*(u32*)(sh+16),mem=*(u32*)(sh+8),flags=*(u32*)(sh+36);
         if(mem<len)mem=len;
         if(rva<end || (rva&4095) || rva>=limit || mem>limit-rva ||
            raw>size || len>size-raw || (flags&0xa0000000)==0xa0000000)
-            panic("Bad PE section");
+            return 0;
         end=rva+mem;
         if(entry>=rva && entry-rva<len && (flags&0x20000000))ok=1;
         if(pt && !(flags&0x80000000))for(unsigned j=rva;j<end;j+=4096)pt[j>>12]&=~2ULL;
-        for(unsigned j=0;j<mem;j++)*(u8*)(dest+rva+j)=j<len?image[raw+j]:0;
+        u8 *out=(u8*)(dest+rva);
+        if(len && fs_read_at(0,inode,raw,out,len)<0)return 0;
+        for(unsigned j=len;j<mem;j++)out[j]=0;
     }
-    if(!ok)panic("Bad PE entry");
+    if(!ok)return 0;
+    load_error=0;
     loaded_kb=(end+1023)/1024;
+    loaded_pe32=(mach==0x14c);
     logline(path);
     return base+entry;
 }
-
-

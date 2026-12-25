@@ -19,7 +19,7 @@ const ICONS = [
   'checkmark', 'minus', 'resize-diagonal', 'thermometer', 'stopwatch', 'usb',
   'printer', 'columns', 'grid'
 ];
-const SIZES = [48, 36, 24, 20];
+const SIZES = [36, 24, 20];
 const SS = 4; // supersampling factor
 
 function flattenPath(d) {
@@ -149,10 +149,10 @@ if (process.argv.includes('--preview')) {
   const cell = 64, cols = 10, rows = Math.ceil(count / cols);
   const W = cols * cell, H = rows * cell, img = Buffer.alloc(W * H * 3, 255);
   ICONS.forEach((name, i) => {
-    const cov = masks.find(m => m[0] === name && m[1] === 48)[2];
+    const cov = masks.find(m => m[0] === name && m[1] === 36)[2];
     const ox = (i % cols) * cell + 8, oy = Math.floor(i / cols) * cell + 8;
-    for (let y = 0; y < 48; y++) for (let x = 0; x < 48; x++) {
-      const a = cov[y * 48 + x] / 255; if (!a) continue;
+    for (let y = 0; y < 36; y++) for (let x = 0; x < 36; x++) {
+      const a = cov[y * 36 + x] / 255; if (!a) continue;
       const k = ((oy + y) * W + ox + x) * 3;
       img[k] = Math.round(255 * (1 - a) + 0x25 * a); img[k + 1] = Math.round(255 * (1 - a) + 0x63 * a); img[k + 2] = Math.round(255 * (1 - a) + 0xeb * a);
     }

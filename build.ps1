@@ -58,6 +58,7 @@ New-PE Pulse.exe user/taskmgr.c 0x4000000 app
 New-PE Settings.exe user/settings.c 0x4000000 app
 New-PE Tools.exe build/bl.c 0x4000000 app
 New-PE Viewer.exe user/viewer.c 0x4000000 app
+New-PE Terminal.exe user/terminal.c 0x4000000 app
 $atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $offset=4+2*[BitConverter]::ToInt32($atlas,0)
 [IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
@@ -97,8 +98,12 @@ $mods=@(
     @("$PWD\build\system\Beacon.exe",'/System/Apps/Beacon.exe'),
     @("$PWD\build\system\Settings.exe",'/System/Apps/Settings.exe'),
     @("$PWD\build\system\Tools.exe",'/System/Apps/Tools.exe'),
-    @("$PWD\build\system\Viewer.exe",'/System/Apps/Viewer.exe')
+    @("$PWD\build\system\Viewer.exe",'/System/Apps/Viewer.exe'),
+    @("$PWD\build\system\Terminal.exe",'/System/Apps/Terminal.exe')
 )
+# Icon library source files shipped with the system: C:\System\Icons
+$icons = Get-ChildItem "$PWD\icon\svg\dark" -Filter *.svg | Where-Object { $_.Name.Length -le 27 }
+foreach($ic in $icons){ $mods += ,@($ic.FullName, "/System/Icons/$($ic.Name)") }
 $image=$null
 $image=New-DiskImage $mods
 [IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)
