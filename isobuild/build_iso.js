@@ -41,7 +41,7 @@ const kernel = fs.readFileSync(path.join(BUILD, 'kernel.bin'));
 if (kernel.length > PAYLOAD_OFFSET - 2048) throw new Error('kernel too large: ' + kernel.length);
 const payload = fs.readFileSync(path.join(BUILD, 'vol.img'));
 const imgSize = PAYLOAD_OFFSET + payload.length;
-if (payload.length > 30 * 1024 * 1024) throw new Error('payload exceeds the 30 MiB ISO window');
+if (payload.length > 64 * 1024 * 1024) throw new Error('payload exceeds the 64 MiB ISO window');
 if (imgSize % 2048) throw new Error('BOOT.IMG 必须是 2048 字节整数倍');
 const totalBlocks = imgSize / 2048;
 if (totalBlocks > 65535) throw new Error('total_blocks overflow');

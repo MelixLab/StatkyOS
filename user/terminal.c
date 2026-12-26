@@ -393,10 +393,12 @@ static void do_chmod(const char *rest){
     if(areq.result<0){out("修改权限失败。",1);lastError=1;return;}
     out("权限已更新。",0);
 }
-static int run_program(const char *name){
+static int run_program(const char *name,const char *args){
     int vol=cvol,node,bare=1;
     const char *base=cwd;
-    if(name[0] && name[1]==':'){
+    if(home_path(name)){vol=1;name+=5;base="/";bare=0;}
+    else if(name[0]=='/'){vol=0;base="/";bare=0;}
+    else if(name[0] && name[1]==':'){
         if(lower(name[0])!='c' && lower(name[0])!='d')goto missing;
         vol=lower(name[0])=='d';name+=2;base="/";bare=0;
     }
@@ -409,10 +411,14 @@ static int run_program(const char *name){
     path[n]=0;
     if(!n)goto missing;
     if(resolve_at(vol,path,base,&node,0)<0){
-        if(!bare || resolve_at(0,path,"/System/Apps",&node,0)<0)goto missing;
+        if(!bare || (resolve_at(0,path,"/System/Apps",&node,0)<0 &&
+                     resolve_at(0,path,"/Linux/bin",&node,0)<0))goto missing;
         vol=0;
     }
-    if(spawn_file(vol,node)<0){out("启动失败",1);lastError=1;return 0;}
+    SpawnArgs req={{vol,node},{0}};
+    if(slen(args)>=160){out("参数过长",1);return lastError=1;}
+    copyb(req.args,args,slen(args)+1);
+    if((int)call(SPAWN_ARGS,(u32)&req)<0){out("启动失败",1);lastError=1;return 0;}
     return 1;
 missing:
     err2("找不到应用: ",name);lastError=1;return 0;
@@ -477,6 +483,7 @@ static void run_script(const char *name){
         if(line[0]=='@'){                    // @ line: strip the at sign
             for(int i=0;i+1<=slen(line);i++)line[i]=line[i+1];
         }
+        if(echoOn)out(line,3);
         runLine(line);
         if(exitReq)break;
     }
@@ -664,7 +671,7 @@ static int runLine(const char *raw){
         return 0;
     }
     if(!scmp(tok,"help") || !scmp(tok,"/help")){do_help();return 0;}
-    if(!scmp(tok,"msgbox")){
+    if(!scmp(tok,"msgbox") || !scmp(tok,"dialog")){
         unsigned kind=MSG_INFO;
         char flag[8];int k=0;
         while(rest[k] && rest[k]!=' ' && rest[k]!=9 && k<7){flag[k]=rest[k];k++;}
@@ -675,13 +682,13 @@ static int runLine(const char *raw){
         }
         int len=slen(rest);
         if(len>=2 && rest[0]=='"' && rest[len-1]=='"'){rest[len-1]=0;rest++;}
-        if(!*rest){out("用法: msgbox [/error | /info] 消息内容",1);return lastError=1;}
-        int result=msgbox("终端",rest,kind);
+        if(!*rest){out("用法: dialog [/error | /info] 消息内容",1);return lastError=1;}
+        int result=dialog("终端",rest,kind);
         if(result)out(result==-2?"弹窗队列已满":"消息内容无效",1);
         return lastError=result!=0;
     }
-    if(!scmp(tok,"cls")){scrN=0;scrScroll=0;return 0;}
-    if(!scmp(tok,"ver")){out("Statky OS 0.6  [版本 0.6.0]   终端 0.6  (x86-64 内核 / 多账户权限)",0);return 0;}
+    if(!scmp(tok,"cls") || !scmp(tok,"clear")){scrN=0;scrScroll=0;return 0;}
+    if(!scmp(tok,"ver") || !scmp(tok,"version")){out("Statky OS 0.6  [版本 0.6.0]   终端 0.6  (x86-64 内核 / 多账户权限)",0);return 0;}
     if(!scmp(tok,"whoami")){
         AccountInfo info;
         for(unsigned k=0;k<sizeof info;k++)((u8*)&info)[k]=0;
@@ -846,10 +853,23 @@ static int runLine(const char *raw){
         }else out("时钟不可用。",1);
         return 0;
     }
-    if(!scmp(tok,"dir") || !scmp(tok,"ls")){do_dir(rest);return lastError;}
-    if(!scmp(tok,"cd")){do_cd(rest);return lastError;}
-    if(!scmp(tok,"type") || !scmp(tok,"cat")){do_type(rest);return lastError;}
-    if(!scmp(tok,"del") || !scmp(tok,"rm")){do_del(rest);return lastError;}
+    if(!scmp(tok,"dir") || !scmp(tok,"ls") || !scmp(tok,"cat") || !scmp(tok,"type") || !scmp(tok,"del") || !scmp(tok,"rm")){
+        int old=cvol;
+        if(home_path(rest)){cvol=1;rest+=5;if(!*rest)rest="/";}
+        else if(*rest=='/')cvol=0;
+        if(!scmp(tok,"ls") || !scmp(tok,"dir"))do_dir(rest);
+        else if(!scmp(tok,"cat") || !scmp(tok,"type"))do_type(rest);
+        else do_del(rest);
+        cvol=old;return lastError;
+    }
+    if(!scmp(tok,"cd")){
+        int old=cvol;
+        if(home_path(rest)){cvol=1;rest+=5;if(!*rest)rest="/";}
+        else if(*rest=='/')cvol=0;
+        else if(cvol && !cwd[1] && !scmp(rest,"..")){cvol=0;rest="/";}
+        do_cd(rest);if(lastError)cvol=old;
+        return lastError;
+    }
     if(!scmp(tok,"mkdir") || !scmp(tok,"md")){do_mkdir(rest);return lastError;}
     if(!scmp(tok,"touch")){do_touch(rest);return lastError;}
     if(!scmp(tok,"stat")){do_stat(rest);return lastError;}
@@ -880,7 +900,7 @@ static int runLine(const char *raw){
     if(!scmp(tok,"rem"))return 0;
     if(!scmp(tok,"pause"))return 0;
     if(!scmp(tok,"exit")){exitReq=1;return 0;}
-    if(!scmp(tok,"tasklist")){
+    if(!scmp(tok,"ps")){
         call(QUERY,(u32)&st);
         static AppList apps;
         call(APPINFO,(u32)&apps);
@@ -901,25 +921,33 @@ static int runLine(const char *raw){
         }
         return 0;
     }
-    if(!scmp(tok,"run") || !scmp(tok,"start")){
-        char app[132];int n=0;
-        if(slen(rest)>127){err2("路径过长","");return lastError=1;}
-        while(*rest)app[n++]=*rest++;
-        app[n]=0;
-        if(!endsWith(app,".exe") && n+4<132){
-            app[n]='.';app[n+1]='e';app[n+2]='x';app[n+3]='e';app[n+4]=0;
+    if(!scmp(tok,"run") || !scmp(tok,"linux")){
+        char app[132];int n=0,elf=!scmp(tok,"linux");
+        if(elf){
+            int k=0;while(rest[k] && rest[k]!=' ')k++;
+            if(*rest!='/' && *rest!='.' && *rest!='"' && (k<4 || rest[k-4]!='.' || lower(rest[k-3])!='e' || lower(rest[k-2])!='l' || lower(rest[k-1])!='f')){
+                run_program("/Linux/bin/statbox.elf",rest);return lastError;
+            }
         }
-        run_program(app);
+        int quoted=*rest=='"';if(quoted)rest++;
+        while(*rest && (quoted?*rest!='"':*rest!=' ') && n<127)app[n++]=*rest++;
+        if(!n || (quoted && *rest!='"') || (n==127 && *rest)){out("请指定应用路径",1);return lastError=1;}
+        if(quoted)rest++;
+        while(*rest==' ')rest++;
+        app[n]=0;
+        if(!elf && !endsWith(app,".stx") && !endsWith(app,".elf") && !endsWith(app,".exe"))
+            copyb(app+n,elf?".elf":".stx",5);
+        run_program(app,rest);
         return lastError;
     }
     if(endsWith(tok,".cmd") || endsWith(tok,".sh") || endsWith(tok,".bat")){run_script(tok);return lastError;}
-    if(endsWith(tok,".exe")){run_program(tok);return lastError;}
+    if(endsWith(tok,".stx") || endsWith(tok,".elf")){run_program(tok,rest);return lastError;}
     {
-        char cand[48];int n=0;cat(cand,&n,tok);cat(cand,&n,".cmd");
+        char cand[256];int n=0;cat(cand,&n,tok);cat(cand,&n,".cmd");
         int node;char np[64];
         if(resolve_at(cvol,cand,cwd,&node,np)==0){run_script(cand);return lastError;}
     }
-    err2("不是内部或外部命令: ",tok);
+    err2("未知命令: ",tok);
     lastError=1;
     return 1;
 }
@@ -1149,6 +1177,8 @@ void app(void){
                 if(dispw(pb)+dispw(input)+1<=COLS){input[inputN++]=(char)c;input[inputN]=0;}
             }
         }
+        ConsoleChunk chunk;
+        while((int)call(CONSOLE_READ,(u32)&chunk)>0)out(chunk.text,0);
         api_serve();
         paint();
         call(COMMIT,(u32)surface);

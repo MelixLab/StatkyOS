@@ -15,6 +15,7 @@ typedef struct {
 typedef struct {
     u64 pml4[512],pdpt[512],pd[4][512],pt[1024];
     u8 stack[12288];
+    u8 fx[512] __attribute__((aligned(16)));
     Frame *saved;
     unsigned caps,alive,sleeping,priv;
 } __attribute__((aligned(4096))) Task;
@@ -42,7 +43,24 @@ extern u64 vectors[];
 
 extern void launch(Frame *) __attribute__((noreturn));
 struct descriptor {u16 limit;u64 base;} __attribute__((packed));
+u64 linux_user_rsp,linux_rsp0,linux_fs_base;
+extern void linux_entry(void),compat_entry(void);
+static void set_msr(u32 reg,u64 value){
+    asm volatile("wrmsr"::"c"(reg),"a"((u32)value),"d"((u32)(value>>32)));
+}
 static void tables(void){
+    u64 cr0,cr4;
+    asm volatile("mov %%cr0,%0; mov %%cr4,%1":"=r"(cr0),"=r"(cr4));
+    cr0=(cr0&~12ull)|2;cr4|=0x600;
+    asm volatile("mov %0,%%cr0; mov %1,%%cr4"::"r"(cr0),"r"(cr4):"memory");
+    u32 lo,hi;
+    asm volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(0xc0000080));
+    set_msr(0xc0000081,8ull<<32);
+    set_msr(0xc0000082,(u64)linux_entry);
+    set_msr(0xc0000083,(u64)compat_entry);
+    set_msr(0xc0000084,0x47700);
+    set_msr(0xc0000080,((u64)hi<<32)|lo|1);
+
     u64 b=(u64)&tss;
     tss.iomap=sizeof tss;
     kgdt[5]=0x67ULL|((b&0xffffffULL)<<16)|(0x89ULL<<40)|(((b>>24)&0xffULL)<<56);
@@ -56,6 +74,9 @@ static void tables(void){
     asm volatile("lgdt %0; lidt %1; ltr %%ax"::"m"(gd),"m"(id),"a"(40):"memory");
 }
 static void copy(void *d,const void *s,unsigned n){
+    unsigned words=n/8;
+    asm volatile("rep movsq":"+D"(d),"+S"(s),"+c"(words)::"memory");
+    n&=7;
     asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
 }
 static Stats stats;
@@ -132,23 +153,17 @@ static void svc_at(ServiceInfo *d,const ServiceInfo *s){
     for(i=0;i<sizeof d->name;i++)d->name[i]=s->name[i];
     d->kind=s->kind;d->slot=s->slot;d->autoStart=s->autoStart;d->critical=s->critical;d->running=s->running;
 }
-// Service registry setup: kernel drivers are always driver services; system
-// processes host one or more named services with an explicit privilege label.
+// Service registry setup: kernel drivers are always driver services; the
+// network service is hosted by the NetSvc service host. Ordinary processes
+// (explorer, terminal, store...) are processes, not services.
 static void svc_init(void){
     svcN=0;
-    svc_add("display","Canvas.sys",SVC_DRIVER,0,1,0);
-    svc_add("input","Pointer.sys",SVC_DRIVER,0,1,0);
-    svc_add("netdrv","Net.sys",SVC_DRIVER,0,1,0);
-    // Dwm/Beacon keep their existing user-confirmed recovery flow; the network
-    // service host cannot be relaunched by the kernel, so stopping it is fatal.
-    svc_add("dwm","窗口管理器",SVC_PROCESS,0,1,0);
-    svc_add("pulse","活动监视器",SVC_PROCESS,1,1,0);
-    svc_add("atlas","文件管理器",SVC_PROCESS,3,1,0);
-    svc_add("beacon","看门狗",SVC_PROCESS,4,1,0);
+    svc_add("display","Canvas.skd",SVC_DRIVER,0,1,0);
+    svc_add("input","Pointer.skd",SVC_DRIVER,0,1,0);
+    svc_add("netdrv","Net.skd",SVC_DRIVER,0,1,0);
+    // The network service host cannot be relaunched by the kernel, so stopping
+    // it is fatal.
     svc_add("netsvc","网络服务",SVC_PROCESS,SVC_SLOT,1,1);
-    svc_add("desktop","桌面外壳",SVC_PROCESS,8,1,0);
-    svc_add("terminal","终端服务",SVC_PROCESS,10,1,0);
-    svc_add("package","包管理服务",SVC_PROCESS,11,1,0);
 }
 // ---- User-mode network service mailbox ------------------------------------
 // Applications may call NETREQ/NETPOLL/NETREPLY. The kernel brokers the request
@@ -168,9 +183,8 @@ static struct { char ext[8]; unsigned app; } registry[MAXREG];
 static unsigned regChosen[MAXREG];
 static unsigned regCount;
 static struct { unsigned valid,vol,inode,app; char name[28]; } openPending;
-// 文件浏览对话框会话：由调用方发起，文件管理器开一个独立进程/窗口提供服务。
-// 内核只保存这份会话并在两侧之间转发，不参与任何浏览/文件选择逻辑。
-static struct { unsigned active,mode,vol,owner,taken,slot; char path[64]; } filedlg;
+// 文件浏览对话框：浏览窗口由调用方进程自己用 create_window() 申请
+// （见 user/filedlg.h），内核只提供窗口/输入机制，不参与浏览逻辑。
 // Terminal service mailbox: a program submits one command, Terminal executes
 // it and fills the reply. See TermReply in abi.h.
 static char termCmd[TERM_CMD+1];
@@ -303,7 +317,7 @@ static void regset(const char *ext,unsigned app){
     }
     registry[k].app=app;regChosen[k]=1;
 }
-static u32 clock_now(void){
+u32 clock_now(void){
     u32 lo,hi;asm volatile("rdtsc":"=a"(lo),"=d"(hi));return (hi<<22)|(lo>>10);
 }
 static void charge(void){
@@ -354,12 +368,19 @@ static int post_box(unsigned owner,unsigned kind,const char *title,const char *t
     msgCount++;tasks[0].sleeping=0;
     return 0;
 }
-static const char *const systemImages[PKG_SLOT0]={"/System/Apps/Dwm.exe","/System/Apps/Pulse.exe","/System/Apps/Memo.exe","/System/Apps/Atlas.exe","/System/Apps/Beacon.exe","/System/Apps/Settings.exe","/System/Apps/Tools.exe","/System/Apps/Viewer.exe","/System/Apps/Desktop.exe","/System/Apps/Unused.exe","/System/Apps/Terminal.exe","/System/Apps/Package.exe"};
+static const char *const systemImages[PKG_SLOT0]={"/System/Apps/Prism.stx","/System/Apps/Pulse.stx","/System/Apps/Memo.stx","/System/Apps/Atlas.stx","/System/Apps/Beacon.stx","/System/Apps/Settings.stx","/System/Apps/Tools.stx","/System/Apps/Viewer.stx","/System/Apps/Desktop.stx","/System/Apps/Unused.stx","/System/Apps/Terminal.stx","/System/Apps/Package.stx"};
 static AppList apps;
-static struct {unsigned vol;char path[128];} images[COUNT];
+static struct {unsigned vol;char path[128],args[160];} images[COUNT];
+extern unsigned loaded_linux;
+#include "linux.h"
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     Task *p=tasks+i;
     elapsed[i]=0;
+    for(unsigned j=0;j<sizeof(LinuxState);j++)((volatile u8*)&linux_state[i])[j]=0;
+    p->pd[0][2]=p->pd[0][3]=0;
+    for(unsigned j=0;j<sizeof p->fx;j++)((volatile u8*)p->fx)[j]=0;
+    *(u16*)p->fx=0x37f;
+    *(u32*)(p->fx+24)=0x1f80;
     unsigned phys=slab_base(i);
     unsigned dst=phys;
     if(bytes>SIZE-0x20000)panic("Image too large");
@@ -386,17 +407,22 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     map_page2m(p,video.base+0x200000,video.base+0x200000,video.wc?0x83:0x9b);
     if(*(volatile u32*)0x500==0x314f5349u){
         // ISO boot: the El Torito loader leaves the disk 0 image (vol.img) at
-        // payload_base. Map 24 MiB at 0x8000000 in every address space; fs.c
-        // reads ISO sectors straight from this window.
+        // payload_base. Map 64 MiB at 0x10000000 in every address space; fs.c
+        // reads ISO sectors straight from this window. Keep this window clear
+        // of APPBUF (0x7800000..0x9A00000) or the compositor's app surfaces
+        // overwrite the volume mapping and dynamically launched apps fail.
         unsigned pb=payload_base();
-        for(unsigned k=0;k<12;k++)
-            map_page2m(p,0x8000000u+k*0x200000u,pb+(u64)k*0x200000u,0x83);
+        for(unsigned k=0;k<32;k++)
+            map_page2m(p,0x10000000u+k*0x200000u,pb+(u64)k*0x200000u,0x83);
     }else{
         unsigned pb=payload_base();
         for(unsigned k=0;k<4;k++)
             map_page2m(p,0x3800000u+k*0x200000u,pb+(u64)k*0x200000u,0x83); // ISO 引导时的模块镜像区
     }
     if(!i){
+        // Physical 56..60 MiB between the terminal and the second screenshot.
+        map_page2m(p,UNDERLAY,0x3800000,0x87);
+        map_page2m(p,UNDERLAY+0x200000,0x3a00000,0x87);
         map_page2m(p,CANVAS,0x1c00000,0x87);
         map_page2m(p,CANVAS+0x200000,0x1e00000,0x87);
         map_page2m(p,BACK,0x2000000,0x87);
@@ -442,13 +468,12 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(i>=PACK_SLOT)map_page2m(p,PKGSURF,pkgwin_phys(i),0x87);
     Frame *f=(Frame*)(p->stack+sizeof p->stack)-1;
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
-    int pe32=0;
     if(image){copy((void*)dst,image,bytes);p->pt[0]&=~2ULL;f->ip=BASE;}
     else{
         char pkgPath[64];
         unsigned vol=0;
         const char *path=0;
-        if(i==SVC_SLOT)path="/System/Apps/NetSvc.exe";
+        if(i==SVC_SLOT)path="/System/Apps/NetSvc.stx";
         else if(i<PKG_SLOT0)path=systemImages[i];
         else if(i>=APP_FIRST){
             path=images[i].path;vol=images[i].vol;
@@ -476,8 +501,9 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
         }
         f->ip=load_volume(vol,path,dst,BASE,0x3e0000,p->pt);
+        if(loaded_linux && (i==SVC_SLOT || i<APP_FIRST))f->ip=0;
         if(!f->ip){
-            const char *why=load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
+            const char *why=load_error==3?"仅支持静态链接的 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
             if(post_box(0,MSG_ERROR,path,why))post_box(0,MSG_ERROR,"加载失败",why);
             if(paging)unmap_scratch();
             p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;
@@ -485,7 +511,6 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             logline("Bad module image");
             return;
         }
-        pe32=(int)loaded_pe32;
         if(i<4 || i>=5)head[i]=tail[i]=0;
         if(i==10){termCmdBusy=0;termApiActive=0;termReplyLen=termReplyDone=0;}
         heartbeat[i]=ticks;pending[i]=0;
@@ -493,16 +518,14 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             // Report the module's own mapped size: PE image + stack + private
             // framebuffer regions that only this process owns.
             unsigned kb=loaded_kb+(sizeof p->stack>>10);
-            if(i==0)kb+=3*SIZE/1024;      // compositor: canvas, back buffer, window slots
+            if(i==0)kb+=4*SIZE/1024;      // compositor: canvas, back buffer, window slots
             stats.proc[i]=(Process){1,0,0,0,kb,0,++instance,loaded_pe32?1u:0u};
         }
     }
     apps.slot[i].instance=stats.proc[i].instance;
+    f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
+    if(!image && loaded_linux)linux_start(i,p,f,dst);
     if(paging)unmap_scratch();
-    // Native PE32+ apps use selector 0x3b (GDT 7, L=1); PE32 falls back to the
-    // legacy 32-bit compatibility selector 0x1b. RSP%16==8 matches the x86-64
-    // function-entry ABI expected by compiled user code.
-    f->cs=pe32?27:59;f->ss=35;f->usp=BASE+SIZE-8;f->flags=0x202;
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
             p->priv=default_priv(i);
             if(i==SVC_SLOT)stats.netSvcAlive=1;
@@ -513,7 +536,9 @@ static Frame *activate(unsigned i){
     current=i;
     Task *p=tasks+i;
     stats.proc[i].runs++;
-    tss.rsp0=(u64)(p->stack+sizeof p->stack);
+    linux_fs_base=linux_state[i].fs;
+    asm volatile("fxrstor64 %0"::"m"(p->fx):"memory");
+    linux_rsp0=tss.rsp0=(u64)(p->stack+sizeof p->stack);
     asm volatile("mov %0,%%cr3"::"r"((u64)p->pml4):"memory");
     stamp=clock_now();
     return p->saved;
@@ -525,18 +550,19 @@ static void compositor_prompt(void){
     if(tasks[0].alive || !((stats.failed|stats.late)&1u))return;
     if(shown && ticks==last)return;
     last=ticks;
-    if(!shown)logline("Dwm awaiting confirmation");
+    if(!shown)logline("Prism awaiting confirmation");
     map_scratch(0x1c00000);
     int confirmed=rescue_poll((u32*)0x3000000,stats.failed&1u,!shown);
     unmap_scratch();
     shown=1;
     if(!confirmed)return;
     shown=0;
-    logline("Dwm restart confirmed");
+    logline("Prism restart confirmed");
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
     if(tasks[0].alive){stats.failed&=~1u;stats.late&=~1u;}
 }
 static Frame *schedule(void){
+    asm volatile("fxsave64 %0":"=m"(tasks[current].fx)::"memory");
     charge();
     for(;;){
         if(!tasks[0].alive)compositor_prompt();
@@ -597,19 +623,26 @@ static void power_off(void){
     }
     for(;;)asm volatile("cli;hlt");
 }
-static unsigned gpuPrevPixels,gpuBusy,gpuStamp;
+static unsigned gpuPrevPixels,gpuStamp,pointerTick;
+static unsigned busy_percent(unsigned busy,unsigned span){
+    if(!span || !busy)return 0;
+    return busy>=span?100u:(unsigned)(((u64)busy*100+span/2)/span);
+}
 static void gpu_sample(void){
     unsigned now=clock_now(),span=now-gpuStamp;
-    // Time with a VirGL submission/readback in flight, measured on the same
-    // monotonic clock as CPU time. This is separate from host utilization.
-    stats.gpu3d=span?(gpuBusy>=span?100u:(unsigned)(((u64)gpuBusy*100+span/2)/span)):0;
-    gpuBusy=0;gpuStamp=now;
+    // Driver service time, not physical engine counters. Transfer waits can
+    // include synchronization with a previous asynchronous draw.
+    stats.drawActive=gpu_draw_time!=0;
+    stats.copyActive=gpu_copy_time!=0;
+    stats.gpu3d=busy_percent(gpu_draw_time,span);
+    stats.gpuCopy=busy_percent(gpu_copy_time,span);
+    gpu_draw_time=gpu_copy_time=0;gpuStamp=now;
     stats.displayMiB=(video.rawPixels-gpuPrevPixels)>>18;
     gpuPrevPixels=video.rawPixels;
     video.commands=video.rawCommands;
     video.sharedTotalKB=video.sharedUsedKB=0;
 }
-static int spawn_file(const SpawnReq *r){
+static int spawn_file(const SpawnReq *r,const char *args){
     char path[128],name[28]={0};
     if(fs_image_path(r->vol,r->inode,path,name)){
         post_box(0,MSG_ERROR,"启动失败","找不到可执行文件，或路径过长。");return -1;
@@ -629,13 +662,15 @@ static int spawn_file(const SpawnReq *r){
         if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
         if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))continue;
         images[i].vol=r->vol;
+        images[i].args[0]=0;
+        if(args)for(unsigned j=0;j<159 && args[j];j++){images[i].args[j]=args[j];images[i].args[j+1]=0;}
         for(unsigned j=0;(images[i].path[j]=path[j]);j++){}
         if(!message_string(apps.slot[i].name,name,sizeof name)){
             post_box(0,MSG_ERROR,"启动失败","文件名编码无效。");return -1;
         }
         int isbrowser=0;
         {
-            const char *bn="Browser.exe";int bl=0,wl=0;
+            const char *bn="Browser.stx";int bl=0,wl=0;
             while(bn[bl])bl++;while(path[wl])wl++;
             if(wl>=bl){isbrowser=1;for(int t=0;t<bl;t++)if(path[wl-bl+t]!=bn[t]){isbrowser=0;break;}}
         }
@@ -664,7 +699,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     if(current>=APP_FIRST){
         switch(op){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
-        case CREATEWINDOW:case MSGBOX:case CLOCK:break;
+        case CREATEWINDOW:case DIALOG:case CLOCK:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
         case FSTABLE:case FSATTR:break;
         case TEMP_CREATE:case FSREAD:case FSWRITE:case FSDELETE:{
@@ -675,7 +710,11 @@ static int syscall(Task *p,unsigned op,u32 a){
                 if(!(caps&FILES))return -1;
                 break;
             }
-            if(!valid(a,sizeof(FsReq),1))return -1;
+            if(!valid(a,sizeof(FsReq),1)){
+                static unsigned badLog;
+                if(!badLog++)logline("temp io buffer rejected");
+                return -1;
+            }
             FsReq *r=(FsReq*)a;
             r->result=temp_io(current,op,r);
             if(op==FSREAD && r->result>=0)r->size=r->result;
@@ -689,13 +728,20 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&CLIENT) || !gpu_ready || !valid(a,sizeof(Scene3D),0))break;
         const Scene3D *s=(const Scene3D*)a;
         if(!s->count || s->count>G3MAX || s->count%3 || !valid(s->dest,G3W*G3H*4,1))break;
-        unsigned start=clock_now();
         int result=gpu_draw(s,(u32*)s->dest);
-        gpuBusy+=clock_now()-start;
         return result;
     }
+    case CONSOLE_READ:
+        if(current==10 && valid(a,sizeof(ConsoleChunk),1))return console_read((ConsoleChunk*)a);
+        break;
+    case SPAWN_ARGS:
+        if(current==10 && valid(a,sizeof(SpawnArgs),0)){
+            SpawnArgs *r=(void*)a;
+            return spawn_file(&r->file,r->args);
+        }
+        break;
     case SPAWN:
-        if((current==3 || current==10) && valid(a,sizeof(SpawnReq),0))return spawn_file((SpawnReq*)a);
+        if((current==3 || current==10) && valid(a,sizeof(SpawnReq),0))return spawn_file((SpawnReq*)a,0);
         break;
     case APPINFO_V1:
         if(current>=PKG_SLOT0 || !valid(a,LEGACY_SLOTS*sizeof(AppInfo),1))break;
@@ -706,21 +752,25 @@ static int syscall(Task *p,unsigned op,u32 a){
     case CREATEWINDOW:{
         if(current<APP_FIRST || stats.proc[current].updates || !valid(a,sizeof(WindowSpec),0))break;
         WindowSpec *w=(WindowSpec*)a;
-        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>10 || w->title[39])break;
+        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>21 || w->title[39])break;
         WindowSpec spec={w->w,w->h,w->icon,{0}};
         if(!message_string(spec.title,w->title,sizeof spec.title))break;
         copy(&apps.slot[current].window,&spec,sizeof spec);return 0;
     }
     case TIME:return ticks;
-    case POINTER:if(caps&INPUT)return input.pointer();break;
+    case POINTER:
+        if(caps&INPUT){if(!current)pointerTick=ticks;return input.pointer();}
+        break;
     case KEY:if(caps&INPUT)return input.key();break;
-    case PRESENT:{
+    case PRESENT_CURSOR:case PRESENT:{
         if(!(caps&VIDEO) || !valid(a,sizeof(Rect),0))break;
         Rect *r=(Rect*)a;
         if(r->x>=video.width || r->y>=video.height || r->w>video.width-r->x || r->h>video.height-r->y)break;
+        unsigned copyStart=clock_now();
         video.paint((void*)CANVAS,r);
+        gpu_copy_time+=clock_now()-copyStart;
         stats.blits+=r->w*r->h/1024;
-        if(!stats.frames++)logline("Desktop frame");
+        if(op==PRESENT && !stats.frames++)logline("Desktop frame");
         stats.proc[0].updates++;return 0;
     }
     case POST_EVENT:
@@ -793,7 +843,6 @@ static int syscall(Task *p,unsigned op,u32 a){
         stats.gpuVendor=video.vendor;stats.gpuDevice=video.device;
         stats.gpuVramKB=video.vramKB;stats.gpuAccel=video.accel;
         stats.gpuResize=video.setmode?1:0;stats.screenW=video.width;stats.screenH=video.height;
-        stats.gpuCopy=0;
         stats.has3d=gpu_ready;stats.frames3d=gpu_frames;stats.triangles3d=gpu_triangles;
         stats.gpuVramUsedKB=video.vramUsedKB;stats.gpuSharedTotalKB=video.sharedTotalKB;
         stats.gpuSharedUsedKB=video.sharedUsedKB;stats.gpuCmds=video.commands;
@@ -876,18 +925,23 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(op==QUERY_V1)legacy_stats((u8*)a);
         else copy((void*)a,&stats,sizeof stats);
         return 0;
+    case DISK_LIST:
+        if((current==3 || current==5 || current==10) && valid(a,sizeof(DiskList),1)){
+            fs_disks((DiskList*)a);return 0;
+        }
+        break;
     case FSSTAT:{
         if(!(caps&FILES) || !perm_ok(PERM_FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
+        if(r->vol>=IDE_SLOTS)break;
         r->result=fs_stat(r->vol,&r->volume);
         return 0;
     }
     case FSTABLE:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
-if(!perm_ok(PERM_FILES)){r->result=-7;break;}
+        if(r->vol>=IDE_SLOTS)break;
+        if(!perm_ok(PERM_FILES)){r->result=-7;break;}
         {
             // A package may list a directory on the path to its own subtree,
             // but only sees the entries that belong to its own /Apps/<id> and
@@ -913,8 +967,8 @@ if(!perm_ok(PERM_FILES)){r->result=-7;break;}
     case FSREAD:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
-if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(r->vol>=IDE_SLOTS)break;
+        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         if(!can_perm(r->vol,r->inode,FM_READ)){r->result=-5;logline("Permission denied: FS read");return 0;}
         r->result=fs_read(r->vol,r->inode,r->data,sizeof r->data);
         if(r->result>0)r->size=r->result;
@@ -923,8 +977,8 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
     case FSWRITE:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1 || r->size>sizeof r->data)break;
-if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(r->vol>=IDE_SLOTS || r->size>sizeof r->data)break;
+        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS write");return 0;}
         if(!can_perm(r->vol,r->inode,FM_WRITE)){r->result=-5;logline("Permission denied: FS write");return 0;}
         r->result=fs_write(r->vol,r->inode,r->data,r->size);
@@ -933,7 +987,7 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
     case FSMKDIR:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
+        if(r->vol>=IDE_SLOTS)break;
         if(!fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
         if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS mkdir");return 0;}
@@ -944,8 +998,8 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
     case FSDELETE:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
-if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(r->vol>=IDE_SLOTS)break;
+        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS delete");return 0;}
         if(!can_perm(r->vol,r->inode,FM_DELETE)){r->result=-5;logline("Permission denied: FS delete");return 0;}
         r->result=fs_delete(r->vol,r->inode);
@@ -954,7 +1008,7 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
     case FSRENAME:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
+        if(r->vol>=IDE_SLOTS)break;
         if(!fs_ok((int)r->vol,(int)r->inode) || !fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
         if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS rename");return 0;}
@@ -968,7 +1022,7 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
     case FSATTR:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
+        if(r->vol>=IDE_SLOTS)break;
         r->result=fs_attr(r->vol,r->inode,r);
         if(r->result==0){
             uid_name(r->ownerUid,r->ownerName,sizeof r->ownerName);
@@ -981,7 +1035,7 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         // ownership first. Execute bits are preserved by fs_chmod.
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
+        if(r->vol>=IDE_SLOTS)break;
         unsigned newMode=r->mode;
         r->result=fs_attr(r->vol,r->inode,r);
         if(r->result<0)break;
@@ -1004,7 +1058,7 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         // entries reject direct writes until an administrator takes them over.
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
-        if(r->vol>1)break;
+        if(r->vol>=IDE_SLOTS)break;
         unsigned uid=effective_uid(),role=effective_role();
         if(role<ROLE_ADMIN){
             r->result=-5;logline("Permission denied: take ownership");return 0;
@@ -1044,7 +1098,7 @@ if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         request=a;return 0;
         break;
     }
-    case MSGBOX:{
+    case DIALOG:{
         if(!(caps&CLIENT) || !valid(a,sizeof(MessageBox),0))break;
         const MessageBox *box=(const MessageBox*)a;
         return post_box(current,box->kind,box->title,box->text);
@@ -1133,7 +1187,7 @@ if(current==9)break;
                 logline("Critical service stopped");
                 fatal("CRITICAL SERVICE STOPPED",0x43524954,0,0,0,i);
             }
-            static const char *reason[COUNT]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped","Package stopped","Package stopped","Package stopped"};
+            static const char *reason[COUNT]={"Prism stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped","Package stopped","Package stopped","Package stopped"};
             logline(i>=APP_FIRST?"Application stopped":reason[i]);
             if(i>=APP_FIRST)drop_temp(i);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
@@ -1175,6 +1229,10 @@ if(current==9)break;
         }
         break;
     case WAIT:
+        // A long composition can span the next wakeup. Don't lose that tick
+        // by sleeping again after the scheduler already resumed Dwm.
+        if(current==10 && ready_pos!=out_pos)return 0;
+        if(!current && pointerTick!=ticks){pointerTick=ticks;return 0;}
         // An input IRQ can preempt a client between its last EVENT and WAIT.
         p->sleeping=!(caps&CLIENT) || head[current]==tail[current];
         if(current==4){heartbeat[4]=ticks;stats.late&=~(1u<<4);stats.ask&=~(1u<<4);}
@@ -1235,7 +1293,7 @@ if(current==9)break;
         // A file manager hands a document to the application the user chose.
         if(!(caps&FILES) || !valid(a,sizeof(OpenReq),0))break;
         OpenReq *o=(OpenReq*)a;
-        if(o->vol>1 || o->app<1 || o->app>10 || o->app==4 || o->app==8 || o->app==9)break;
+        if(o->vol>=IDE_SLOTS || o->app<1 || o->app>=APP_FIRST || o->app==4 || o->app==8 || o->app==9)break;
         openPending.valid=1;openPending.vol=o->vol;openPending.inode=o->inode;openPending.app=o->app;
         for(int i=0;i<27 && o->name[i];i++)openPending.name[i]=o->name[i];
         openPending.name[27]=0;
@@ -1268,6 +1326,8 @@ if(current==9)break;
         PkgReq *r=(PkgReq*)a;
         r->pkgPath[63]=0;
         r->result=pkg_inspect(r->pkgPath,r);
+        logline(r->pkgPath);
+        logline(r->result==0?"insp:ok":r->result==-1?"insp:-1":r->result==-2?"insp:-2":r->result==-6?"insp:-6":"insp:other");
         return 0;
     }
     case PKGINSTALL:{
@@ -1316,79 +1376,26 @@ if(current==9)break;
         }else o->result=-1;
         return 0;
     }
-case FILEDLGOPEN:{
-        // 调用方请求一次文件浏览：内核另开一个文件管理器进程当浏览窗口。
+    case FILEDLGOPEN:{
+        // 浏览窗口由调用方在自己的进程里用 create_window() 申请（见 user/filedlg.h）。
+        // 这里只记录发起方，供合成器保持其窗口在前台；内核不另起进程。
         if(!(caps&FILES) || !valid(a,sizeof(FileDlg),1))break;
-        if(current==3 || current>=PKG_SLOT0)break;   // 服务方与包进程不得发起
         FileDlg *r=(FileDlg*)a;
-        if(filedlg.active)break;                     // 同一时间只允许一个会话
-        // 在应用槽里找一个空位，让它跑 Atlas.exe（它自己会建独立窗口）。
-        unsigned slot=0;
-        for(unsigned i=APP_FIRST;i<COUNT;i++){
-            if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
-            if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))continue;
-            slot=i;break;
-        }
-        if(!slot){post_box(0,MSG_ERROR,"文件浏览","窗口或内存已满，请先关闭一个程序。");break;}
-        filedlg.active=1;filedlg.mode=r->mode;filedlg.vol=r->vol;
-        filedlg.owner=current;filedlg.taken=0;filedlg.slot=slot;filedlg.path[0]=0;
-        images[slot].vol=0;
-        {const char *p=systemImages[3];unsigned j=0;while(p[j]&&j<127){images[slot].path[j]=p[j];j++;}images[slot].path[j]=0;}
-        create(slot,CLIENT|FILES,0,0);
-        if(!tasks[slot].alive){filedlg.active=0;post_box(0,MSG_ERROR,"文件浏览","无法启动文件管理器。");break;}
-        request=slot;                                // 把浏览窗口抬到最前
-        r->owner=current;r->state=FILEDLG_WAIT;
+        r->owner=current;r->state=FILEDLG_IDLE;
         return 0;
     }
-    case FILEDLGREQ:{
-        // Atlas 取请求：有会话就返回 1 并把参数交给它绘制子窗口。
-        if(current!=3 && current<APP_FIRST)break;
-        if(!filedlg.active || filedlg.taken)return 0;
-        FileDlg *r=(FileDlg*)a;
-        r->mode=filedlg.mode;r->vol=filedlg.vol;r->owner=filedlg.owner;
-        r->path[0]=0;r->state=FILEDLG_WAIT;
-        filedlg.taken=1;
-        return 1;
-    }
-    case FILEDLGREPLY:{
-        // 服务进程回复结果：path 为空表示用户取消，随后它自己退出。
-        if((current!=3 && current<APP_FIRST) || !valid(a,sizeof(FileDlg),0))break;
-        if(!filedlg.active)break;
-        FileDlg *r=(FileDlg*)a;
-        r->path[63]=0;
-        int n=0;
-        for(int i=0;i<64;i++){filedlg.path[i]=r->path[i];if(r->path[i])n++;}
-        filedlg.active=0;filedlg.taken=0;
-        filedlg.mode=n?FILEDLG_CHOSEN:FILEDLG_CANCELLED;
-        stats.dlgOwner=0;
-        // 服务进程回完结果就该退出：它只是这次的浏览窗口，不是常驻应用。
-        if(filedlg.slot>=APP_FIRST && filedlg.slot<COUNT){
-            unsigned sv=filedlg.slot;
-            tasks[sv].alive=stats.proc[sv].alive=stats.proc[sv].paused=0;
-            pending[sv]=0;if(request==sv)request=0;
-        }
-        filedlg.slot=0;
-        // 服务结束：把发起方的窗口抬回前台，让它显示结果/确认框。
-        if(filedlg.owner)request=filedlg.owner;
-        tasks[0].sleeping=0;
-        return 0;
-    }
+    case FILEDLGREQ:
+        break;
+    case FILEDLGREPLY:
+        break;
     case FILEDLGRESULT:{
-        // 调用方轮询结果：state 与 path 由本会话决定。
         if(!valid(a,sizeof(FileDlg),1))break;
         FileDlg *r=(FileDlg*)a;
-        r->path[0]=0;r->owner=filedlg.owner;
-        if(filedlg.active && filedlg.owner==current){r->state=FILEDLG_WAIT;return 0;}
-        if(current!=filedlg.owner)return 0;
-        r->state=(int)filedlg.mode;
-        if(filedlg.mode==FILEDLG_CHOSEN)
-            for(int i=0;i<64;i++)r->path[i]=filedlg.path[i];
-        // 结果被取走一次后回到空闲。
-        if(filedlg.mode!=FILEDLG_IDLE&&!filedlg.active)filedlg.mode=FILEDLG_IDLE;
+        r->path[0]=0;r->owner=current;r->state=FILEDLG_IDLE;
         return 0;
     }
     case NETREQ:{
-        // A client asks the user-mode network service (NetSvc.exe) for a job.
+        // A client asks the user-mode network service (NetSvc.stx) for a job.
         // Only one request is in flight at a time, like the terminal mailbox.
         if(current==9 || current==SVC_SLOT || !perm_ok(PERM_NET))break;
         if(!valid(a,sizeof(NetReq),0))break;
@@ -1623,7 +1630,6 @@ Frame *dispatch(Frame *f){
         irq(v-32);
         if(v==32){
             if(f->cs&3)charge();
-            hw_poll(&stats);
             if(ticks%100==0){sample();gpu_sample();}
             tasks[0].sleeping=0;
             if(ticks%50==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
@@ -1634,6 +1640,14 @@ Frame *dispatch(Frame *f){
     Task *p=tasks+current;
     p->saved=f;
     if(v<32) fault_task(v,f);
+    else if(v==49){
+        if(!linux_state[current].brk)fault_task(6,f);
+        else {
+            f->rax=linux_call(f);
+            if(p->alive && !p->sleeping)return f;
+        }
+    }
+    else if(v==48 && linux_state[current].brk)fault_task(6,f);
     else if(v==48){
         f->rax=(u64)(unsigned)syscall(p,(unsigned)f->rax,(u32)f->rbx);
         if(p->alive && !p->sleeping)return f;
@@ -1668,7 +1682,7 @@ tables();acct_init();devices_init();svc_init();
     // no WebDeck logic. Slot SVC_SLOT+1 is reserved for it.
     {
         const unsigned bs=SVC_SLOT+1;
-        const char *bp="/System/Apps/Browser.exe";
+        const char *bp="/System/Apps/Browser.stx";
         unsigned j=0;while(bp[j] && j<127){images[bs].path[j]=bp[j];j++;}
         images[bs].path[j]=0;images[bs].vol=0;
         create(bs,CLIENT|FILES,0,0);
@@ -1693,7 +1707,7 @@ tables();acct_init();devices_init();svc_init();
     paging=1;
     // Fetch the internet clock before any task runs. The driver only touches
     // its own identity-mapped buffers, so the kernel page directory is fine.
-    // The user-mode network service (NetSvc.exe, slot SVC_SLOT) performs the
+    // The user-mode network service (NetSvc.stx, slot SVC_SLOT) performs the
     // NTP sync by calling NETTX; the kernel no longer fetches time on its own.
     if(net.present)logline(net.link?"Network service host ready":"Network link down");
     launch(f);

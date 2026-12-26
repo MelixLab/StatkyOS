@@ -1,12 +1,12 @@
 #include "drivers.h"
 #include "../drivers/io.h"
-// StatFS: MBR partition table + block-based filesystem on both IDE disks.
+// StatFS: MBR partition table + block-based filesystem on both IDE channels.
 // Layout inside a partition: superblock, inode table, block bitmap, data blocks.
 // Files are stored as a contiguous block extent recorded in the inode.
 
-#define INODES 256
-#define INODE_BLOCKS 26
-#define MAX_BMAP 16
+#define INODES 512
+#define INODE_BLOCKS 52
+#define MAX_BMAP 64
 #define FS_MAGIC "STATFS01"
 #define PART_TYPE 0x7a
 #define TYPE_FREE 0
@@ -27,7 +27,10 @@ typedef struct {
     u8 dirtyBmap;
 } VolumeState;
 
-static VolumeState vols[2];
+static VolumeState vols[IDE_SLOTS];
+static DiskList disks;
+static unsigned long long capacity[IDE_SLOTS];
+
 static u8 secbuf[512];
 
 static void zero(void *d,unsigned n){for(unsigned i=0;i<n;i++)((u8*)d)[i]=0;}
@@ -42,14 +45,14 @@ static int slen(const char *s){int n=0;while(s[n])n++;return n;}
 
 // ---- ATA PIO / ISO RAM disk ----
 // El Torito ISO boot has no IDE disk: the boot loader copies the disk 0 image
-// to high memory (physical base at 0x504) and the kernel maps its first 24 MiB
-// at virtual 0x8000000 (see core.c task page tables).
+// to high memory (physical base at 0x504) and the kernel maps its ISO window
+// at virtual 0x10000000 (see core.c task page tables).
 #define ISO_MAGIC 0x314f5349u
-#define ISO_WINDOW 0x8000000u
+#define ISO_WINDOW 0x10000000u
 static int iso_mode(void){return *(volatile u32*)0x500==ISO_MAGIC;}
-static int ata_wait(int drq){
+static int ata_wait(u16 port,int drq){
     for(int n=0;n<200000;n++){
-        u8 s=inb(0x1f7);
+        u8 s=inb(port+7);
         if(!s || s==255)return 0;
         if(s&128)continue;
         if(s&33)return 0;
@@ -57,7 +60,10 @@ static int ata_wait(int drq){
     }
     return 0;
 }
-static u8 device(int vol){return vol?0xf0:0xe0;}
+static u8 device(int vol){return (vol&1)?0xf0:0xe0;}
+// One ATA command transfers up to 255 sectors back to back: a multi-sector
+// READ/WRITE then costs one command instead of one per 512 bytes. Without this
+// a sequential transfer is limited by per-command overhead, not by the drive.
 static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
     if(iso_mode()){
         if(vol || write)return 0;
@@ -69,32 +75,48 @@ static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
         sectors+=count;
         return 1;
     }
+    if((unsigned)vol>=IDE_SLOTS || lba>=0x10000000u || count>0x10000000u-lba)return 0;
+    u16 port=vol<2?0x1f0:0x170;
     while(count){
-        unsigned n=count>1?1:1;
-        outb(0x1f6,device(vol)|((lba>>24)&15));
-        for(int j=0;j<4;j++)inb(0x3f6);
-        outb(0x1f2,n);outb(0x1f3,lba);outb(0x1f4,lba>>8);outb(0x1f5,lba>>16);
-        outb(0x1f7,write?0x30:0x20);
-        if(!ata_wait(1))return 0;
-        unsigned w=256;
-        if(write){
-            asm volatile("rep outsw":"+S"(buf),"+c"(w):"d"(0x1f0):"memory");
-            if(!ata_wait(0))return 0;
-        }else{
-            asm volatile("rep insw":"+D"(buf),"+c"(w):"d"(0x1f0):"memory");
-            sectors++;
+        unsigned n=count>255?255:count;
+        outb(port+6,device(vol)|((lba>>24)&15));
+        for(int j=0;j<4;j++)inb(port+0x206);
+        outb(port+2,n&255);outb(port+3,lba);outb(port+4,lba>>8);outb(port+5,lba>>16);
+        outb(port+7,write?0x30:0x20);
+        if(!ata_wait(port,1))return 0;
+        for(unsigned s=0;s<n;s++){
+            unsigned w=256;
+            // Each sector in a multi-sector PIO transfer needs its own DRQ
+            // handshake; reading/writing before it is ready yields garbage.
+            if(s && !ata_wait(port,1))return 0;
+            if(write){
+                asm volatile("rep outsw":"+S"(buf),"+c"(w):"d"(port+0):"memory");
+            }else{
+                asm volatile("rep insw":"+D"(buf),"+c"(w):"d"(port+0):"memory");
+                sectors++;
+            }
+            // The read/write operand of REP INSW/OUTSW has already advanced by 512.
         }
-        buf=(u8*)buf+512;lba++;count--;
+        lba+=n;count-=n;
     }
-    if(write && !ata_wait(0))return 0;
-    if(write){outb(0x1f7,0xe7);if(!ata_wait(0))return 0;}
+    if(write && !ata_wait(port,0))return 0;
+    if(write){outb(port+7,0xe7);if(!ata_wait(port,0))return 0;}
     return 1;
 }
 static int vol_read(int vol,u32 block,void *buf){return ata_sector(vol,vols[vol].start+block,buf,0,1);}
 static int vol_write(int vol,u32 block,const void *buf){return ata_sector(vol,vols[vol].start+block,(void*)buf,1,1);}
+// Extent-level transfer for the temp file path: contiguous sectors in one batch.
+int vol_read_many(int vol,u32 block,void *buf,u32 sectors_n){
+    return ata_sector(vol,vols[vol].start+block,buf,0,sectors_n);
+}
+int vol_write_many(int vol,u32 block,const void *buf,u32 sectors_n){
+    return ata_sector(vol,vols[vol].start+block,(void*)buf,1,sectors_n);
+}
 
 // Read the IDENTIFY block. Master = 0xe0, slave = 0xf0.
 int ata_identify(int vol,DiskInfo *out){
+    if((unsigned)vol>=IDE_SLOTS)return 0;
+    u16 port=vol<2?0x1f0:0x170;
     zero(out,sizeof *out);
     if(iso_mode()){
         if(vol)return 0;
@@ -106,15 +128,15 @@ int ata_identify(int vol,DiskInfo *out){
         out->type=1;
         return 1;
     }
-    outb(0x1f6,device(vol));
-    for(int j=0;j<4;j++)inb(0x3f6);
-    outb(0x1f2,0);outb(0x1f3,0);outb(0x1f4,0);outb(0x1f5,0);
-    outb(0x1f7,0xec);
-    u8 s=inb(0x1f7);
+    outb(port+6,device(vol));
+    for(int j=0;j<4;j++)inb(port+0x206);
+    outb(port+2,0);outb(port+3,0);outb(port+4,0);outb(port+5,0);
+    outb(port+7,0xec);
+    u8 s=inb(port+7);
     if(!s || s==255)return 0;
-    if(!ata_wait(1))return 0;
+    if(!ata_wait(port,1))return 0;
     static u16 w[256];u16 *p=w;unsigned n=256;
-    asm volatile("rep insw":"+D"(p),"+c"(n):"d"(0x1f0):"memory");
+    asm volatile("rep insw":"+D"(p),"+c"(n):"d"(port+0):"memory");
     if(!w[0] || w[0]==0xffff)return 0;
     out->cyls=w[1];out->heads=w[3];
     out->sectors=(u32)w[60]|((u32)w[61]<<16);
@@ -127,7 +149,15 @@ int ata_identify(int vol,DiskInfo *out){
     for(int i=0;i<10;i++)out->serial[i*2+1]=(char)(w[10+i]&255);
     out->serial[20]=0;
     out->type=ok?1:0;
-    return ok;
+    for(int i=39;i>=0 && out->model[i]==' ';i--)out->model[i]=0;
+    unsigned long long size=out->sectors;
+    if(w[83]&1024){
+        unsigned long long large=0;
+        for(int i=103;i>=100;i--)large=(large<<16)|w[i];
+        if(large>=size && large<(1ULL<<48))size=large;
+    }
+    capacity[vol]=size;
+    return size!=0;
 }
 
 // ---- Ownership & permissions ---------------------------------------------
@@ -166,16 +196,21 @@ static int fs_mount_vol(int vol){
     if(!ata_identify(vol,&v->info))return 0;
     if(!ata_sector(vol,0,secbuf,0,1))return 0;
     if(secbuf[510]!=0x55 || secbuf[511]!=0xaa)return 0;
+    u8 table[64];copyb(table,secbuf+446,64);
     for(int p=0;p<4;p++){
-        u8 *e=secbuf+446+p*16;
+        u8 *e=table+p*16;
         if(e[4]!=PART_TYPE)continue;
         v->start=*(u32*)(e+8);v->sectors=*(u32*)(e+12);
-        if(!v->start || !v->sectors || v->start+v->sectors>v->info.sectors)continue;
-        if(!vol_read(vol,0,&v->sb))continue;
-        static const char magic[8]=FS_MAGIC;
+        if(!v->start || !v->sectors || v->start>=v->info.sectors || v->sectors>v->info.sectors-v->start)continue;
+        if(!vol_read(vol,0,secbuf))continue;
+        copyb(&v->sb,secbuf,sizeof v->sb);
+        static const char magic[8]={'S','T','A','T','F','S','0','1'};
         int ok=1;for(int i=0;i<8;i++)if(((u8*)&v->sb.magic)[i]!=magic[i])ok=0;
         if(!ok || v->sb.version!=1 || v->sb.inodeCount!=INODES || v->sb.inodeBlocks!=INODE_BLOCKS)continue;
-        if(v->sb.bitmapBlocks>MAX_BMAP || v->sb.dataStart>=v->sectors)continue;
+        if(v->sb.bitmapBlocks>MAX_BMAP || v->sb.blocks>v->sectors ||
+           v->sb.blocks>4096*v->sb.bitmapBlocks || v->sb.dataStart>=v->sb.blocks ||
+           v->sb.inodeStart!=1 || v->sb.bitmapStart!=1+INODE_BLOCKS ||
+           v->sb.dataStart<v->sb.bitmapStart+v->sb.bitmapBlocks)continue;
         for(u32 b=0;b<INODE_BLOCKS;b++){
             if(!vol_read(vol,v->sb.inodeStart+b,secbuf))return 0;
             for(u32 k=0;k<10 && b*10+k<INODES;k++)
@@ -189,10 +224,34 @@ static int fs_mount_vol(int vol){
     }
     return 0;
 }
+void fs_disks(DiskList *out){copyb(out,&disks,sizeof disks);}
 void fs_init(void){
-    for(int i=0;i<2;i++){
+    disks.count=0;
+    for(int i=0;i<IDE_SLOTS;i++){
         int ok=fs_mount_vol(i);
-        logline(ok?(i?"Disk1 mounted":"Disk0 mounted"):(i?"Disk1 unmounted":"Disk0 unmounted"));
+        if(!capacity[i])continue;
+        DiskEntry *d=&disks.entries[disks.count++];
+        d->slot=i;d->mounted=ok;d->mib=capacity[i]>>11;
+        copyb(d->model,vols[i].info.model,41);
+        char line[]="Disk0 mounted";line[4]+=i;
+        logline(ok?line:"IDE disk detected, unmounted");
+    }
+    // Match each native drive at most once, even for equal-sized disks.
+    unsigned matched=0;
+    if(*(volatile u32*)0x5ff0!=0x44444553)return;
+    for(int i=0;i<12;i++){
+        const u8 *r=(const u8*)(0x6000UL+64*i);
+        if(*(const u16*)r<26)continue;
+        unsigned long long n=*(const unsigned long long*)(r+16);
+        unsigned bytes=*(const u16*)(r+24);
+        if(!n || n>=(1ULL<<48) || bytes<512 || bytes>4096)continue;
+        int j=0;
+        for(;j<IDE_SLOTS;j++)if(!(matched&(1u<<j)) && capacity[j]*512==n*bytes)break;
+        if(j<IDE_SLOTS){matched|=1u<<j;continue;}
+        DiskEntry *d=&disks.entries[disks.count++];
+        d->slot=128+i;d->mib=(n*bytes)>>20;d->mounted=0;
+        copyb(d->model,"BIOS 0x80",10);d->model[8]="0123456789AB"[i];
+        logline("BIOS disk detected, inventory only");
     }
 }
 
@@ -216,11 +275,12 @@ static void mark_run(int vol,u32 start,u32 n,int on){
     for(u32 b=start;b<start+n && b<v->sb.blocks;b++)bit_set(v->bitmap,b,on);
     v->dirtyBmap=1;
 }
-static int flush_meta(int vol){
+static int flush_bitmap(int vol){
     VolumeState *v=&vols[vol];
     if(!v->present)return 0;
-    for(u32 b=0;b<INODE_BLOCKS;b++)
-        if(!vol_write(vol,v->sb.inodeStart+b,(u8*)v->inode+b*512))return 0;
+    // write_inode_block already committed each changed record. StatFS packs
+    // ten 48-byte inodes per sector with 32 bytes of padding. Never serialize
+    // the contiguous RAM array over those sectors (or past its end).
     if(v->dirtyBmap){
         for(u32 b=0;b<v->sb.bitmapBlocks;b++)
             if(!vol_write(vol,v->sb.bitmapStart+b,v->bitmap+b*512))return 0;
@@ -231,9 +291,9 @@ static int flush_meta(int vol){
 static int write_inode_block(int vol,int idx){
     VolumeState *v=&vols[vol];
     u32 blk=v->sb.inodeStart+idx/10;
-    int off=(idx%10)*48;
+    unsigned off=(idx%10)*sizeof(Inode);
     if(!vol_read(vol,blk,secbuf))return 0;
-    copyb(secbuf+off,&v->inode[idx],48);
+    copyb(secbuf+off,&v->inode[idx],sizeof(Inode));
     return vol_write(vol,blk,secbuf);
 }
 
@@ -244,7 +304,7 @@ static u32 count_free(int vol){
     return n;
 }
 int fs_stat(int vol,Volume *out){
-    if(vol<0 || vol>1)return -1;
+    if(vol<0 || vol>=IDE_SLOTS)return -1;
     zero(out,sizeof *out);
     VolumeState *v=&vols[vol];
     copyb(out->model,v->info.model,41);copyb(out->serial,v->info.serial,21);
@@ -277,13 +337,12 @@ static void dir_path(VolumeState *v,u32 node,char *out,unsigned max){
 }
 // Rebuild the canonical path from the chosen inode, rejecting truncated paths.
 int fs_image_path(unsigned vol,u32 node,char *path,char *name){
-    if(vol>1 || !vols[vol].present || !node || node>=INODES)return -1;
+    if(vol>=IDE_SLOTS || !vols[vol].present || !node || node>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *file=&v->inode[node];
     if(file->type!=FS_FILE || file->name[27])return -1;
     int len=slen(file->name);
-    if(len<5 || file->name[len-4]!='.' || (file->name[len-3]|32)!='e' ||
-       (file->name[len-2]|32)!='x' || (file->name[len-1]|32)!='e')return -1;
+    if(!len)return -1; // Validate the image itself in load_volume.
     dir_path(v,file->parent,path,128);
     int n=slen(path);
     if(n>1)path[n++]='/';
@@ -294,7 +353,7 @@ int fs_image_path(unsigned vol,u32 node,char *path,char *name){
     return fs_lookup(vol,path,&check)==0 && check==node?0:-1;
 }
 int fs_table(int vol,u32 parent,FsReq *t){
-    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];
     if(parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
     dir_path(v,parent,t->path,sizeof t->path);
@@ -311,7 +370,7 @@ int fs_table(int vol,u32 parent,FsReq *t){
     return 0;
 }
 int fs_lookup(int vol,const char *path,u32 *inode){
-    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];
     u32 cur=0;
     const char *p=path;
@@ -332,7 +391,7 @@ int fs_lookup(int vol,const char *path,u32 *inode){
     *inode=cur;return 0;
 }
 int fs_read(int vol,u32 inode,void *dst,u32 max){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(!n->type || n->type!=TYPE_FILE)return -1;
@@ -344,11 +403,11 @@ int fs_read(int vol,u32 inode,void *dst,u32 max){
     return (int)size;
 }
 u32 fs_size(int vol,u32 inode){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return 0;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return 0;
     return vols[vol].inode[inode].size;
 }
 int fs_write(int vol,u32 inode,const void *src,u32 size){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(n->type!=TYPE_FILE)return -1;
@@ -371,13 +430,15 @@ int fs_write(int vol,u32 inode,const void *src,u32 size){
         if(!vol_write(vol,first+b,tmp))return -1;
     }
     if(!write_inode_block(vol,(int)inode))return -1;
-    if(!flush_meta(vol))return -1;
+    if(!flush_bitmap(vol))return -1;
     return (int)size;
 }
 // Invalidate temporary file handles before StatFS can reuse their inode.
 static unsigned scratch[TASK_SLOTS];
+static unsigned char scratchVol[TASK_SLOTS];
 static int free_inode(int vol,int idx){
-    if(vol==1)for(int i=APP_FIRST;i<TASK_SLOTS;i++)if(scratch[i]==(unsigned)idx)scratch[i]=0;
+    if(vol>=0 && vol<=1)for(int i=APP_FIRST;i<TASK_SLOTS;i++)
+        if(scratchVol[i]==(unsigned)vol && scratch[i]==(unsigned)idx)scratch[i]=0;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[idx];
     if(n->blocks)mark_run(vol,n->first,n->blocks,0);
@@ -402,11 +463,11 @@ static int new_inode(int vol,u32 parent,const char *name,u8 type,unsigned uid){
     n->owner=(u8)uid;
     n->mode=(u8)FM_DEFAULT;
     n->flags=(uid==0)?(u8)IF_PROTECTED:0;
-    if(!write_inode_block(vol,slot) || !flush_meta(vol))return -4;
+    if(!write_inode_block(vol,slot) || !flush_bitmap(vol))return -4;
     return slot;
 }
 int fs_parent(int vol,u32 inode,u32 *parent){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
     Inode *n=&vols[vol].inode[inode];
     if(!n->type)return -1;
     *parent=n->parent;
@@ -414,7 +475,7 @@ int fs_parent(int vol,u32 inode,u32 *parent){
 }
 // True when inode is dir itself or lives inside dir (walking parent links).
 int fs_in_subtree(int vol,u32 inode,u32 dir){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES || dir>=INODES)return 0;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES || dir>=INODES)return 0;
     for(int depth=0;depth<8;depth++){
         if(inode==dir)return 1;
         if(!inode)return 0;
@@ -426,7 +487,7 @@ int fs_in_subtree(int vol,u32 inode,u32 dir){
 }
 // Find one child entry by name inside a directory inode.
 int fs_lookup_child(int vol,u32 parent,const char *name,u32 *out){
-    if(vol<0 || vol>1 || !vols[vol].present || parent>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || parent>=INODES)return -1;
     VolumeState *v=&vols[vol];
     if(v->inode[parent].type!=TYPE_DIR)return -1;
     for(u32 i=1;i<INODES;i++)
@@ -449,20 +510,21 @@ static int delete_tree(int vol,u32 node){
     return free_inode(vol,(int)node)?0:-1;
 }
 int fs_delete_tree(int vol,const char *path){
-    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
     u32 inode;
     if(fs_lookup(vol,path,&inode)<0 || !inode)return -1;
     if(vols[vol].inode[inode].type!=TYPE_DIR)return -1;
-    return delete_tree(vol,inode);
+    if(delete_tree(vol,inode)<0)return -1;
+    return flush_bitmap(vol)?0:-1;
 }
 int fs_create(int vol,u32 parent,const char *name,u8 type,unsigned uid){
-    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];
     if(parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
     return new_inode(vol,parent,name,type,uid);
 }
 int fs_delete(int vol,u32 inode){
-    if(vol<0 || vol>1 || !vols[vol].present || inode==0 || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(!n->type)return -1;
@@ -471,10 +533,10 @@ int fs_delete(int vol,u32 inode){
             if(v->inode[i].type && v->inode[i].parent==inode)return -2;
     }
     if(free_inode(vol,(int)inode)<0)return -1;
-    return flush_meta(vol)?0:-1;
+    return flush_bitmap(vol)?0:-1;
 }
 int fs_rename(int vol,u32 inode,const char *name){
-    if(vol<0 || vol>1 || !vols[vol].present || inode==0 || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(!n->type || !name[0] || slen(name)>27)return -1;
@@ -482,12 +544,12 @@ int fs_rename(int vol,u32 inode,const char *name){
         if(i!=inode && v->inode[i].type && v->inode[i].parent==n->parent && streq(v->inode[i].name,name))return -2;
     zero(n->name,28);copyb(n->name,name,slen(name)+1);
     if(!write_inode_block(vol,(int)inode))return -1;
-    return flush_meta(vol)?0:-1;
+    return flush_bitmap(vol)?0:-1;
 }
 // Move an entry to another directory (same volume) and optionally rename it.
 // Used by Atlas to put deleted items into the recycle bin.
 int fs_move(int vol,u32 inode,u32 parent,const char *name){
-    if(vol<0 || vol>1 || !vols[vol].present || inode==0 || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(!n->type || parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
@@ -502,7 +564,7 @@ int fs_move(int vol,u32 inode,u32 parent,const char *name){
     n->parent=(u16)parent;
     zero(n->name,28);copyb(n->name,name,slen(name)+1);
     if(!write_inode_block(vol,(int)inode))return -1;
-    return flush_meta(vol)?0:-1;
+    return flush_bitmap(vol)?0:-1;
 }
 
 // Effective access check for a file/directory. SYSTEM (特殊权限) bypasses
@@ -511,7 +573,7 @@ int fs_move(int vol,u32 inode,u32 parent,const char *name){
 // unprotected entry, and other users only get what the "other" nibble grants
 // (folders on D: grant write so users can create their own entries).
 int fs_perm(int vol,u32 inode,unsigned uid,unsigned role,unsigned op){
-    if(vol<0||vol>1||!vols[vol].present||inode>=INODES)return 0;
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=INODES)return 0;
     Inode *n=&vols[vol].inode[inode];
     if(!n->type)return 0;
     if(role==ROLE_SYSTEM)return 1;
@@ -544,7 +606,7 @@ int fs_perm(int vol,u32 inode,unsigned uid,unsigned role,unsigned op){
     return 0;
 }
 int fs_attr(int vol,u32 inode,FsReq *r){
-    if(vol<0||vol>1||!vols[vol].present||inode>=INODES)return -1;
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(!n->type)return -1;
@@ -566,17 +628,17 @@ int fs_attr(int vol,u32 inode,FsReq *r){
     return 0;
 }
 int fs_chmod(int vol,u32 inode,unsigned mode){
-    if(vol<0||vol>1||!vols[vol].present||inode>=INODES)return -1;
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(!n->type)return -1;
     // ACL nibbles (owner 0..2, other 4..6); execute bits are kept as-is.
     n->mode=(u8)((n->mode&0x88u)|(mode&0x77u));
     if(!write_inode_block(vol,(int)inode))return -1;
-    return flush_meta(vol)?0:-1;
+    return flush_bitmap(vol)?0:-1;
 }
 int fs_takeover(int vol,u32 inode,unsigned uid){
-    if(vol<0||vol>1||!vols[vol].present||inode==0||inode>=INODES)return -1;
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode==0||inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(!n->type)return -1;
@@ -584,7 +646,7 @@ int fs_takeover(int vol,u32 inode,unsigned uid){
     n->flags=(uid==0)?(u8)IF_PROTECTED:0;
     n->mode=(u8)((n->mode&0xF0u)|0x0Fu); // new owner gets full control
     if(!write_inode_block(vol,(int)inode))return -1;
-    return flush_meta(vol)?0:-1;
+    return flush_bitmap(vol)?0:-1;
 }
 
 // Recursive byte total of a directory subtree (used by Settings storage page).
@@ -600,7 +662,7 @@ static u32 dir_bytes(VolumeState *v,u32 node,int depth){
     return sum;
 }
 u32 fs_dir_bytes(int vol,const char *path){
-    if(vol<0 || vol>1 || !vols[vol].present)return 0;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return 0;
     u32 inode;
     if(fs_lookup(vol,path,&inode)<0)return 0;
     return dir_bytes(&vols[vol],inode,0);
@@ -609,12 +671,21 @@ u32 fs_dir_bytes(int vol,const char *path){
 // Read a byte range of a file straight to dst (used by the PE loader so a
 // module of any size loads without a kernel-wide staging buffer).
 int fs_read_at(int vol,u32 inode,u32 off,u8 *dst,u32 n){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *in=&v->inode[inode];
     if(!in->type || in->type!=TYPE_FILE)return -1;
     if(off>in->size || n>in->size-off)return -1;
     while(n){
+        // Loaded images are contiguous. Batch aligned sectors, with the
+        // single-sector path below as fallback for partial or failed reads.
+        if(!(off&511) && n>=1024){
+            unsigned run=n/512;if(run>64)run=64;
+            if(vol_read_many(vol,in->first+off/512,dst,run)){
+                dst+=run*512;off+=run*512;n-=run*512;
+                continue;
+            }
+        }
         u32 b=off/512,o=off%512,chunk=512-o;
         if(chunk>n)chunk=n;
         u8 sec[512];
@@ -627,11 +698,11 @@ int fs_read_at(int vol,u32 inode,u32 off,u8 *dst,u32 n){
 // Module image access for the PE loader: fs_read_at streams a byte range
 // straight into the destination, so no kernel-wide staging buffer is needed.
 
-// Byte-offset I/O inside a temp file. Blocks are addressed directly; a full
-// aligned sector is transferred straight into the caller buffer, while a
-// partial sector is read-modify-written so neighbouring bytes survive.
+// Byte-offset I/O inside a temp file. Whole aligned runs are transferred in one
+// multi-sector ATA command (up to 255 sectors per command); only a partial
+// leading or trailing sector needs a read-modify-write.
 static int temp_read_at(int vol,u32 inode,u32 off,void *dst,u32 max){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(n->type!=TYPE_FILE)return -1;
@@ -641,18 +712,20 @@ static int temp_read_at(int vol,u32 inode,u32 off,void *dst,u32 max){
     while(left){
         u32 blk=off/512,o=off%512,chunk=512-o;if(chunk>left)chunk=left;
         if(o==0 && chunk==512){
-            if(!vol_read(vol,n->first+blk,out))return -1;
-        }else{
-            u8 sec[512];
-            if(!vol_read(vol,n->first+blk,sec))return -1;
-            copyb(out,sec+o,chunk);
+            u32 run=left/512;if(run>255)run=255;
+            if(!vol_read_many(vol,n->first+blk,out,run))return -1;
+            out+=run*512;off+=run*512;left-=run*512;
+            continue;
         }
+        u8 sec[512];
+        if(!vol_read(vol,n->first+blk,sec))return -1;
+        copyb(out,sec+o,chunk);
         out+=chunk;off+=chunk;left-=chunk;
     }
     return (int)len;
 }
 static int temp_write_at(int vol,u32 inode,u32 off,const void *src,u32 len){
-    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[inode];
     if(n->type!=TYPE_FILE)return -1;
@@ -661,13 +734,15 @@ static int temp_write_at(int vol,u32 inode,u32 off,const void *src,u32 len){
     while(left){
         u32 blk=off/512,o=off%512,chunk=512-o;if(chunk>left)chunk=left;
         if(o==0 && chunk==512){
-            if(!vol_write(vol,n->first+blk,in))return -1;
-        }else{
-            u8 sec[512];
-            if(!vol_read(vol,n->first+blk,sec))return -1;
-            copyb(sec+o,in,chunk);
-            if(!vol_write(vol,n->first+blk,sec))return -1;
+            u32 run=left/512;if(run>255)run=255;
+            if(!vol_write_many(vol,n->first+blk,in,run))return -1;
+            in+=run*512;off+=run*512;left-=run*512;
+            continue;
         }
+        u8 sec[512];
+        if(!vol_read(vol,n->first+blk,sec))return -1;
+        copyb(sec+o,in,chunk);
+        if(!vol_write(vol,n->first+blk,sec))return -1;
         in+=chunk;off+=chunk;left-=chunk;
     }
     return (int)len;
@@ -676,45 +751,71 @@ static int temp_write_at(int vol,u32 inode,u32 off,const void *src,u32 len){
 // FsReq.count carries the byte offset for FSWRITE/FSREAD here; TEMP_CREATE
 // with size>0 reserves a fixed-size file so offset writes never change its
 // extent (and therefore never touch filesystem metadata).
+// The volume is a request, not a requirement: an unwritable D: falls back to
+// the system volume, because the benchmark measures the machine, not the disk
+// the user happens to have mounted as a personal volume.
 void drop_temp(unsigned i){
-    if(scratch[i])fs_delete(1,scratch[i]);
+    if(scratch[i])fs_delete(scratchVol[i],scratch[i]);
     scratch[i]=0;
 }
 int temp_io(unsigned i,unsigned op,FsReq *r){
-    if(r->vol!=1)return -1;
+    static unsigned trace;
+    if(trace<6){trace++;logline(op==TEMP_CREATE?"tmp create":op==FSWRITE?"tmp write":op==FSREAD?"tmp read":"tmp delete");}
     if(op==TEMP_CREATE){
-        if(scratch[i] || r->parent || r->type!=FS_FILE)return -1;
+        if(scratch[i] || r->parent || r->type!=FS_FILE){logline("temp busy");return -1;}
         char name[]="Statky-00.tmp";
         name[7]+=(char)(i/10);name[8]+=(char)(i%10);
-        int n=fs_create(1,0,name,FS_FILE,0);
-        if(n<=0)return n;
-        scratch[i]=(unsigned)n;
-        // A non-zero size reserves the whole extent up front: later offset
-        // writes stay inside it and need no metadata flush per call.
+        int vol=r->vol<=1?(int)r->vol:1;
+        // Preference order: the asked volume first, then the other writable one.
+        int order[2];int nvol=0;
+        order[nvol++]=vol;
+        if(vol==1)order[nvol++]=0;else order[nvol++]=1;
         u32 size=r->size;
-        if(size){
-            if(size>8u*1024*1024){fs_delete(1,(u32)n);scratch[i]=0;return -1;}
-            VolumeState *v=&vols[1];
-            u32 need=(size+511)/512,first=0;
-            if(!alloc_run(1,need,&first)){fs_delete(1,(u32)n);scratch[i]=0;return -1;}
-            mark_run(1,first,need,1);
-            Inode *in=&v->inode[n];
-            in->first=first;in->blocks=need;in->size=size;
-            if(!write_inode_block(1,n) || !flush_meta(1)){fs_delete(1,(u32)n);scratch[i]=0;return -1;}
+        if(size>8u*1024*1024)return -1;
+        u32 need=(size+511)/512,first=0;
+        int n=-1,useVol=-1;
+        for(int k=0;k<nvol && n<=0;k++){
+            int v=order[k];
+            if(!vols[v].present)continue;
+            if(size){
+                if(!alloc_run(v,need,&first))continue;
+            }
+            int ino=fs_create(v,0,name,FS_FILE,0);
+            if(ino<=0)continue;
+            if(!size)mark_run(v,0,0,0);          // keeps the compiler honest; no-op
+            n=ino;useVol=v;
+            if(size){
+                mark_run(v,first,need,1);
+                Inode *in=&vols[v].inode[ino];
+                in->first=first;in->blocks=need;in->size=size;
+                if(!write_inode_block(v,ino) || !flush_bitmap(v)){
+                    fs_delete(v,(u32)ino);
+                    n=-1;useVol=-1;
+                    continue;
+                }
+            }
+            break;
         }
-        r->result=n;
+        if(n<=0){logline("Temp create failed");return n<0?n:-1;}
+        scratch[i]=(unsigned)n;scratchVol[i]=(unsigned char)useVol;
+        r->vol=(u32)useVol;r->result=n;
         return n;
     }
-    if(!scratch[i] || scratch[i]!=r->inode)return -1;
-    if(op==FSDELETE)return fs_delete(1,r->inode);
+    if(!scratch[i] || scratch[i]!=r->inode){logline("temp handle mismatch");return -1;}
+    int vol=(int)scratchVol[i];
+    if(op==FSDELETE)return fs_delete(vol,r->inode);
     if(op==FSWRITE){
         u32 len=r->size;if(len>sizeof r->data)len=sizeof r->data;
-        return temp_write_at(1,r->inode,r->count,r->data,len);
+        int rc=temp_write_at(vol,r->inode,r->count,r->data,len);
+        if(rc<0){logline("temp write failed");}
+        return rc;
     }
     if(op==FSREAD){
         u32 max=r->size?r->size:sizeof r->data;
         if(max>sizeof r->data)max=sizeof r->data;
-        return temp_read_at(1,r->inode,r->count,r->data,max);
+        int rc=temp_read_at(vol,r->inode,r->count,r->data,max);
+        if(rc<0){logline("temp read failed");}
+        return rc;
     }
     return -1;
 }

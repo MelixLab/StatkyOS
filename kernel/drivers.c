@@ -63,9 +63,9 @@ void devices_init(void){
     outb(33,4);outb(161,2);outb(33,1);outb(161,1);
     outb(33,255);outb(161,255);
     fs_init();
-    int (SYSV *display_entry)(Display*)=(void*)load_pe("/System/Drivers/Canvas.sys",0x300000,0x300000,0x40000,0);
-    int (SYSV *input_entry)(Input*)=(void*)load_pe("/System/Drivers/Pointer.sys",0x340000,0x340000,0x40000,0);
-    int (SYSV *net_entry)(Net*)=(void*)load_pe("/System/Drivers/Net.sys",0x380000,0x380000,0x40000,0);
+    int (SYSV *display_entry)(Display*)=(void*)load_module("/System/Drivers/Canvas.skd",0x300000,0x300000,0x40000,0);
+    int (SYSV *input_entry)(Input*)=(void*)load_module("/System/Drivers/Pointer.skd",0x340000,0x340000,0x40000,0);
+    int (SYSV *net_entry)(Net*)=(void*)load_module("/System/Drivers/Net.skd",0x380000,0x380000,0x40000,0);
     if(!display_entry(&video) || !input_entry(&input))panic("Device init failed");
     net.present=0;
     if(net_entry(&net))logline(net.name);

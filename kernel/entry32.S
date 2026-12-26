@@ -2,6 +2,34 @@
 .code32
 .global _start
 _start:
+    jmp .Lgo32
+    .org 8
+    .code16
+    # Read EDD parameters while BIOS services are available. Reserve one
+    # 64-byte record per firmware drive below the boot stack.
+    mov $0x6000,%si
+    mov $0x80,%dl
+1:  movw $0x1e,(%si)
+    mov $0x48,%ah
+    push %ds
+    push %es
+    push %dx
+    push %si
+    int $0x13
+    pop %si
+    pop %dx
+    pop %es
+    pop %ds
+    jnc 2f
+    movw $0,(%si)
+2:  add $64,%si
+    inc %dl
+    cmp $0x8c,%dl
+    jb 1b
+    movl $0x44444553,0x5ff0
+    lret
+    .code32
+.Lgo32:
     # 32-bit entry from the boot sector. Build boot page tables at 0x8000:
     # PML4 -> PDPT -> four PDs, identity-mapping the first 4 GiB with 2 MiB
     # pages, then enable PAE, LME and PG and far-jump into the 64-bit entry.
@@ -25,15 +53,15 @@ _start:
     dec %ecx
     jnz .Lboot
     # El Torito boot: the loader puts the disk image in high memory and leaves
-    # its 2 MiB aligned physical base at 0x504. Map the 0x8000000..0x9800000
-    # (24 MiB) window onto it so kernel code can use one address in every
+    # its 2 MiB aligned physical base at 0x504. Map the 0x10000000..0x14000000
+    # (64 MiB) window onto it so kernel code can use one address in every
     # page table.
     cmpl $0x314f5349,0x500
     jne .Lnoiso
     mov 0x504,%eax
     or $0x83,%eax
-    lea 0xa000+512,%edi       # PD0[64] -> VA 0x8000000
-    mov $12,%ecx
+    lea 0xa000+1024,%edi      # PD0[128] -> VA 0x10000000
+    mov $32,%ecx
 .Liso:
     mov %eax,(%edi)
     movl $0,4(%edi)

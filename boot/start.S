@@ -24,6 +24,7 @@ read:
     addl $64,packet+8
     cmpw $0x5000,packet+6
     jb read
+    lcall $0x1000,$8    # real-mode disk inventory in the loaded kernel
     cli
     call video
     cli
@@ -150,6 +151,7 @@ protected:
     cld
     mov $0x10000,%eax
     jmp *%eax
+.org 446   # MBR partition table must not overwrite the loader
 .org 506
 .ascii "STAT"
 .word 0xaa55

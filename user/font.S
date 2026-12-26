@@ -1,4 +1,4 @@
-.section .rdata,"dr"
+ .section .rodata,"a"
 .global font
 .global _font
 .balign 4
@@ -6,12 +6,10 @@ font:
 _font: .incbin "build/font.bin"
 .balign 4
 .global icons
-.global _icons
-icons:
-_icons: .incbin "build/icons.bin"
-.balign 4
 .global iconlib
 .global _iconlib
+icons: .incbin "build/icons.bin"
+.balign 4
 iconlib:
 _iconlib: .incbin "build/iconlib.bin"
 .balign 4

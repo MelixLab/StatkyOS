@@ -2,22 +2,30 @@
 // Pulse 0.5: Windows-style task manager (processes + performance).
 static Stats st;
 static u32 surface[TW*TH];
-static unsigned history[6][60],last,frames,reads,traffic,peak=10;
+static unsigned history[8][60],last,frames,reads,traffic,peak=10;
 static int view,metric,selected=-1;
 static unsigned confirm;
 static int pausable(void){return selected==2 || selected==3;}
-static const u32 colors[]={BLUE,0x8651db,0x008f86,0xd0742b,0x2b8fd0,0xc2577a};
+static const u32 colors[]={BLUE,0x8651db,0x008f86,0xd0742b,0x8251af,0x8251af,0x8251af,0x8251af};
 static const char *names[]={"CPU","内存","显示合成","磁盘读取","GPU"};
 static const char *units[]={"%"," MiB"," 帧/秒"," KiB/s"};
 static AppList apps;
-static const char *process_name(int i){return apps.slot[i].name;}
-static unsigned last3d,lastTriangles,triRate;
+// Account label per privilege level (user names don't exist yet).
+static const char *priv_label(int i){
+    unsigned p=st.priv[i];
+    return p==PRIV_SYSTEM?"System":p==PRIV_ADMIN?"Admin":"User";
+}
+static const char *process_name(int i){
+    if(i==SVC_SLOT)return "服务主机: 网络服务";
+    return apps.slot[i].name;
+}
+
 static int process_icon(int i){
     if(i>=APP_FIRST)return apps.slot[i].window.icon;
     if(i>=PACK_SLOT)return 5;
     return i==4?6:i==5?8:i==6?9:i==7?5:i==8?3:i;
 }
-static char gpu_sub[32];
+
 
 static int put(char *d,int n,const char *s){
     while(*s && n<78)d[n++]=*s++;
@@ -58,19 +66,21 @@ static int num1(int x,int y,unsigned tenths,const char *unit,u32 c,int size){
     return label(x,y,buf,c,size);
 }
 static void update(void){
-    if(last && st.uptime-last<100)return;
+    // Match the kernel's 100-tick sampling boundary even after a late repaint.
+    if(last && st.uptime/100==last/100)return;
     unsigned dt=st.uptime-last;
     if(!dt)return;
-    for(int k=0;k<6;k++)for(int j=0;j<59;j++)history[k][j]=history[k][j+1];
+    for(int k=0;k<8;k++)for(int j=0;j<59;j++)history[k][j]=history[k][j+1];
     // Registered memory in use (kernel + framebuffers + live task slabs),
     // stored in tenths of MiB so the chart and labels share one unit.
     history[0][59]=st.cpu;
     history[1][59]=(st.memUsedKB*10+512)/1024;
     history[2][59]=(st.frames-frames)*100/dt;
     history[3][59]=(st.sectors-reads)*50/dt;
-    history[4][59]=last?(st.frames3d-last3d)*100/dt:0;
-    triRate=last?(st.triangles3d-lastTriangles)*100/dt:0;
-    last3d=st.frames3d;lastTriangles=st.triangles3d;
+    history[4][59]=st.has3d?st.gpu3d:0;
+    history[5][59]=st.gpuCopy;
+    history[6][59]=st.gpuVramKB?st.gpuVramUsedKB*100/st.gpuVramKB:0;
+    history[7][59]=st.gpu3d>st.gpuCopy?st.gpu3d:st.gpuCopy;
     if(!last)history[2][59]=history[3][59]=0;
     frames=st.frames;reads=st.sectors;last=st.uptime;
     traffic=st.blits;
@@ -94,64 +104,78 @@ static void chart(int x,int y,int w,int h,int k,int large){
         prev=v;
     }
 }
-static void gpu_meter(int x,int y,int w,const char *title,unsigned usedKB,unsigned totalKB,u32 c){
-    label(x,y,title,DIM,0);
-    char buf[40];int n=putnum(buf,0,usedKB/1024," MiB");
-    n=put(buf,n," / ");putnum(buf,n,totalKB/1024," MiB");
-    int tw=mtext(buf,0);label(x+w-tw,y,buf,INK,0);
-    box(x,y+20,w,8,4,0xdce5f3);
-    if(totalKB && usedKB){
-        unsigned f=usedKB>=totalKB?w:usedKB*w/totalKB;
-        if(f<1)f=1;
-        box(x,y+20,(int)f,8,4,c);
-    }
+static const char *busy_text(char *buf,unsigned percent,int active){
+    if(!percent && active)return "<1%";
+    putnum(buf,0,percent,"%");
+    return buf;
+}
+static const char *driver_busy(char *buf){
+    return busy_text(buf,st.gpu3d>st.gpuCopy?st.gpu3d:st.gpuCopy,st.drawActive||st.copyActive);
 }
 static void gpu_stats(void){
-    label(244,76,"GPU",INK,3);
-    rlabel(811,87,st.gpuName[0]?st.gpuName:"未识别显卡",DIM,0);
-    label(245,130,st.has3d?"VirGL 渲染帧率":"未启用 3D 加速",DIM,0);
-    chart(246,162,565,128,4,1);
-    char scale[24];putnum(scale,0,peak," FPS");rlabel(810,130,scale,DIM,0);
-    label(244,298,"60 秒",DIM,0);label(800,298,"0",DIM,0);
-    label(245,328,"3D 渲染",DIM,0);label(428,328,"三角形 / 秒",DIM,0);label(611,328,"显示写入",DIM,0);
-    number(245,354,history[4][59]," FPS",INK,2);
-    number(428,354,triRate,"",INK,2);
-    number(611,354,st.displayMiB," MiB/s",INK,2);
-    gpu_meter(245,404,270,"专用显存",st.gpuVramUsedKB,st.gpuVramKB,BLUE);
-gpu_meter(545,404,266,"共享显存",st.gpuSharedUsedKB,st.gpuSharedTotalKB,0x8651db);
-    // Capability bits probed by Canvas.sys (SVGA_CAP_3D / guest-backed objects).
-    label(245,440,(st.gpu3dCap&4)?"3D 引擎: SVGA3D GB 表面 + 屏幕目标 · GPU 3D 合成已启用":st.gpu3dCap&1?"3D 引擎: SVGA3D 硬件支持 · 未启用（软件合成 2D FIFO）":"3D 引擎: 不可用 · 软件合成 (2D FIFO)",DIM,0);
-    label(550,440,st.has3d?"3D 设备: VirGL":"3D 设备: 不可用",DIM,0);
+    char buf[80];
+    label(244,68,"GPU",INK,3);
+    const char *model=st.has3d?st.gpuModel:st.gpuName;
+    rlabel(811,80,model,INK,mtext(model,1)>465?0:1);
+    label(245,111,"3D",DIM,0);
+    if(st.has3d){
+        rlabel(520,111,busy_text(buf,st.gpu3d,st.drawActive),INK,0);
+        chart(245,135,275,86,4,1);
+    }else label(246,159,"未启用 3D 加速",DIM,0);
+    label(536,111,"Copy",DIM,0);
+    rlabel(811,111,busy_text(buf,st.gpuCopy,st.copyActive),INK,0);
+    chart(536,135,275,86,5,1);
+    label(245,230,"显示显存",DIM,0);
+    putnum(buf,0,st.gpuVramKB/1024," MiB");rlabel(811,230,buf,DIM,0);
+    chart(245,254,566,59,6,1);
+    label(245,319,"60 秒",DIM,0);int ncpu=put(buf,0,"桌面合成 CPU  ");
+    putnum(buf,ncpu,st.proc[0].cpu,"%");rlabel(811,319,buf,DIM,0);
+    label(245,348,"驱动忙碌时间",DIM,0);
+    label(245,369,driver_busy(buf),INK,2);
+    label(376,348,"显示显存",DIM,0);
+    int n=num1(376,373,(st.gpuVramUsedKB*10+512)/1024," / ",INK,1);
+    number(n,373,st.gpuVramKB/1024," MiB",INK,1);
+    label(245,404,"显示写入",DIM,0);
+    number(245,423,st.displayMiB," MiB/s",INK,1);
+    label(376,404,"分辨率",DIM,0);
+    n=number(376,423,st.screenW," × ",INK,1);number(n,423,st.screenH,"",INK,1);
+    label(562,349,"显示驱动",DIM,0);label(650,349,st.gpuName,INK,0);
+    label(562,381,"显示 PCI",DIM,0);label(650,381,st.gpuBus,INK,0);
+    if(st.has3d){
+        label(562,413,"渲染 PCI",DIM,0);
+        label(650,413,st.renderBus,INK,0);
+        rlabel(811,413,"VirGL",DIM,0);
+    }
 }
 static void performance(void){
-    gpu_sub[0]=0;put(gpu_sub,0,st.gpuName[0]?st.gpuName:"未识别显卡");
-
-    box(15,98,181,1,0,LINE);
+    box(15,140,181,1,0,LINE);
     for(int k=0;k<5;k++){
-        int y=109+k*62;
+        int y=149+k*62;
         if(metric==k){box(12,y,189,54,5,0xe3e8ef);box(12,y+15,3,24,1,BLUE);}
-        chart(26,y+12,62,32,k,0);
+        chart(26,y+12,62,32,k==4?7:k,0);
         label(100,y+10,names[k],INK,1);
         if(k==1)num1(100,y+32,history[k][59],units[k],DIM,0);
-        else if(k==4)number(100,y+32,history[k][59]," FPS",DIM,0);
+        else if(k==4){
+            char pct[16];label(100,y+32,driver_busy(pct),DIM,0);
+        }
         else number(100,y+32,history[k][59],units[k],DIM,0);
     }
     
     int k=metric;
     if(k==4){gpu_stats();return;}
     label(244,76,names[k],INK,3);
-    const char *sub[]={"QEMU Virtual CPU  /  x86","物理内存使用量","","IDE  /  Statky.img"};
-    rlabel(811,87,k==2?gpu_sub:sub[k],DIM,0);
+    const char *sub[]={st.cpuModel,"物理内存使用量",st.gpuName,st.diskModel};
+    rlabel(811,87,sub[k],DIM,0);
     const char *what[]={"处理器使用率","正在使用","每秒提交帧数","读取速率"};
     int wx=label(245,130,what[k],DIM,0);
     if(k==1){
-        unsigned tot=(st.memTotalKB?st.memTotalKB:64*1024)*10/1024;
-        unsigned pct=tot?(st.memUsedKB*1000/(st.memTotalKB?st.memTotalKB:64*1024)):0;
+        unsigned tot=(st.memTotalKB)*10/1024;
+        unsigned pct=tot?(st.memUsedKB*1000/(st.memTotalKB)):0;
         char pb[40];int p=put(pb,0,"   ·   ");
         p=putnum(pb,p,pct/10,".");
         p=putnum(pb,p,pct%10,"%");
         p=put(pb,p,"  /  共 ");
-        putnum(pb,p,(st.memTotalKB?st.memTotalKB:64*1024)/1024," MiB");
+        putnum(pb,p,(st.memTotalKB)/1024," MiB");
         label(wx,130,pb,DIM,0);
     }
     chart(246,162,565,158,k,1);
@@ -174,13 +198,13 @@ static void performance(void){
         for(int i=7;i>=0;i-=3){clock[i]='0'+t%10;clock[i-1]='0'+t/10%6;t/=60;}
         label(611,397,clock,INK,2);
     }else if(k==1){
-        unsigned total=(st.memTotalKB?st.memTotalKB:64*1024)*10/1024;
+        unsigned total=(st.memTotalKB)*10/1024;
         num1(428,397,total," MiB",INK,2);
         num1(611,397,(unsigned)(4*SIZE/1024)*10/1024," MiB",INK,2);
     }else if(k==2){
         number(428,397,st.frames," 帧",INK,2);number(611,397,traffic/1024," MP",INK,2);
     }else{
-        number(428,397,st.sectors/2," KiB",INK,2);label(611,397,"16 MiB",INK,2);
+        number(428,397,st.sectors/2," KiB",INK,2);num1(611,397,st.diskCapacityKB*10/1024," MiB",INK,2);
     }
 }
 enum { ROW_H=34, GROUP_H=26, FIRST_Y=102 };
@@ -195,15 +219,16 @@ static void row(int i,int y){
     box(693,y,130,ROW_H,0,mix(base,0x55b4ff,clamp(mem/42,0,190)));
     if(sel)box(214,y+7,3,20,1,BLUE);
                     icon(238,y+5,process_icon(i),24);
-    label(270,y+6,process_name(i),INK,0);
-    number(500,y+6,p->instance,"",DIM,0);
+    label(270,y+8,process_name(i),INK,0);
+    label(430,y+8,priv_label(i),DIM,0);
+    number(500,y+8,p->instance,"",DIM,0);
     if(p->paused)label(425,y+6,"已暂停",DIM,0);
     char buf[16];
     putnum(buf,0,cpu,"%");
-    rlabel(680,y+6,buf,!p->alive?DIM:INK,0);
+    rlabel(680,y+8,buf,!p->alive?DIM:INK,0);
     if(mem>=1024){unsigned m=(mem*10+512)/1024;int n=putnum(buf,0,m/10,".");putnum(buf,n,m%10," MiB");}
     else putnum(buf,0,mem," KiB");
-    rlabel(810,y+6,buf,!p->alive?DIM:INK,0);
+    rlabel(810,y+8,buf,!p->alive?DIM:INK,0);
 }
 static void group(const char *title,int count,int y){
     int e=label(236,y+1,title,0x13578b,1);
@@ -229,7 +254,7 @@ static void build_rows(void){
     for(int groupId=0;groupId<2;groupId++){
         int first=rowCount;
         for(int i=0;i<TASK_SLOTS;i++){
-            if(i==9 || !st.proc[i].alive || groupId!=(i==0 || i==4 || i==8))continue;
+            if(i==9 || !st.proc[i].alive || groupId!=(i==0 || i==4 || i==8 || i==SVC_SLOT))continue;
             rows[rowCount++]=i;
         }
         if(groupId)sysCount=rowCount-first;
@@ -247,6 +272,7 @@ static void processes(void){
     build_rows();
     box(230,54,593,38,5,0xf5f7fa);
     label(238,62,"名称",DIM,0);
+    label(430,62,"权限",DIM,0);
     label(500,62,"PID",DIM,0);
     label(590,62,"CPU",DIM,0);
     label(703,62,"内存",DIM,0);
@@ -264,6 +290,40 @@ static void processes(void){
     if(!rowCount)label(238,140,"没有运行中的进程",DIM,1);
     if(selected>=0 && confirm)confirm_dialog();
 }
+// Service tab: kernel drivers and named process services from svc[].
+enum { SVC_TOP=92, SVC_H=28 };
+static int svcSel=-1;
+static int svc_at_y(int y){
+    if(y<SVC_TOP || y>=SVC_TOP+(int)(st.svcCount<SVC_MAX?st.svcCount:SVC_MAX)*SVC_H)return -1;
+    return (y-SVC_TOP)/SVC_H;
+}
+static void services(void){
+    box(230,54,593,38,5,0xf5f7fa);
+    label(238,64,"名称",DIM,0);
+    label(430,64,"宿主",DIM,0);
+    label(590,64,"类型",DIM,0);
+    label(690,64,"状态",DIM,0);
+    label(780,64,"关键",DIM,0);
+    int y=SVC_TOP;
+    for(unsigned k=0;k<st.svcCount && k<SVC_MAX;k++){
+        ServiceInfo *s=&st.svc[k];
+        int sel=(int)k==svcSel;
+        u32 base=sel?ACTIVE:(k&1?0xfbfcfe:0xf2f5f9);
+        box(230,y,610,SVC_H-2,0,base);
+        if(sel)box(230,y+4,3,20,1,BLUE);
+        const char *nm=s->name[0]?s->name:s->id;
+        label(238,y+5,nm,INK,0);
+        const char *host="-";
+        if(s->kind==SVC_PROCESS)
+            host=s->slot==SVC_SLOT?"服务主机: 网络服务":s->slot<APP_FIRST?process_name(s->slot):"-";
+        label(430,y+5,host,DIM,0);
+        label(590,y+5,s->kind==SVC_DRIVER?"驱动":"服务进程",INK,0);
+        label(690,y+5,s->running?"运行中":"已停止",s->running?INK:DIM,0);
+        if(s->critical)label(780,y+5,"是",INK,0);
+        y+=SVC_H;
+    }
+    if(!st.svcCount)label(238,120,"没有可显示的服务",DIM,1);
+}
 void app(void){
     target(surface,TW,TH);
     view=0;
@@ -272,6 +332,7 @@ void app(void){
         call(APPINFO,(u32)&apps);
         if(confirm && (!st.proc[selected].alive || confirm!=st.proc[selected].instance))confirm=0;
         if(selected>=0 && !st.proc[selected].alive)selected=-1;
+        if(svcSel>=(int)st.svcCount)svcSel=-1;
         unsigned e;
         while((e=call(EVENT,0))){
             if(!confirm && !view && (e&WHEEL)){scroll+=(e&WHEEL_UP)?-1:1;continue;}
@@ -286,11 +347,21 @@ void app(void){
                 continue;
             }
             if(x<213){
-                if(hit(x,y,10,6,191,84))view=(y-6)/42;
-                else if(view && hit(x,y,12,109,189,310))metric=(y-109)/62;
+                if(hit(x,y,10,6,191,126))view=(y-6)/42;
+                else if(view==1 && hit(x,y,12,149,189,310))metric=(y-149)/62;
                 continue;
             }
             if(y<54){
+                if(view==2 && svcSel>=0 && svcSel<(int)st.svcCount && hit(x,y,684,10,124,36)){
+                    ServiceInfo *s=&st.svc[svcSel];
+                    unsigned slot=s->slot;
+                    if(s->kind==SVC_PROCESS && slot<TASK_SLOTS){
+                        if(s->running)call(CONTROL,ACTION(slot,STOP)|(st.proc[slot].instance<<16));
+                        else call(CONTROL,ACTION(slot,START));
+                        call(QUERY,(u32)&st);
+                    }
+                    continue;
+                }
                 if(selected>=0){
                     Process *p=st.proc+selected;
                     if(view==0 && p->alive && pausable() && hit(x,y,552,10,116,36))
@@ -309,6 +380,8 @@ void app(void){
                     for(int i=0;i<rowCount;i++)if(y>=rowY[i] && y<rowY[i]+ROW_H)hitId=rows[i];
                     selected=hitId;
                 }
+            }else if(view==2){
+                if(y>=SVC_TOP){svcSel=svc_at_y(y);}
             }
             call(QUERY,(u32)&st);
         }
@@ -323,11 +396,12 @@ void app(void){
             int a=x&&y?coverage(x-1,y-1,14):0;
             dot(213+x,y,mix(edge,WHITE,a));
         }
-        const char *tabs[]={"进程","性能"};
-        for(int i=0;i<2;i++){
+        const char *tabs[]={"进程","性能","服务"};
+        for(int i=0;i<3;i++){
             int y=8+i*42;
             if(i==view){box(10,y,191,38,5,0xdfe7f0);box(10,y+9,3,20,1,BLUE);}
-            if(i)icon(25,y+9,1,20);
+            if(i==1)icon(25,y+9,1,20);
+            else if(i==2)lib_icon(25,y+9,IL_SERVICES,20,INK);
             else lib_icon(25,y+9,IL_INFO,20,INK);
             label(58,y+8,tabs[i],INK,0);
         }
@@ -338,7 +412,11 @@ void app(void){
             if(p->alive)button(684,10,124,36,"结束任务",0xfdeced,0xc0374a);
             else button(684,10,124,36,"启动进程",BLUE,WHITE);
         }
-        if(!view)processes();else performance();
+        if(view==2 && svcSel>=0 && svcSel<(int)st.svcCount && st.svc[svcSel].kind==SVC_PROCESS){
+            if(st.svc[svcSel].running)button(684,10,124,36,"停止服务",0xfdeced,0xc0374a);
+            else button(684,10,124,36,"启动服务",BLUE,WHITE);
+        }
+        if(view==0)processes();else if(view==1)performance();else services();
         call(COMMIT,(u32)surface);call(WAIT,0);
     }
 }

@@ -9,7 +9,7 @@ let partStart=0;
 const flag=args.findIndex(a=>a.startsWith('--mbr='));
 if(flag>=0){partStart=Number(args[flag].slice(6));args.splice(flag,1);}
 const files=args.map(s=>{const i=s.indexOf('=');if(i<0)throw Error('bad mapping '+s);return {src:s.slice(0,i),dest:s.slice(i+1)};});
-const SECTOR=512,INODES=256,INODE_BLOCKS=26,INODE_SIZE=48,TYPE_FILE=1,TYPE_DIR=2;
+const SECTOR=512,INODES=512,INODE_BLOCKS=52,INODE_SIZE=48,TYPE_FILE=1,TYPE_DIR=2;
 const blocks=sizeMB*2048;
 const totalSec=partStart+blocks;
 const bitmapBlocks=Math.ceil(blocks/(SECTOR*8));

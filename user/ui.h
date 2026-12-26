@@ -94,6 +94,16 @@ static int label(int x,int y,const char *s,u32 color,int size){
     }
     return x;
 }
+// Advance width of label() without drawing, for centring text accurately.
+static int label_w(const char *s,int size){
+    const int sizes[]={14,16,22,30};
+    int count=*(const int*)font,w=sizes[size]+4,h=w+4;
+    const u8 *start=font+4+count*2;
+    for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
+    int x=0;
+    while(*s){const u8 *p=start+glyph(&s)*(1+w*h/2);x+=*p;}
+    return x;
+}
 static int number(int x,int y,u32 v,const char *unit,u32 color,int size){
     char buf[12];int n=11;buf[n]=0;
     do{buf[--n]='0'+v%10;v/=10;}while(v);
@@ -124,8 +134,8 @@ extern const u32 icons[];
 static void icon(int x,int y,int id,int w){
     const int sizes[]={48,36,24,20};
     int off=0;
-    for(int i=0;i<4 && sizes[i]!=w;i++)off+=21*sizes[i]*sizes[i];
-    if(off>=21*(2304+1296+576+400) || id<0 || id>=21)return;
+    for(int i=0;i<4 && sizes[i]!=w;i++)off+=22*sizes[i]*sizes[i];
+    if(off>=22*(2304+1296+576+400) || id<0 || id>=22)return;
     const u32 *s=icons+off+id*w*w;
     for(int j=0;j<w;j++)for(int i=0;i<w;i++){
         u32 p=*s++;if(p>>24)blend(x+i,y+j,p&0xffffff,(p>>24)+1);

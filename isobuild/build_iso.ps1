@@ -35,7 +35,7 @@ if ($boot.Length -ne 2048 -or $boot[510] -ne 0x55 -or $boot[511] -ne 0xAA) { thr
 $kernel  = [IO.File]::ReadAllBytes((Join-Path $build 'kernel.bin'))
 $payload = [IO.File]::ReadAllBytes((Join-Path $build 'vol.img'))
 if ($kernel.Length -gt ($PayloadOffset - 2048)) { throw "kernel too large: $($kernel.Length)" }
-if ($payload.Length -gt 30MB) { throw 'payload exceeds the 30 MiB ISO window' }
+if ($payload.Length -gt 64MB) { throw 'payload exceeds the 64 MiB ISO window' }
 $imgSize = $PayloadOffset + $payload.Length
 if ($imgSize % 2048) { throw 'BOOT.IMG must be a multiple of 2048' }
 $totalBlocks = [int]($imgSize / 2048)

@@ -9,17 +9,18 @@ enum { WIDTH=1152, HEIGHT=720, BASE=0x4000000, SIZE=0x400000,
        TW=844, TH=464, ATLAS=PAD+SIZE, FW=842,FH=462, NW=524, NH=362,
        SW=720, SH=464, SETBUF=TM+0x200000, CW=680, CH=464, TOOLSBUF=PAD+0x100000,
                        VW=700, VH=440, VIEWBUF=ATLAS+0x180000,
-       SHOT1=0x6000000, SHOT2=0x6400000, TERMBUF=0x5800000 };
+       SHOT1=0x6000000, SHOT2=0x6400000, UNDERLAY=0x7400000, TERMBUF=0x5800000 };
 enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIST,STORE,LAUNCH,REQUEST,RECOVER,SETMODE,CLOCK,POWEROP,
        FSSTAT,FSTABLE,FSREAD,FSWRITE,FSMKDIR,FSDELETE,FSRENAME,STYLE,DECIDE,
        REGISTER,REGQUERY,OPENFILE,GETOPEN,REGSET,WINMOVE,WHEELDELTA,LOADERACK,
          TERMSUBMIT,TERMGET,TERMPUT,TERMREAD,TERMDONE,
                    PKGLIST,PKGREAD,PKGINSPECT,PKGINSTALL,PKGUNINSTALL,PKGPERMS,
-                                                                               MSGBOX,MSGNEXT,MSGACK,SPAWN,CREATEWINDOW,APPINFO_V1,TEMP_CREATE,QUERY,APPINFO,POST_EVENT,DRAW3D,
+                                                                               DIALOG,MSGNEXT,MSGACK,SPAWN,CREATEWINDOW,APPINFO_V1,TEMP_CREATE,QUERY,APPINFO,POST_EVENT,DRAW3D,
                    FILEDLGOPEN,FILEDLGREQ,FILEDLGREPLY,FILEDLGRESULT,
                    NETINFO,NETTX,NETRX,NETREQ,NETPOLL,NETREPLY,NETSETTIME,PRIVSET,PRIVQUERY,
                    AUTH,WHOAMI,USERS,USERADD,USERDEL,PASSWD,
-                   FSATTR,FSCHMOD,FSTAKEOVER };
+                   FSATTR,FSCHMOD,FSTAKEOVER,
+                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
 // 内核邮箱请求一次会话：
@@ -37,7 +38,7 @@ typedef struct {
     int state;              // 见 FILEDLG_* 常量
     char path[64];          // 结果路径（"D:/dir/name"）
 } FileDlg;
-// MSGBOX copies an asynchronous request. Only Dwm can fetch/acknowledge it.
+// DIALOG copies an asynchronous request. Only Dwm can fetch/acknowledge it.
 enum { MSG_INFO, MSG_ERROR };
 typedef struct { unsigned kind; char title[64],text[256]; } MessageBox;
 typedef struct { unsigned seq,owner; MessageBox box; } MessageEvent;
@@ -53,7 +54,7 @@ typedef struct { unsigned seq,owner; MessageBox box; } MessageEvent;
 #define PKG_FILE_MAX (512*1024)
 // Layout constants. Installed packages live in /Apps/<id> on the system
 // volume, their private data in /Data/<id>. Package processes own a fixed
-// task slot (12, 13); the store app Package.exe owns slot 11. A package
+// task slot (12, 13); the store app Package.stx owns slot 11. A package
 // draws at PKGSURF, which is the upper 2 MiB of its own task slab; the
 // compositor reads those pages through PACKBUF / PKGBUF0 / PKGBUF1.
 #define PKG_MAX 2
@@ -95,6 +96,24 @@ typedef struct { unsigned w,h,icon; char title[40]; } WindowSpec;
 typedef struct { unsigned instance; char name[28]; WindowSpec window; } AppInfo;
 typedef struct { AppInfo slot[TASK_SLOTS]; } AppList;
 typedef struct { unsigned vol,inode; } SpawnReq;
+typedef struct { SpawnReq file; char args[160]; } SpawnArgs;
+typedef struct { char text[512]; } ConsoleChunk;
+static inline int home_path(const char *p){
+    return p[0]=='/' && p[1]=='h' && p[2]=='o' && p[3]=='m' && p[4]=='e' && (!p[5] || p[5]=='/');
+}
+#define IDE_SLOTS 4
+#define DISK_MAX 16
+typedef struct { unsigned slot,mib,mounted; char model[44]; } DiskEntry;
+typedef struct { unsigned count; DiskEntry entries[DISK_MAX]; } DiskList;
+static inline const char *volume_prefix(int v){
+    return v==1?"/home":v==2?"/disk2":v==3?"/disk3":"";
+}
+static inline int data_slot(const char *p){
+    if(home_path(p))return 1;
+    if(p[0]=='/' && p[1]=='d' && p[2]=='i' && p[3]=='s' && p[4]=='k'
+       && (p[5]=='2'||p[5]=='3') && (!p[6]||p[6]=='/'))return p[5]-'0';
+    return 0;
+}
 #define PKGW 640
 #define PKGH 420
 // 文件浏览对话框：由文件管理器在独立进程中开一个窗口绘制（不占用它自己的
@@ -236,8 +255,8 @@ typedef struct {
     unsigned loadErrPid,loadErrSeq,loadErrCode;
     char loadErrPath[64];
     unsigned displayMiB,triangles3d,frames3d,has3d;
-    char cpuModel[49],gpuModel[65],diskModel[41],driverVersion[20],gpuBus[24];
-    unsigned diskCapacityKB,hostSample,hostGpuPct,hostVramMiB,hostUsedMiB,hostTemp;
+    char cpuModel[49],gpuModel[65],diskModel[41],renderBus[20],gpuBus[24];
+    unsigned diskCapacityKB,drawActive,copyActive,reservedGpu[3];
     // Appended service registry and privilege labels (new clients only).
     unsigned priv[TASK_SLOTS];
     unsigned svcCount;
@@ -344,14 +363,14 @@ static inline int net_call(NetReq *out,unsigned op,unsigned ip){
 static inline unsigned priv_query(void){return call(PRIVQUERY,0);}
 static inline int priv_set(unsigned pid,unsigned level){return (int)call(PRIVSET,(level<<16)|pid);}
 // Returns 0 when accepted, -1 for invalid input, -2 if the queue is full.
-static inline int msgbox(const char *title,const char *text,unsigned kind){
+static inline int dialog(const char *title,const char *text,unsigned kind){
     MessageBox m={0};
     if(!title || !text)return -1;
     m.kind=kind;
     unsigned i=0;
     for(;title[i];i++){if(i>=sizeof m.title-1)return -1;m.title[i]=title[i];}
     for(i=0;text[i];i++){if(i>=sizeof m.text-1)return -1;m.text[i]=text[i];}
-    return (int)call(MSGBOX,(u32)&m);
+    return (int)call(DIALOG,(u32)&m);
 }
 #endif
 

@@ -48,7 +48,6 @@ static int file_dialog_main(void);
 static struct { char ext[8]; unsigned app; unsigned chosen; } assoc[16];
 static int assocCount;
 // Ownership / permissions: cached session identity and the Properties dialog.
-static Stats gst;
 static unsigned myUid,myRole;
 static int propOpen,propMsg,propErr;
 static FsReq preq;
@@ -83,9 +82,9 @@ static void copyb(void *d,const void *s,unsigned n){
 }
 // Icon id of a module file, matching the icons used on the desktop dock and task list.
 static int app_icon(const char *name){
-    static const char *mods[]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe","Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe","Terminal.exe"};
-    static const int ids[]={0,1,2,3,6,8,9,5,3,10};
-    for(int i=0;i<10;i++)if(!compare(name,mods[i]))return ids[i];
+    static const char *mods[]={"Prism.stx","Pulse.stx","Memo.stx","Atlas.stx","Beacon.stx","Settings.stx","Tools.stx","Viewer.stx","Desktop.stx","Terminal.stx","Browser.stx"};
+    static const int ids[]={0,1,2,3,6,8,9,5,3,10,21};
+    for(int i=0;i<11;i++)if(!compare(name,mods[i]))return ids[i];
     return 5;
 }
 static int ends(const char *s,const char *t){
@@ -197,7 +196,7 @@ static void edit_file(int i){
     newKind=0;editInode=(int)e->inode;editParent=cur;
     copyb(editName,e->name,28);editName[27]=0;
     req.vol=vol;req.inode=e->inode;req.size=0;req.result=0;
-    if(call(FSREAD,(u32)&req) || req.result<0){msgbox(editName,"找不到文件或无法读取文件。",MSG_ERROR);return;}
+    if(call(FSREAD,(u32)&req) || req.result<0){dialog(editName,"找不到文件或无法读取文件。",MSG_ERROR);return;}
     editSize=req.result;
     if(editSize>3999)editSize=3999;
     copyb(editText,req.data,editSize);editText[editSize]=0;
@@ -233,7 +232,7 @@ static void open_item(int i){
     if(i<0 || i>=count)return;
     FsEntry *e=&list[i];
     if(e->type==FS_DIR){navigate(vol,(int)e->inode,1);return;}
-    if(ends(e->name,".exe")){
+    if((ends(e->name,".stx") || ends(e->name,".elf") || ends(e->name,".exe"))){
         spawn_file(vol,e->inode);
         return;
     }
@@ -449,7 +448,7 @@ static void toolbar(void){
         if(!atHome){
             lib_icon(x+10,16,IL_ANGLE_RIGHT,20,DIM);
             int tx=x+10+20+4;
-            x=label(tx,15,vol?"个人 (D:)":"系统 (C:)",DIM,0);
+            x=label(tx,15,vol?"个人 /home":"系统 /",DIM,0);
             seg_add("/",tx,x);
             int p=0;
             char acc[64];int an=0;
@@ -484,7 +483,7 @@ static void toolbar(void){
     box(177,106,1,FH-124,0,LINE);
     const int ys[]={111,158,201,291,334};
     const int icons[]={12,7,7,3,6};
-    const char *titles[]={"此电脑","系统 (C:)","个人 (D:)","应用","驱动"};
+    const char *titles[]={"此电脑","系统 /","个人 /home","应用","驱动"};
     box(20,248,136,1,0,LINE);
     label(25,256,"快速访问",DIM,0);
     for(int j=0;j<5;j++){
@@ -503,7 +502,7 @@ static void home(void){
     for(int j=0;j<2;j++){
         int x=201+310*j;Volume *d=&vols[j];
         icon(x+8,190,7,48);
-        label(x+68,177,j?"个人 (D:)":"系统 (C:)",INK,1);
+        label(x+68,177,j?"个人 /home":"系统 /",INK,1);
         unsigned total=d->dataSectors,free=d->freeSectors;
         if(d->mounted)box(x+69,205,196,10,1,0xe5e5e5);
         if(d->mounted && total){
@@ -865,13 +864,14 @@ static void paint(void){
         if(e->flags&IF_PROTECTED)lib_icon(714,y+10,IL_LOCK,20,0x9a6700);
         const char *type=e->type==FS_DIR?"文件夹":"文本文档";
         if(vol==0 && !compare(path,"/System/Drivers"))type="设备驱动";
-        else if(vol==0 && !compare(path,"/System/Apps"))type="应用程序";
+        else if(ends(e->name,".elf"))type="Linux ELF";
+        else if(ends(e->name,".stx"))type="应用程序";
         label(475,y+8,type,DIM,0);
         if(e->type!=FS_DIR){
             if(e->size<1024)number_text(618,y+8,e->size," B",DIM);
             else number_text(618,y+8,(e->size+1023)/1024," KiB",DIM);
         }
-        int launchable=e->type!=FS_DIR && ends(e->name,".exe");
+        int launchable=e->type!=FS_DIR && (ends(e->name,".stx") || ends(e->name,".elf") || ends(e->name,".exe"));
         if(i==selected)label(754,y+8,launchable?"启动":e->type==FS_DIR?"打开":"打开方式",BLUE,0);
         else lib_icon(788,y+9,IL_ANGLE_RIGHT,20,DIM);
     }
@@ -950,9 +950,11 @@ static void commit_path(void){
     const char *p=pathText;
     int v=vol;
     while(*p==' ')p++;
-    if((*p=='C'||*p=='c') && p[1]==':'){v=0;p+=2;}
+    if(home_path(p)){v=1;p+=5;}
+    else if(*p=='/')v=0;
+    else if((*p=='C'||*p=='c') && p[1]==':'){v=0;p+=2;}
     else if((*p=='D'||*p=='d') && p[1]==':'){v=1;p+=2;}
-    char norm[64];int n=0;
+    char norm[65];int n=0;
     while(*p && n<63){
         char c=*p++;
         if(c=='\\')c='/';
@@ -968,7 +970,7 @@ static void commit_path(void){
     while(n>1 && norm[n-1]=='/')norm[--n]=0;
     if(!vols[v].mounted){error=8;return;}
     int inode;
-    if(resolve(v,norm,&inode)<0){msgbox("文件管理器","找不到该路径。请检查文件夹名称。",MSG_ERROR);return;}
+    if(resolve(v,norm,&inode)<0){dialog("文件管理器","找不到该路径。请检查文件夹名称。",MSG_ERROR);return;}
     navigate(v,inode,1);
 }
 static void click(int x,int y){
@@ -1042,11 +1044,11 @@ static void click(int x,int y){
                 }
             }
             int n=0;
-            if(atHome){pathText[n++]='C';pathText[n++]=':';pathText[n++]='/';}
+            if(atHome){pathText[n++]='/';}
             else{
-                pathText[n++]=vol?'D':'C';pathText[n++]=':';
+                if(vol){copyb(pathText,"/home",5);n=5;}
                 for(int i=0;path[i] && n<63;i++)pathText[n++]=path[i];
-                if(n==2)pathText[n++]='/';
+                if(!n)pathText[n++]='/';
             }
             pathText[n]=0;
             pathEdit=1;selected=-1;confirm=0;
@@ -1206,9 +1208,9 @@ static void file_dialog_reply(const char *path){
 static int dialog_pick(char *out,int max){
     if(selected<0 || selected>=count || list[selected].type==FS_DIR)return -1;
     int n=0;
-    out[n++]=vol?'D':'C';out[n++]=':';
+    if(vol)for(int j=0;j<5;j++)out[n++]="/home"[j];
     for(int i=0;path[i] && n<max-30;i++)out[n++]=path[i];
-    if(n==2 || out[n-1]!='/')out[n++]='/';
+    if(!n || out[n-1]!='/')out[n++]='/';
     for(int i=0;list[selected].name[i] && n<max-1;i++)out[n++]=list[selected].name[i];
     out[n]=0;
     return 0;
@@ -1266,8 +1268,7 @@ void app(void){
     for(;;){
         unsigned e;while((e=call(EVENT,0)))key(e);
         if(dlOpen)dl_step();
-if(error && !msgbox("文件管理器",errors[error],MSG_ERROR))error=0;
-        call(QUERY,(u32)&gst);refresh_me();
+        if(error && !dialog("文件管理器",errors[error],MSG_ERROR))error=0;
         paint();call(COMMIT,(u32)surface);
         if(!dlOpen)call(WAIT,0);
     }

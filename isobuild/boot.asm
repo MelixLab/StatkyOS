@@ -268,13 +268,13 @@ e820_collect:
     je .len_ok
     mov ecx, 0xffffffff
 .len_ok:
-    cmp ecx, 0x2800000
+    cmp ecx, 0x4400000
     jb .next
     add eax, ecx
     jnc .noov
     mov eax, 0xffffffff
 .noov:
-    sub eax, 0x1800000
+    sub eax, 0x4000000
     and eax, 0xffe00000
     cmp eax, 0x4800000
     jbe .next

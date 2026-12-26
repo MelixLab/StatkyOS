@@ -25,6 +25,11 @@ static int seq(const char *a,const char *b){
     while(*a && *a==*b){a++;b++;}
     return *a-*b;
 }
+// True when s begins with the record keyword prefix (e.g. "MANIFEST ").
+static int has(const char *s,const char *prefix){
+    while(*prefix){if(*s++!=*prefix++)return 0;}
+    return 1;
+}
 static void cpy(char *d,const char *s,int max){
     int i=0;while(s[i] && i<max-1){d[i]=s[i];i++;}d[i]=0;
 }
@@ -281,6 +286,7 @@ int pkg_list(int idx,PkgReq *out){
 // volume and advances *path past the prefix.
 static int path_vol(const char **path){
     const char *p=*path;
+    int slot=data_slot(p);if(slot){*path=p+(slot==1?5:6);return slot;}
     if((p[0]=='C'||p[0]=='c'||p[0]=='D'||p[0]=='d') && p[1]==':'){
         int v=(p[0]=='D'||p[0]=='d')?1:0;
         p+=2;
@@ -294,7 +300,7 @@ static int read_line(int vol,u32 inode,u32 *off,char *line,int max){
     int n=0;
     while(n<max-1){
         char c;
-        if(fs_read_at(vol,inode,*off,(u8*)&c,1)<1)return -1;
+        if(fs_read_at(vol,inode,*off,(u8*)&c,1)<0)return -1;
         (*off)++;
         if(c=='\n'){line[n]=0;return n;}
         line[n++]=c;
@@ -334,39 +340,43 @@ static int store_file_vol(int srcVol,int dir,u32 src,u32 srcOff,int len,const ch
 // Returns 0 or a pkg_error; *payloadOff is the byte offset of the first FILE body.
 static int pkg_read_header_vol(int srcVol,const char *path,u32 *src,int *total,char *manifest,
                            char names[][28],int *lens,int *count,u32 *payloadOff){
-    if(fs_lookup(srcVol,path,src)<0)return -1;
+    if(fs_lookup(srcVol,path,src)<0){logline("h:lookup");return -1;}
     *total=(int)fs_size(srcVol,*src);
-    if(*total<16 || *total>4*1024*1024)return -1;
+    if(*total<16 || *total>4*1024*1024){logline("h:size");return -1;}
     char magic[8];
-    if(fs_read_at(srcVol,*src,0,(u8*)magic,8)<0)return -1;
-    for(int i=0;i<8;i++)if(magic[i]!="STATPKG1"[i])return -1;
+    if(fs_read_at(srcVol,*src,0,(u8*)magic,8)<0){logline("h:magicread");return -1;}
+    for(int i=0;i<8;i++)if(magic[i]!="STATPKG1"[i]){logline("h:magic");return -1;}
     u32 off=8;
     char line[128];
     int mlen=-1;
     *count=0;
+    // Records appear in order: MANIFEST once, then zero or more FILE, then END.
     for(;;){
-        if(read_line(srcVol,*src,&off,line,sizeof line)<0)return -1;
+        if(read_line(srcVol,*src,&off,line,sizeof line)<0){logline("h:line");return -1;}
+        logline(line);
         if(!seq(line,"END"))break;
-        if(!seq(line,"MANIFEST"))return -1;
-        int len=read_num(line+8,0);
-        if(len<=0 || len>PKG_MANIFEST_MAX-1)return -1;
-        if((int)off+len>*total)return -1;
-        if(fs_read_at(srcVol,*src,off,(u8*)manifest,(u32)len)<0)return -1;
-        off+=(u32)len;
-        manifest[len]=0;
-        mlen=len;
-    }
-    if(mlen<0)return -2;
-    for(;;){
-        if(read_line(srcVol,*src,&off,line,sizeof line)<0)return -1;
-        if(!seq(line,"END"))break;
-        if(seq(line,"FILE ")!=0)return -1;
+        if(has(line,"MANIFEST ")){
+            if(mlen>=0)return -1;
+            int len=read_num(line+8,0);
+            if(len<=0 || len>PKG_MANIFEST_MAX-1)return -1;
+            if((int)off+len>*total)return -1;
+            if(fs_read_at(srcVol,*src,off,(u8*)manifest,(u32)len)<0)return -1;
+            off+=(u32)len;
+            manifest[len]=0;
+            mlen=len;
+            continue;
+        }
+        if(!has(line,"FILE "))return -1;
+        if(mlen<0)return -2;
         const char *nm=line+5;
         const char *sp=nm;
         while(*sp && *sp!=' ')sp++;
         int nl=(int)(sp-nm);
         if(nl<=0 || nl>27)return -2;
-        if(!fname_ok(nm))return -9;
+        char clean[28];
+        for(int i=0;i<nl;i++)clean[i]=nm[i];
+        clean[nl]=0;
+        if(!fname_ok(clean))return -9;
         int len=read_num(sp,0);
         if(len<=0 || len>PKG_FILE_MAX)return -6;
         if((int)off+len>*total)return -1;
@@ -377,6 +387,7 @@ static int pkg_read_header_vol(int srcVol,const char *path,u32 *src,int *total,c
         lens[*count]=len;
         (*count)++;
     }
+    if(mlen<0)return -2;
     if(*count==0)return -11;
     *payloadOff=off;
     return 0;
@@ -387,7 +398,7 @@ static int split_vol(const char *path,int *vol,char *rest,int restLen){
     const char *p=path;int v=path_vol(&p);
     const char *q=path;
     int hasDrive=(q[1]==':' && (q[0]=='C'||q[0]=='c'||q[0]=='D'||q[0]=='d'));
-    if(hasDrive)*vol=v;
+    if(hasDrive || data_slot(q))*vol=v;
     int n=0;
     while(*p && n<restLen-1)rest[n++]=*p++;
     rest[n]=0;

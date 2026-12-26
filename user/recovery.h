@@ -28,16 +28,15 @@ static void dialog_line(int x,int y,const char **text,int limit,int last,u32 col
 }
 static void system_dialog(int x,int y,const char *title,const char *text,
                           const char *hint,unsigned kind,int mode){
-    box(x-1,y-1,REC_W+2,REC_H+2,10,0xb9c3d2);
-    box(x,y,REC_W,REC_H,9,WHITE);
-    box(x,y,REC_W,44,9,0xf3f6fb);
-    box(x,y+29,REC_W,15,0,0xf3f6fb);
-    box(x,y+44,REC_W,1,0,LINE);
-    dialog_line(x+18,y+11,&title,REC_W-72,1,INK);
+    u32 accent=kind==MSG_ERROR?0xc94536:BLUE;
+    box(x-1,y-1,REC_W+2,REC_H+2,17,0xc4ced9);
+    box(x,y,REC_W,REC_H,16,WHITE);
+    box(x+22,y+21,5,17,2,accent);
+    dialog_line(x+38,y+18,&title,REC_W-96,1,INK);
     if(mode!=DIALOG_REQUIRED)for(int k=-5;k<=5;k++){
         dot(x+REC_W-23+k,y+22+k,INK);dot(x+REC_W-23+k,y+22-k,INK);
     }
-    box(x+25,y+73,42,42,21,kind==MSG_ERROR?0xd93025:BLUE);
+    box(x+25,y+73,42,42,13,accent);
     if(kind==MSG_ERROR){
         // Exactly two uniform, antialiased strokes.
         nav_line(x+36,y+84,16,16,144,144,WHITE,11);
@@ -55,13 +54,13 @@ static void system_dialog(int x,int y,const char *title,const char *text,
         while(*p && lines<4){dialog_line(0,-1,&p,REC_W-103,0,INK);lines++;}
         for(int j=0;j<lines;j++)dialog_line(x+85,y+83-(lines-1)*10+21*j,&text,REC_W-103,j==3,INK);
     }
-    box(x+1,y+REC_H-66,REC_W-2,1,0,0xe5e8ee);
+
     if(mode==DIALOG_CHOICE){
-        box(x+REC_W-226,y+REC_H-50,96,34,5,LINE);
-        box(x+REC_W-225,y+REC_H-49,94,32,4,WHITE);
+        box(x+REC_W-226,y+REC_H-50,96,34,12,LINE);
+        box(x+REC_W-225,y+REC_H-49,94,32,11,WHITE);
         label(x+REC_W-192,y+REC_H-44,"关闭",INK,0);
     }
-    box(x+REC_W-120,y+REC_H-50,96,34,5,BLUE);
+    box(x+REC_W-120,y+REC_H-50,96,34,12,BLUE);
     label(x+REC_W-86,y+REC_H-44,"确定",WHITE,0);
 }
 static void recovery_box(int x,int y,const char *name,int failed,int allowClose){
