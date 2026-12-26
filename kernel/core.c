@@ -496,7 +496,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             pkgPath[n]=0;
             path=pkgPath;
         }
-        if(i<APP_FIRST || i==SVC_SLOT){
+        if(i<APP_FIRST || i==SVC_SLOT || i==BROWSER_SLOT){
             const char *name=path;
             for(unsigned j=0;path[j];j++)if(path[j]=='/')name=path+j+1;
             message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
@@ -703,6 +703,9 @@ static int syscall(Task *p,unsigned op,u32 a){
         case CREATEWINDOW:case DIALOG:case CLOCK:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
         case FSTABLE:case FSATTR:break;
+        case GETOPEN:
+            if(current!=BROWSER_SLOT)return -1;
+            break;
         case TEMP_CREATE:case FSREAD:case FSWRITE:case FSDELETE:{
             // The WebDeck Browser host is an ordinary user app with a FILES
             // grant, so its FSREAD uses the real filesystem instead of the
@@ -1093,9 +1096,10 @@ static int syscall(Task *p,unsigned op,u32 a){
         // Launching asks the compositor to open a window. A package process may
         // only launch itself or the package manager.
         if(!(caps&FILES))break;
-        if(a<1 || a>=APP_FIRST || a==4 || a==8 || a==9)break;
+        if((a<1 || a>=APP_FIRST) && a!=BROWSER_SLOT)break;
+        if(a==4 || a==8 || a==9)break;
         if(current>=PKG_SLOT0 && a!=current && a!=PACK_SLOT)break;
-        if(a>=PKG_SLOT0 && !pkg_id(a-PKG_SLOT0)[0])break;
+        if(a>=PKG_SLOT0 && a!=BROWSER_SLOT && !pkg_id(a-PKG_SLOT0)[0])break;
         request=a;return 0;
         break;
     }
@@ -1276,7 +1280,7 @@ if(current==9)break;
         RegReq *r=(RegReq*)a;
         char ext[8];ext[0]=0;copyreg_ext(ext,r->ext);
         unsigned app=r->app;
-        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7 || app==10) && effective_role()>=ROLE_USER){
+        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7 || app==10 || app==BROWSER_SLOT) && effective_role()>=ROLE_USER){
             regset(ext,app);r->result=0;
         }else r->result=-1;
         return 0;
@@ -1294,10 +1298,11 @@ if(current==9)break;
         // A file manager hands a document to the application the user chose.
         if(!(caps&FILES) || !valid(a,sizeof(OpenReq),0))break;
         OpenReq *o=(OpenReq*)a;
-        if(o->vol>=IDE_SLOTS || o->app<1 || o->app>=APP_FIRST || o->app==4 || o->app==8 || o->app==9)break;
+        if(o->vol>=IDE_SLOTS || o->app<1 || (o->app>=APP_FIRST && o->app!=BROWSER_SLOT) || o->app==4 || o->app==8 || o->app==9)break;
         openPending.valid=1;openPending.vol=o->vol;openPending.inode=o->inode;openPending.app=o->app;
         for(int i=0;i<27 && o->name[i];i++)openPending.name[i]=o->name[i];
         openPending.name[27]=0;
+        if(o->app<COUNT && tasks[o->app].alive)tasks[o->app].sleeping=0;
         o->result=0;
         return 0;
     }
@@ -1702,7 +1707,11 @@ tables();acct_init();devices_init();svc_init();
     registry[2].app=10;regChosen[2]=1; // .sh 脚本由终端直接运行
     registry[3].ext[0]='.';registry[3].ext[1]='p';registry[3].ext[2]='k';registry[3].ext[3]='g';registry[3].ext[4]=0;
     registry[3].app=PACK_SLOT;regChosen[3]=1; // .pkg 由包管理中心安装
-    regCount=4;
+    registry[4].ext[0]='.';registry[4].ext[1]='h';registry[4].ext[2]='t';registry[4].ext[3]='m';registry[4].ext[4]='l';registry[4].ext[5]=0;
+    registry[4].app=BROWSER_SLOT;regChosen[4]=1; // .html 由 StatkyOS WebDeck 打开
+    registry[5].ext[0]='.';registry[5].ext[1]='h';registry[5].ext[2]='t';registry[5].ext[3]='m';registry[5].ext[4]=0;
+    registry[5].app=BROWSER_SLOT;regChosen[5]=1; // .htm 由 StatkyOS WebDeck 打开
+    regCount=6;
     period=clock_now();
     Frame *f=activate(0);
     paging=1;

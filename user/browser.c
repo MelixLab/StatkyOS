@@ -17,6 +17,9 @@ typedef struct {
     char hist[HIST_MAX][180];
     int histN,histPos,scroll;
     unsigned bornAt,animAt;
+    int hasOpen;
+    unsigned openVol,openInode;
+    char openName[28];
     WdPage page;
 } Tab;
 static Tab tabs[MAX_TABS];
@@ -243,6 +246,13 @@ static int resolve_node(int vol,const char *path,int *inode){
     *inode=node;return 0;
 }
 static char local_html[4000];
+static int show_local_html(Tab *t,const char *name){
+    wd_reset(&t->page,"本地页面");
+    wd_render_html(&t->page,local_html);
+    if(t->page.title[0])wd_page_title(t,t->page.title);
+    else scpy(t->page.title,64,name);
+    return 0;
+}
 static int load_local_file(Tab *t,const char *url){
     const char *p=url+8; // after "file:///"
     int vol=0;
@@ -257,14 +267,16 @@ static int load_local_file(Tab *t,const char *url){
     int n=fr.result;if(n>3998)n=3998;
     for(int i=0;i<n;i++)local_html[i]=fr.data[i];
     local_html[n]=0;
-    wd_reset(&t->page,"本地页面");
-    wd_render_html(&t->page,local_html);
-    if(t->page.title[0])wd_page_title(t,t->page.title);
-    else{
-        const char *name=p;for(const char *q=p;*q;q++)if(*q=='/')name=q+1;
-        scpy(t->page.title,64,name);
-    }
-    return 0;
+    const char *name=p;for(const char *q=p;*q;q++)if(*q=='/')name=q+1;
+    return show_local_html(t,name);
+}
+static int load_open_file(Tab *t){
+    fr.vol=t->openVol;fr.inode=t->openInode;fr.size=0;fr.result=0;
+    if(call(FSREAD,(u32)&fr) || fr.result<0)return -1;
+    int n=fr.result;if(n>3998)n=3998;
+    for(int i=0;i<n;i++)local_html[i]=fr.data[i];
+    local_html[n]=0;
+    return show_local_html(t,t->openName);
 }
 // ---- URL handling ---------------------------------------------------------
 static void normalize(const char *in,char *out,int max){
@@ -295,6 +307,7 @@ static void start_edit(const char *seed);
 static void load_url(Tab *t,const char *raw,int push){
     char url[180];normalize(raw,url,sizeof url);
     if(!url[0])return;
+    t->hasOpen=0;
     if(sw(url,"statky://action/")){
         if(ceq(url+16,"reload")){t->scroll=0;load_inner(t);return;}
         if(ceq(url+16,"focus-address")){start_edit("");return;}
@@ -330,6 +343,14 @@ static void load_url(Tab *t,const char *raw,int push){
 }
 static void load_inner(Tab *t){
     t->animAt=st.uptime;
+    if(t->hasOpen){
+        if(load_open_file(t)==0)return;
+        build_notice(t,"无法读取本地文件",
+            "<p>文件不存在、不可读，或路径超出 4 KiB 单次读取限制。</p>"
+            "<p><a href=\"statky://home\">返回主页</a></p>");
+        scpy(t->page.title,64,"读取失败");
+        return;
+    }
     if(!t->url[0] || ceq(t->url,"statky://home")){build_home(t);return;}
     if(ceq(t->url,"statky://settings")){build_settings(t);return;}
     if(ceq(t->url,"statky://downloads")){build_downloads(t);return;}
@@ -368,11 +389,13 @@ static void tab_home(Tab *t){
 }
 static void back(Tab *t){
     if(t->histPos<=0)return;
+    t->hasOpen=0;
     t->histPos--;scpy(t->url,180,t->hist[t->histPos]);t->scroll=0;load_inner(t);
     scpy(addr,sizeof addr,t->url);addrN=slen(addr);editing=0;
 }
 static void forward(Tab *t){
     if(t->histPos+1>=t->histN)return;
+    t->hasOpen=0;
     t->histPos++;scpy(t->url,180,t->hist[t->histPos]);t->scroll=0;load_inner(t);
     scpy(addr,sizeof addr,t->url);addrN=slen(addr);editing=0;
 }
@@ -642,8 +665,31 @@ static void handle_event(unsigned e){
     key_input(e);
 }
 
+static void open_from_manager(const OpenReq *o){
+    int reuse=ceq(tabs[active].url,"statky://home") && !tabs[active].hasOpen;
+    int idx;
+    if(reuse)idx=active;
+    else if(tabN<MAX_TABS)idx=tabN++;
+    else idx=active;
+    closing=-1;
+    Tab *t=&tabs[idx];
+    memset(t,0,sizeof *t);
+    t->hasOpen=1;t->openVol=o->vol;t->openInode=o->inode;
+    scpy(t->openName,sizeof t->openName,o->name);
+    char url[180];int n=0;
+    scpy(url,sizeof url,"file:///");
+    n=slen(url);scat(url,sizeof url,&n,o->vol==1?"D:/":"C:/");
+    scat(url,sizeof url,&n,o->name);
+    scpy(t->url,180,url);
+    scpy(t->hist[0],180,url);t->histN=1;t->histPos=0;
+    scpy(addr,sizeof addr,url);addrN=slen(addr);
+    t->bornAt=st.uptime;t->animAt=st.uptime;
+    load_inner(t);
+    active=idx;editing=0;addrFresh=0;
+}
+
 void app(void){
-    if(create_window("Statky 浏览器",W,H,21))return;
+    if(create_window("StatkyOS WebDeck",W,H,21))return;
     target(surface,W,H);
     static WinStyle style={STYLE_FUSED,0xE9EFF7};
     call(STYLE,(u32)&style);
@@ -655,6 +701,9 @@ void app(void){
     editing=1;addrFresh=1;
     for(;;){
         call(QUERY,(u32)&st);
+        static OpenReq op;
+        op.result=-1;
+        if(!call(GETOPEN,(u32)&op) && op.result==0)open_from_manager(&op);
         finish_closing();
         for(unsigned e;(e=call(EVENT,0));)handle_event(e);
         paint();

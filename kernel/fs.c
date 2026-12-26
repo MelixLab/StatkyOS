@@ -126,6 +126,7 @@ int ata_identify(int vol,DiskInfo *out){
         for(i=0;sn[i] && i<20;i++)out->serial[i]=sn[i];
         out->sectors=*(volatile u32*)0x508;
         out->type=1;
+        capacity[vol]=out->sectors;
         return 1;
     }
     outb(port+6,device(vol));

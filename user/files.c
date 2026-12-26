@@ -83,7 +83,9 @@ static void copyb(void *d,const void *s,unsigned n){
     asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
 }
 // Icon id of a module file, matching the icons used on the desktop dock and task list.
+static int ends(const char *s,const char *t);
 static int app_icon(const char *name){
+    if(ends(name,".html") || ends(name,".htm"))return 21;
     static const char *mods[]={"Prism.stx","Pulse.stx","Memo.stx","Atlas.stx","Beacon.stx","Settings.stx","Tools.stx","Viewer.stx","Desktop.stx","Terminal.stx","Browser.stx"};
     static const int ids[]={0,1,2,3,6,8,9,5,3,10,21};
     for(int i=0;i<11;i++)if(!compare(name,mods[i]))return ids[i];
@@ -182,8 +184,8 @@ static void load_assoc(void){
 }
 // Friendly names shown in the open-with list instead of module file names.
 static const char *app_name(unsigned p){
-    static const char *n[]={"系统","活动监视器","便签","文件管理器","守护进程","设置","工具","文件查看器","桌面","测试","终端"};
-    return p<11?n[p]:"应用";
+    static const char *n[]={"系统","活动监视器","便签","文件管理器","守护进程","设置","工具","文件查看器","桌面","测试","终端","StatkyOS WebDeck"};
+    return p<12?n[p]:"应用";
 }
 // Extension of a file name, lowercase, including the dot.
 static void ext_of(const char *n,char *out){
@@ -213,7 +215,7 @@ static void hand_off(int i,unsigned app){
     if(call(OPENFILE,(u32)&o) || o.result!=0){error=5;return;}
     call(LAUNCH,(int)app);
 }
-static void open_with(int i){
+static void open_with(int i,int chooser){
     if(i<0 || i>=count || list[i].type==FS_DIR)return;
     load_assoc();
     char ext[8];ext_of(list[i].name,ext);
@@ -224,7 +226,7 @@ static void open_with(int i){
         if(same && ext[0]){
             owSel=k+1;
             // A remembered "always open with" choice skips the dialog.
-            if(assoc[k].chosen){hand_off(i,assoc[k].app);return;}
+            if(assoc[k].chosen && !chooser){hand_off(i,assoc[k].app);return;}
             break;
         }
     }
@@ -240,7 +242,7 @@ static void open_item(int i){
     }
     // Documents go through the open-with chooser rather than straight into
     // the built-in editor.
-    open_with(i);
+    open_with(i,0);
 }
 static void start_new(int kind){
     if(!vols[vol].mounted){error=8;return;}
@@ -862,7 +864,7 @@ static void paint(void){
         icon(211,y+7,id,24);
         label(245,y+8,e->name,INK,0);
         if(e->flags&IF_PROTECTED)lib_icon(714,y+10,IL_LOCK,20,0x9a6700);
-        const char *type=e->type==FS_DIR?"文件夹":"文本文档";
+        const char *type=e->type==FS_DIR?"文件夹":(ends(e->name,".html")||ends(e->name,".htm"))?"HTML 文档":"文本文档";
         if(vol==0 && !compare(path,"/System/Drivers"))type="设备驱动";
         else if(ends(e->name,".elf"))type="Linux ELF";
         else if(ends(e->name,".stx"))type="应用程序";
@@ -992,7 +994,7 @@ static void click(int x,int y){
                     menu=0;
                     if(selected<0 || selected>=count)return;
                     if(k==0)open_item(selected);
-                    else if(k==1){if(list[selected].type!=FS_DIR)open_with(selected);}
+                    else if(k==1){if(list[selected].type!=FS_DIR)open_with(selected,1);}
                     else if(k==2){
                         if(!entry_can_modify(&list[selected])){error=11;return;}
                         copyb(editName,list[selected].name,28);editName[27]=0;

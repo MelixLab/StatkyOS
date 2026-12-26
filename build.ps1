@@ -155,7 +155,7 @@ $mods+=,@("$PWD/linux/welcome.txt",'/Linux/welcome.txt')
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIC','-Os','-Wall','-Werror','-c','linux/libstatky.c','-o','build/libstatky.o')
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-soname','libstatky.so','--build-id=none','-o','build/libstatky.so','build/libstatky.o')
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-Os','-Wall','-Werror','-c','linux/dynmain.c','-o','build/dynmain.o')
-Invoke-Compiler clang @('--target=x86_64-linux-gnu','-nostdlib','-no-pie','-Wl,--image-base=0x400000,-build-id=none','-o','build/dynmain.elf','build/linux-start.o','build/dynmain.o','build/libstatky.so')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-nostdlib','-no-pie','--image-base=0x400000','--build-id=none','-o','build/dynmain.elf','build/linux-start.o','build/dynmain.o','build/libstatky.so')
 $mods+=,@("$PWD/build/dynmain.elf",'/Linux/bin/dynmain.elf')
 $mods+=,@("$PWD/build/libstatky.so",'/Linux/lib/libstatky.so')
 $image=$null
