@@ -171,7 +171,7 @@ static void svc_init(void){
 static struct { unsigned active,taken,owner,op,ip; } netReq;
 static unsigned netDone;
 static NetReq netReply;
-static unsigned heartbeat[COUNT],pending[COUNT];
+static unsigned heartbeat[COUNT],pending[COUNT],wakeAt[COUNT];
 static unsigned events[COUNT][64],head[COUNT],tail[COUNT],request;
 // Package processes: per-slot grant mask (copied from the store at start).
 static unsigned pkgGrant[PKG_MAX];
@@ -514,7 +514,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         }
         if(i<4 || i>=5)head[i]=tail[i]=0;
         if(i==10){termCmdBusy=0;termApiActive=0;termReplyLen=termReplyDone=0;}
-        heartbeat[i]=ticks;pending[i]=0;
+        heartbeat[i]=ticks;pending[i]=0;wakeAt[i]=0;
         {
             // Report the module's own mapped size: PE image + stack + private
             // framebuffer regions that only this process owns.
@@ -1239,7 +1239,18 @@ if(current==9)break;
         if(current==10 && ready_pos!=out_pos)return 0;
         if(!current && pointerTick!=ticks){pointerTick=ticks;return 0;}
         // An input IRQ can preempt a client between its last EVENT and WAIT.
-        p->sleeping=!(caps&CLIENT) || head[current]==tail[current];
+        if(head[current]!=tail[current]){
+            wakeAt[current]=0;
+            p->sleeping=0;
+        }else if(a && (caps&CLIENT)){
+            // Optional timeout in ticks (10 ms units) for smooth animation pacing.
+            unsigned delay=a>100?100:a;
+            wakeAt[current]=ticks+delay;
+            p->sleeping=1;
+        }else{
+            wakeAt[current]=0;
+            p->sleeping=1;
+        }
         if(current==4){heartbeat[4]=ticks;stats.late&=~(1u<<4);stats.ask&=~(1u<<4);}
         return 0;
     case WHEELDELTA:{
@@ -1638,6 +1649,10 @@ Frame *dispatch(Frame *f){
             if(f->cs&3)charge();
             if(ticks%100==0){sample();gpu_sample();}
             tasks[0].sleeping=0;
+            for(unsigned i=1;i<COUNT;i++)if(wakeAt[i] && (int)(ticks-wakeAt[i])>=0){
+                wakeAt[i]=0;
+                if(tasks[i].alive)tasks[i].sleeping=0;
+            }
             if(ticks%50==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
             if(ticks%25==0)tick_housekeeping();
         }

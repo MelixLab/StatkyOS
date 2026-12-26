@@ -652,8 +652,9 @@ static void render_desktop(void){
     for(int i=0;i<dockCount;i++){
         int x=dock_icon_x(i),id=dock[i];
         int running=id!=4 && win[id].visible;
-        if(hover==i || (running && focus==id))box(x+24-tile/2,by+5,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
-                 icon(x+24-size/2,by+26-size/2,app_icon(id),size);
+        int rise=(lift[i]*4+3)/7;
+        if(hover==i || (running && focus==id))box(x+24-tile/2,by+5-rise/2,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
+        icon(x+24-size/2,by+26-size/2-rise,app_icon(id),size);
         if(running){
             int w=focus==id?16:6;
             box(x+24-w/2,by+44,w,3,1,focus==id?BLUE:0x838c96);
@@ -662,14 +663,15 @@ static void render_desktop(void){
     int sx=dock_start_x();
     if(startOpen || start_hover(mx,my))box(sx+24-tile/2,by+5,tile,42,5,WHITE);
     icon(sx+24-size/2,by+26-size/2,0,size);
-    if(hover>=0 && lift[hover]>=6){
+    if(hover>=0 && lift[hover]>=4){
         int x=dock_icon_x(hover),id=dock[hover];
         int w=id>=PKG_SLOT0?text_w(title_of(id),14,8)+26:id==2?54:id==4?84:id==5?66:id==6?54:id==10?42:98;
         int tx=x+24-w/2;
         if(tx<6)tx=6;
         if(tx+w>sw-6)tx=sw-6-w;
-        box(tx,by-44,w,33,11,0x17233b);
-        label(tx+13,by-39,title_of(id),WHITE,0);
+        int ty=by-44+(7-lift[hover])*3;
+        box(tx,ty,w,33,11,0x17233b);
+        label(tx+13,ty+5,title_of(id),WHITE,0);
     }
 
 }

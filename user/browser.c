@@ -8,15 +8,15 @@
 
 enum { W=840,H=476,TAB_H=36,BAR_H=38,VIEW_Y=74,VIEW_BOT=H,VIEW_H=VIEW_BOT-VIEW_Y };
 enum { SV_ACCENT=0x0067C0,SV_TEXT=0x1B1B1B,SV_SUB=0x5C5C5C,SV_LINE=0xDFE5EE,SV_MICA=0xE9EFF7,SV_SURF=0xFFFFFF };
-enum { MAX_TABS=4, TAB_W=152, TAB_STEP=160, HIST_MAX=8, SCROLL_STEP=44 };
-enum { TAB_OPEN_MS=14, TAB_CLOSE_MS=12, PAGE_ANIM_MS=16, RING_ANIM_MS=10 };
+enum { MAX_TABS=4, TAB_W=152, TAB_STEP=160, HIST_MAX=8, SCROLL_STEP=48 };
+enum { TAB_OPEN_MS=14, TAB_CLOSE_MS=12, PAGE_ANIM_MS=16, RING_ANIM_MS=10, SCROLLBAR_FADE=24 };
 static u32 *const surface=(void*)PKGSURF;
 
 typedef struct {
     char url[180],title[64];
     char hist[HIST_MAX][180];
-    int histN,histPos,scroll;
-    unsigned bornAt,animAt;
+    int histN,histPos,scroll,scrollTarget;
+    unsigned bornAt,animAt,scrollAt;
     int hasOpen;
     unsigned openVol,openInode;
     char openName[28];
@@ -309,7 +309,7 @@ static void load_url(Tab *t,const char *raw,int push){
     if(!url[0])return;
     t->hasOpen=0;
     if(sw(url,"statky://action/")){
-        if(ceq(url+16,"reload")){t->scroll=0;load_inner(t);return;}
+        if(ceq(url+16,"reload")){t->scroll=0;t->scrollTarget=0;t->scrollAt=st.uptime;load_inner(t);return;}
         if(ceq(url+16,"focus-address")){start_edit("");return;}
         if(sw(url+16,"policy")){
             compatibleFirst=!compatibleFirst;
@@ -338,7 +338,7 @@ static void load_url(Tab *t,const char *raw,int push){
         }
     }
     scpy(t->url,180,url);
-    t->scroll=0;
+    t->scroll=0;t->scrollTarget=0;t->scrollAt=st.uptime;
     load_inner(t);
 }
 static void load_inner(Tab *t){
@@ -385,21 +385,24 @@ static void goto_tab(Tab *t,const char *raw){
 static void tab_home(Tab *t){
     scpy(t->hist[0],180,"statky://home");t->histN=1;t->histPos=0;
     scpy(t->url,180,"statky://home");
-    t->scroll=0;t->bornAt=st.uptime;t->animAt=st.uptime;build_home(t);
+    t->scroll=0;t->scrollTarget=0;t->scrollAt=st.uptime;
+    t->bornAt=st.uptime;t->animAt=st.uptime;build_home(t);
 }
 static void back(Tab *t){
     if(t->histPos<=0)return;
     t->hasOpen=0;
-    t->histPos--;scpy(t->url,180,t->hist[t->histPos]);t->scroll=0;load_inner(t);
+    t->histPos--;scpy(t->url,180,t->hist[t->histPos]);
+    t->scroll=0;t->scrollTarget=0;t->scrollAt=st.uptime;load_inner(t);
     scpy(addr,sizeof addr,t->url);addrN=slen(addr);editing=0;
 }
 static void forward(Tab *t){
     if(t->histPos+1>=t->histN)return;
     t->hasOpen=0;
-    t->histPos++;scpy(t->url,180,t->hist[t->histPos]);t->scroll=0;load_inner(t);
+    t->histPos++;scpy(t->url,180,t->hist[t->histPos]);
+    t->scroll=0;t->scrollTarget=0;t->scrollAt=st.uptime;load_inner(t);
     scpy(addr,sizeof addr,t->url);addrN=slen(addr);editing=0;
 }
-static void reload(Tab *t){t->scroll=0;load_inner(t);}
+static void reload(Tab *t){t->scroll=0;t->scrollTarget=0;t->scrollAt=st.uptime;load_inner(t);}
 
 // ---- drawing --------------------------------------------------------------
 static void fit_text(char *dst,int max,const char *src,int maxW,int size,int tail){
@@ -536,12 +539,29 @@ static void draw_toolbar(Tab *t){
     if(editing){int cw=wd_measure(shown,0);box(tx+cw+2,ay+7,2,14,0,SV_ACCENT);}
     box(0,TAB_H+BAR_H-1,W,1,0,0xE1E6EE);
 }
+static int max_scroll(Tab *t){
+    return t->page.contentH>VIEW_H?t->page.contentH-VIEW_H:0;
+}
+// Smooth scrolling: the wheel changes a target and the active tab eases toward
+// it each frame (50 fps animation timer) instead of jumping 48 px per notch.
+static int step_scroll(Tab *t){
+    int m=max_scroll(t);
+    if(t->scrollTarget>m)t->scrollTarget=m;
+    if(t->scrollTarget<0)t->scrollTarget=0;
+    if(t->scroll>m)t->scroll=m;
+    if(t->scroll<0)t->scroll=0;
+    if(t->scroll==t->scrollTarget)return 0;
+    int diff=t->scrollTarget-t->scroll;
+    int step=diff*96/256;
+    if(step==0)step=diff>0?1:-1;
+    if((diff>0 && step>=diff) || (diff<0 && step<=diff))t->scroll=t->scrollTarget;
+    else t->scroll+=step;
+    return 1;
+}
 static void draw_page(Tab *t){
-    if(t->scroll>0 || 1){
-        int maxScroll=t->page.contentH>VIEW_H?t->page.contentH-VIEW_H:0;
-        if(t->scroll>maxScroll)t->scroll=maxScroll;
-        if(t->scroll<0)t->scroll=0;
-    }
+    int maxScroll=max_scroll(t);
+    if(t->scroll>maxScroll)t->scroll=maxScroll;
+    if(t->scroll<0)t->scroll=0;
     box(0,VIEW_Y,W,VIEW_BOT-VIEW_Y,0,t->page.bgColor);
     clip_to(surface,0,VIEW_Y,W,VIEW_BOT,W,H);
     box(0,VIEW_Y,W,VIEW_BOT-VIEW_Y,0,t->page.bgColor);
@@ -549,13 +569,20 @@ static void draw_page(Tab *t){
     int poff=(256-pe)*16/256;
     wd_draw(&t->page,VIEW_Y+poff,VIEW_H,t->scroll);
     set_clip(surface,0,0,0,0,0);
-    int maxScroll=t->page.contentH>VIEW_H?t->page.contentH-VIEW_H:0;
     if(maxScroll>0){
-        int sx=W-9,sy=VIEW_Y+6,sh=VIEW_H-12;
-        int th=sh*VIEW_H/t->page.contentH;if(th<30)th=30;
-        int ty=sy+(sh-th)*(maxScroll-t->scroll)/(maxScroll);
-        if(t->scroll==0)ty=sy;
-        box(sx,ty,6,th,3,0xC3CBD6);
+        unsigned age=st.uptime-t->scrollAt;
+        int alpha=256;
+        if(t->scroll==t->scrollTarget){
+            if(age>=SCROLLBAR_FADE)alpha=0;
+            else alpha=256*(int)(SCROLLBAR_FADE-age)/SCROLLBAR_FADE;
+        }
+        if(alpha>0){
+            int sx=W-9,sy=VIEW_Y+6,sh=VIEW_H-12;
+            int th=sh*VIEW_H/t->page.contentH;if(th<30)th=30;
+            int ty=sy+(sh-th)*(maxScroll-t->scroll)/(maxScroll);
+            if(t->scroll==0)ty=sy;
+            box(sx,ty,6,th,3,mix(t->page.bgColor,0x93A0B1,alpha));
+        }
     }
 }
 static void paint(void){
@@ -656,9 +683,10 @@ static void handle_event(unsigned e){
     Tab *t=&tabs[active];
     if(e&WHEEL){
         int d=(e&WHEEL_UP)?1:-1;
-        t->scroll+=d*SCROLL_STEP;
-        int mx=t->page.contentH>VIEW_H?t->page.contentH-VIEW_H:0;
-        t->scroll=clamp(t->scroll,0,mx);
+        t->scrollTarget+=d*SCROLL_STEP;
+        int mx=max_scroll(t);
+        t->scrollTarget=clamp(t->scrollTarget,0,mx);
+        t->scrollAt=st.uptime;
         return;
     }
     if(e&CLICK){click_at((int)(e&4095),(int)((e>>12)&4095));return;}
@@ -683,9 +711,21 @@ static void open_from_manager(const OpenReq *o){
     scpy(t->url,180,url);
     scpy(t->hist[0],180,url);t->histN=1;t->histPos=0;
     scpy(addr,sizeof addr,url);addrN=slen(addr);
-    t->bornAt=st.uptime;t->animAt=st.uptime;
+    t->bornAt=st.uptime;t->animAt=st.uptime;t->scrollAt=st.uptime;
     load_inner(t);
     active=idx;editing=0;addrFresh=0;
+}
+static int frame_needed(void){
+    if(closing>=0)return 1;
+    for(int i=0;i<tabN;i++){
+        if(st.uptime-tabs[i].bornAt<TAB_OPEN_MS)return 1;
+    }
+    Tab *t=&tabs[active];
+    if(st.uptime-t->animAt<PAGE_ANIM_MS)return 1;
+    if(editing && st.uptime-editAt<RING_ANIM_MS)return 1;
+    if(t->scroll!=t->scrollTarget)return 1;
+    if(max_scroll(t)>0 && st.uptime-t->scrollAt<SCROLLBAR_FADE)return 1;
+    return 0;
 }
 
 void app(void){
@@ -706,8 +746,11 @@ void app(void){
         if(!call(GETOPEN,(u32)&op) && op.result==0)open_from_manager(&op);
         finish_closing();
         for(unsigned e;(e=call(EVENT,0));)handle_event(e);
+        step_scroll(&tabs[active]);
         paint();
         call(COMMIT,(u32)surface);
-        call(WAIT,0);
+        // Keep ~50 fps only while something is animating or scrolling; idle
+        // pages stay fully event-driven.
+        call(WAIT,frame_needed()?2:0);
     }
 }
