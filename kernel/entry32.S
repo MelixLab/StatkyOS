@@ -2,6 +2,34 @@
 .code32
 .global _start
 _start:
+    jmp .Lgo32
+    .org 8
+    .code16
+    # Read EDD parameters while BIOS services are available. Reserve one
+    # 64-byte record per firmware drive below the boot stack.
+    mov $0x6000,%si
+    mov $0x80,%dl
+1:  movw $0x1e,(%si)
+    mov $0x48,%ah
+    push %ds
+    push %es
+    push %dx
+    push %si
+    int $0x13
+    pop %si
+    pop %dx
+    pop %es
+    pop %ds
+    jnc 2f
+    movw $0,(%si)
+2:  add $64,%si
+    inc %dl
+    cmp $0x8c,%dl
+    jb 1b
+    movl $0x44444553,0x5ff0
+    lret
+    .code32
+.Lgo32:
     # 32-bit entry from the boot sector. Build boot page tables at 0x8000:
     # PML4 -> PDPT -> four PDs, identity-mapping the first 4 GiB with 2 MiB
     # pages, then enable PAE, LME and PG and far-jump into the 64-bit entry.

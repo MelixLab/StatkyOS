@@ -9,7 +9,7 @@ function send(execute,args={}){
  });
 }
 async function boot(image='build/Statky.img'){
- vm=spawn('qemu/qemu-system-i386.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu32','-m','256','-vga','vmware','-net','none','-display','none','-qmp','stdio','-serial','file:build/interaction.log','-drive','file='+image+',format=raw,if=ide,snapshot=on','-drive','file=build/interaction.img,format=raw,if=ide,index=1'],{windowsHide:true});
+ vm=spawn('qemu/qemu-system-x86_64.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu64','-m','256','-vga','vmware','-net','none','-display','none','-qmp','stdio','-serial','file:build/interaction.log','-drive','file='+image+',format=raw,if=ide,snapshot=on','-drive','file=build/interaction.img,format=raw,if=ide,index=1'],{windowsHide:true});
  vm.stderr.pipe(process.stderr);
  readline.createInterface({input:vm.stdout}).on('line',line=>{
   const m=JSON.parse(line);
@@ -59,11 +59,11 @@ async function test(){
  await click(760,431);await sleep(5000);await shot('unavailable');await quit();
  const result=fs.readFileSync('build/interaction.log','utf8');console.log(result);
  for(const msg of ['Atlas paused','Atlas resumed','Atlas stopped','Pulse stopped','Beacon restarting service','Beacon stopped','DESKTOP SERVICE UNAVAILABLE','0x44534B01'])assert(result.includes(msg),msg);
- for(const name of ['Atlas.exe','Pulse.exe','Beacon.exe','Prism.exe','Beacon stopped','Prism stopped'])assert.equal(result.split(name).length,3,name);
+ for(const name of ['Atlas.stx','Pulse.stx','Beacon.stx','Prism.stx','Beacon stopped','Prism stopped'])assert.equal(result.split(name).length,3,name);
  if(process.argv.includes('--hang')){
   await boot('build/hang-test.img');await sleep(4200);await click(535,669);await sleep(500);await click(312,152);await shot('recovery');await quit();
   const trace=fs.readFileSync('build/interaction.log','utf8');console.log(trace);
-  assert(trace.includes('Beacon restarting service') && trace.split('Pulse.exe').length===3 && !trace.includes('STATKY STOP'));
+  assert(trace.includes('Beacon restarting service') && trace.split('Pulse.stx').length===3 && !trace.includes('STATKY STOP'));
  }
 }
 const timer=setTimeout(()=>{vm?.kill();process.exit(1)},160000);

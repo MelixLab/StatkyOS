@@ -34,19 +34,26 @@ void fatal(const char *reason,unsigned v,unsigned error,unsigned ip,unsigned add
     vw=video.width?video.width:WIDTH;vh=video.height?video.height:HEIGHT;
     if(screen){
         for(unsigned j=0;j<vw*vh;j++)screen[j]=0x163c82;
-        print(100,64,":（  Statky OS Panic！",4);
+        print(100,64,": ( ",5);
         print(104,177,reason,2);
-        print(104,226,"The system stopped to protect your data.",2);
+        print(104,226,"Statky OS Panic ! The system stopped to protect your data.",2);
     }
     field(306,"Stop code",v);
     if(pid!=~0u){field(354,"Error",error);field(402,"Instruction",ip);}
     else if(screen && v==0x44534b01){
-        print(104,365,"Prism.exe did not restart within 4 seconds.",2);
+        print(104,365,"Prism.stx did not restart within 4 seconds.",2);
         print(104,425,"Desktop input and display are unavailable.",2);
     }
     if(v==14)field(450,"Fault address",address);
     if(pid!=~0u)field(498,"Active PID",pid);
     if(screen)print(104,604,"Press R to restart the virtual machine.",2);
+    // The panels above wrote straight into VRAM, which does not refresh by
+    // itself on VMware/QEMU SVGA. Flush the whole frame through the display
+    // driver so the blue screen actually shows up.
+    if(screen && video.paint){
+        Rect full={0,0,vw,vh};
+        video.paint((const u32*)screen,&full);
+    }
     for(;;){
         unsigned s=inb(0x64);
         if(s&1){u8 k=inb(0x60);if(!(s&32) && k==0x13)outb(0x64,0xfe);}

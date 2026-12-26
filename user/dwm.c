@@ -1,4 +1,4 @@
-// Dwm.exe — the system render process (compositor). It is the only task with
+// Prism.stx — the system render process (compositor). It is the only task with
 // direct display access: it composites every application window, draws the
 // system border (or honours STYLE_BORDERLESS), the dock, flyouts and pointer.
 // The desktop shell only paints the wallpaper and taskbar into BACK.
@@ -73,10 +73,23 @@ static void post_event(int i,unsigned event){
     call(POST_EVENT,(u32)&e);
 }
 static void open_window(int);
+// Copy non-overlapping scanlines in batches without requiring SSE state.
+static void copy_pixels(u32 *dst,const u32 *src,unsigned n){
+    while(n>=8){
+        asm volatile(
+          "movl 0(%1),%%eax; movl 4(%1),%%edx; movl %%eax,0(%0); movl %%edx,4(%0);"
+          "movl 8(%1),%%eax; movl 12(%1),%%edx; movl %%eax,8(%0); movl %%edx,12(%0);"
+          "movl 16(%1),%%eax; movl 20(%1),%%edx; movl %%eax,16(%0); movl %%edx,20(%0);"
+          "movl 24(%1),%%eax; movl 28(%1),%%edx; movl %%eax,24(%0); movl %%edx,28(%0);"
+          ::"r"(dst),"r"(src):"eax","edx","memory");
+        dst+=8;src+=8;n-=8;
+    }
+    asm volatile("rep movsl":"+D"(dst),"+S"(src),"+c"(n)::"memory");
+}
 // Canvas blits honour the dirty-rectangle clip; other targets copy as-is.
 static void blit(u32 *to,const u32 *from,unsigned n){
     if(!clipOn || to<clipBase || to>=clipBase+(unsigned)(clipW*clipH)){
-        asm volatile("rep movsl":"+D"(to),"+S"(from),"+c"(n)::"memory");return;
+        copy_pixels(to,from,n);return;
     }
     while(n){
         int off=(int)(to-clipBase),x=off%clipW,y=off/clipW;
@@ -85,7 +98,7 @@ static void blit(u32 *to,const u32 *from,unsigned n){
             int a=x<clipX0?clipX0-x:0,b=(int)(x+row)>clipX1?clipX1-x:(int)row;
             if(b>a){
                 u32 *p=to+a;const u32 *q=from+a;unsigned c=(unsigned)(b-a);
-                asm volatile("rep movsl":"+D"(p),"+S"(q),"+c"(c)::"memory");
+                copy_pixels(p,q,c);
             }
         }
         to+=row;from+=row;n-=row;
@@ -97,6 +110,10 @@ static void show(int x,int y,int w,int h){
     }
     Rect r={x,y,clamp(w,0,sw-x),clamp(h,0,sh-y)};
     if(r.w>0 && r.h>0)call(PRESENT,(u32)&r);
+}
+static void show_cursor(int x,int y){
+    Rect r={x,y,clamp(sw-x,0,24),clamp(sh-y,0,28)};
+    if(r.w && r.h)call(PRESENT_CURSOR,(u32)&r);
 }
 static int text_w(const char *s,int zh,int asc){
     int w=0;
@@ -277,6 +294,8 @@ static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin)
     if(vx0<0)vx0=0;if(vy0<0)vy0=0;if(vx1>sw)vx1=sw;if(vy1>sh)vy1=sh;
     if(vx0>=vx1 || vy0>=vy1)return;
     int i0=vx0-x,i1=vx1-x;
+    static int column[2048];
+    for(int i=i0;i<i1;i++)column[i]=i*swin/dw;
     for(int j=vy0-y;j<vy1-y;j++){
         int yy=y+j;
         int dyMin=j<dh/2?j:dh-1-j;
@@ -287,8 +306,13 @@ static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin)
             u32 *dst=canvas+yy*sw+x;
             if(dw==swin){
                 const u32 *src=row+i0;u32 *q=dst+i0;unsigned c=(unsigned)(i1-i0);
-                asm volatile("rep movsl":"+D"(q),"+S"(src),"+c"(c)::"memory");
-            }else for(int i=i0;i<i1;i++)dst[i]=row[i*swin/dw];
+                copy_pixels(q,src,c);
+            }else for(int i=i0;i<i1;i++)dst[i]=row[column[i]];
+            continue;
+        }
+        if(dyMin>=r){
+            u32 *dst=canvas+yy*sw+vx0;
+            for(int i=i0;i<i1;i++,dst++)*dst=mix(*dst,row[column[i]],alpha);
             continue;
         }
         for(int i=i0;i<i1;i++){
@@ -299,7 +323,7 @@ static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin)
                 else if(i>=dw-r)mask=coverage(dw-1-i,dyMin,r);
             }
             if(!mask)continue;
-            int sx=i*swin/dw;
+            int sx=column[i];
             u32 c=row[sx];
             int a=alpha*mask/256;
             if(a>=256)dot(xx,yy,c);
@@ -401,6 +425,15 @@ static void mica_frame(Window *p,int id,int active,u32 fused){
         }
     }
 }
+// Only the corner patches vary in both axes. Cache the falloff so
+// moving a window doesn't redo distance and division at every pixel.
+static u8 shadow[36][36];
+static void init_shadow(void){
+    for(int y=0;y<36;y++)for(int x=0;x<36;x++){
+        int v=clamp(1120-x*x-y*y,0,1120);
+        shadow[y][x]=v*v/18000;
+    }
+}
 static void draw_window(int i,Window *cover){
     Window *p=win+i;
     unsigned kind=animKind[i];
@@ -474,10 +507,14 @@ static void draw_window(int i,Window *cover){
             }
             for(int s=0;s<ns;s++){
                 int a0=spans[s][0],a1=spans[s][1];
+                if(clipOn && (yy<clipY0 || yy>=clipY1))continue;
+                a0=clamp(a0,(clipOn?clipX0:0)-x,sw-x);
+                a1=clamp(a1,-x,(clipOn?clipX1:sw)-x);
+                const u8 *weights=shadow[ab(sy)];
+                u32 *base=canvas+yy*sw+x;
                 for(int a=a0;a<a1;a++){
-                    int sx=clamp(a,r,w-r-1)-a;
-                    int weight=clamp(1120-sx*sx-sy*sy,0,1120);
-                    if(weight)blend(x+a,yy,0x0f173b,weight*weight/18000);
+                    int sx=a<r?r-a:a>=w-r?a-w+r+1:0;
+                    base[a]=mix(base[a],0x0f173b,weights[sx]);
                 }
             }
             if(dy<0)continue;
@@ -560,16 +597,52 @@ static int start_hover(int x,int y){
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
     return hit(x,y,sx+24-dock_step()/2,by+4,dock_step(),44);
 }
+// Keep a cursor-free snapshot of the layers below a moving foreground window.
+// Only use it for consecutive damage-only frames, never across a full repaint.
+static int cachedTop;
+static u32 *const underlay=(void*)UNDERLAY;
+static void restore_exposed(Window *p,int animated){
+    int x=p->x,w=win_w(p),h=win_h(p);
+    for(int y=damY0;y<damY1;y++){
+        int base=y*sw;
+        int left=damX1,right=damX1;
+        if(!animated && y>=p->y && y<p->y+h){
+            int edge=(y-p->y<9 || p->y+h-y<=9)?9:0;
+            left=clamp(x+edge,damX0,damX1);
+            right=clamp(x+w-edge,left,damX1);
+        }
+        if(left>damX0)blit(canvas+base+damX0,underlay+base+damX0,left-damX0);
+        if(right<damX1)blit(canvas+base+right,underlay+base+right,damX1-right);
+    }
+}
 static void render_desktop(void){
     target(canvas,sw,sh);
-    blit(canvas,back,sw*sh);
-    render_status();
-    Window *cover=0;
-    for(int k=ORDER_N-1;k>=0;k--){
-        int id=order[k];
-        if(win[id].visible && !animKind[id]){cover=win+id;break;}
+    int top=order[ORDER_N-1];
+    int moving=(drag==top || animKind[top]) && !startOpen && !panel && !powerMenu &&
+        !topmenu && !netmenu && !askFor && !msgOpen && !locked && !viewer && hover<0;
+    for(int k=0;k<ORDER_N-1 && moving;k++)if(animKind[order[k]])moving=0;
+    if(moving && damOn && cachedTop==top){
+        restore_exposed(win+top,animKind[top]);
+        draw_window(top,0);
+    }else{
+        cachedTop=0;
+        blit(canvas,back,sw*sh);
+        render_status();
+        int capture=moving && !damOn;
+        Window *cover=0;
+        if(!capture)for(int k=ORDER_N-1;k>=0;k--){
+            int id=order[k];
+            if(win[id].visible && !animKind[id]){cover=win+id;break;}
+        }
+        for(int i=0;i<ORDER_N;i++){
+            if(capture && i==ORDER_N-1){
+                blit(underlay,canvas,sw*sh);
+                cachedTop=top;
+            }
+            draw_window(order[i],win+order[i]==cover?0:cover);
+        }
     }
-    for(int i=0;i<ORDER_N;i++)draw_window(order[i],win+order[i]==cover?0:cover);
+    if(damOn && damY1<=sh-54 && hover<0)return;
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
     int size=clamp(dock_step()-4,14,36),tile=size+4;
     for(int i=0;i<dockCount;i++){
@@ -748,9 +821,9 @@ static void render_viewer(void){
     label(40,57,cnt,WHITE,0);
 }
 static void render_ask(void){
-    static const char *names[PKG_SLOTS]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe",
-        "Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe","",
-        "Terminal.exe","Package.exe"};
+    static const char *names[PKG_SLOTS]={"Prism.stx","Pulse.stx","Memo.stx","Atlas.stx",
+        "Beacon.stx","Settings.stx","Tools.stx","Viewer.stx","Desktop.stx","",
+        "Terminal.stx","Package.stx"};
     const char *name=names[askFor]?names[askFor]:title_of(askFor);
     recovery_box(dialogX,dialogY,name,!!(st.failed&(1u<<askFor)),1);
 }
@@ -961,6 +1034,7 @@ static void menu_click(int x,int y){
     }
 }
 static void render(void){
+    if(!damOn)cachedTop=0;
     if(damOn)clip_to(canvas,damX0,damY0,damX1,damY1,sw,sh);
     if(viewer){render_viewer();if(damOn)set_clip(canvas,0,0,0,0,0);return;}
     if(locked){render_lock();if(damOn)set_clip(canvas,0,0,0,0,0);return;}
@@ -1181,6 +1255,7 @@ static void save_wm(void){
     call(WINMOVE,(u32)&wm);
 }
 void app(void){
+    init_shadow();
     call(QUERY,(u32)&st);
     sw=st.screenW?st.screenW:WIDTH;sh=st.screenH?st.screenH:HEIGHT;
     target(canvas,sw,sh);
@@ -1215,7 +1290,11 @@ void app(void){
         call(QUERY,(u32)&st);
         sync_apps();
         save_wm();
-        if(desktopSeen!=st.proc[8].updates){desktopSeen=st.proc[8].updates;refresh=1;}
+        if(desktopSeen!=st.proc[8].updates){
+            // The first complete wallpaper may arrive after the initial frame.
+            frameOwner=-1;cachedTop=0;
+            desktopSeen=st.proc[8].updates;refresh=1;
+        }
         if(pkgSeen!=st.pkgGen){
             // The store changed: refresh the installed package names used by
             // the start menu and the package window titles.
@@ -1265,6 +1344,7 @@ void app(void){
         for(int i=1;i<PKG_SLOTS;i++){
             if(i==4 || i==8 || i==9)continue;
             if(win[i].visible && win[i].seen!=st.proc[i].updates){
+                if(i!=cachedTop)cachedTop=0;
                 if(i==focus && i>=APP_FIRST && order[ORDER_N-1]==i)clientUpdate=i;
                 else refresh=1;
             }
@@ -1306,7 +1386,7 @@ void app(void){
                 dialogDrag=0;old=m;continue;
             }
             if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;askReady=1;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);continue;
         }
         // Mouse wheel: forward each notch to the focused scrollable app.
@@ -1352,14 +1432,14 @@ void app(void){
         if(locked){
             if(clicked){locked=0;refresh=1;}
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
         if(viewer){
             if(clicked)viewer_action(mx,my);
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
@@ -1367,14 +1447,14 @@ void app(void){
             if(clicked){menu_click(mx,my);}
             else if(rclicked){topmenu=0;refresh=1;}
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
         if(powerMenu){
             if(clicked)handle_power_click(mx,my);
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
@@ -1387,7 +1467,7 @@ void app(void){
             }
             else if(rclicked){netmenu=0;refresh=1;}
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
@@ -1404,7 +1484,7 @@ void app(void){
             if(panel&&!panelClose && st.uptime-panelAt<16)refresh=1;
             if(panel&&panelClose && st.uptime-panelAt<18)refresh=1;
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
@@ -1448,7 +1528,9 @@ void app(void){
             else click();
             rclick=0;
         }
-        if(!(m&0x1000000))drag=0;
+        if(!(m&0x1000000) && drag){
+            frameOwner=-1;cachedTop=0;refresh=1;
+        }
         if(drag && old!=m && win[drag].visible){
             Window *p=win+drag;
             int hi=sh-54-win_h(p);if(hi<0)hi=0;
@@ -1457,11 +1539,9 @@ void app(void){
                 if(!refresh){
                     // Damage only the old and new window boxes (with shadow
                     // margin) plus the old and new cursor.
-                    // Shadow extent is 20px sideways and 26px below, so a
-                    // 24px margin covers it without inflating the dirty rect.
-                    int ww=win_w(p)+48,hh=win_h(p)+52;
-                    dam_add(p->x-24,p->y-24,p->x+ww,p->y+hh);
-                    dam_add(nx-24,ny-24,nx+ww,ny+hh);
+                    int ww=win_w(p)+20,hh=win_h(p)+26;
+                    dam_add(p->x-20,p->y-14,p->x+ww,p->y+hh);
+                    dam_add(nx-20,ny-14,nx+ww,ny+hh);
                     dam_add(px-4,py-4,px+32,py+36);
                     dam_add(mx-4,my-4,mx+32,my+36);
                     refresh=1;
@@ -1469,6 +1549,7 @@ void app(void){
                 p->x=nx;p->y=ny;
             }
         }
+        if(!(m&0x1000000))drag=0;
         // The focused client is opaque and already on top. Preserve its rounded
         // bottom corners and the cursor, and avoid recompositing the desktop.
         if(clientUpdate && !refresh && m==old && !drag && !startOpen && !panel &&
@@ -1492,24 +1573,29 @@ void app(void){
         if(refresh){
             // Window open/minimise/close animations repaint only the swept
             // rectangle of the animated window instead of the whole desktop.
+            // Use the last rendered bounds, since a slow frame can skip ticks.
+            static int oldAnim,ax,ay,bx,by;
             int plain=!drag && !startOpen && !panel && !powerMenu && !topmenu && !netmenu && !askFor && !msgOpen && !viewer && !locked && hover<0;
             for(int k=0;k<dockCount && plain;k++)if(lift[k])plain=0;
-            if(plain){
-                int any=0;
-                for(int i=1;i<PKG_SLOTS;i++)if(animKind[i]){
-                    unsigned dur=animDur[animKind[i]],tt=st.uptime-anim[i];if(tt>dur)tt=dur;
-                    int a,b,c,e;
-                    anim_rect(i,tt,&a,&b,&c,&e);dam_add(a,b,c,e);
-                    if(tt>0){anim_rect(i,tt-1,&a,&b,&c,&e);dam_add(a,b,c,e);}
-                    any=1;
+            int active=plain?order[ORDER_N-1]:0;
+            if(active && animKind[active]){
+                for(int k=0;k<ORDER_N-1;k++)if(animKind[order[k]])active=0;
+            }else active=0;
+            if(active){
+                if(oldAnim==active && cachedTop==active){
+                    dam_add(ax,ay,bx,by);
+                    dam_add(px-4,py-4,px+32,py+36);
+                    dam_add(mx-4,my-4,mx+32,my+36);
                 }
-                if(any)dam_add(px-4,py-4,px+32,py+36);
+                anim_rect(active,st.uptime-anim[active],&ax,&ay,&bx,&by);
+                if(damOn)dam_add(ax,ay,bx,by);
             }
+            oldAnim=active;
             render();cursor(1);
             show(0,0,sw,sh);
             dam_clear();refresh=0;
         }
-        else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+        else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
         old=m;call(WAIT,0);
     }
 }

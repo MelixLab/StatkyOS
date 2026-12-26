@@ -20,7 +20,7 @@ int rescue_poll(u32 *buf,int failed,int first){
     if(!first && old==m)return 0;
     target(buf,w,h);
     if(first){
-        recovery_box(x,y,"窗口管理器 (Dwm.exe)",failed,0);
+        recovery_box(x,y,"窗口管理器 (Prism.stx)",failed,0);
     }else{
         for(int j=0;j<20 && py+j<h;j++)for(int i=0;i<16 && px+i<w;i++)
             dot(px+i,py+j,saved[j*16+i]);

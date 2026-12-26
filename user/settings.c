@@ -122,8 +122,30 @@ static void tile(int x,int y,int id,const char *title,const char *value,const ch
     panel(x,y,240,112);
     lib_icon(x+20,y+14+OY,id,24,INK);
     lab(x+52,y+17,title,DIM,0);
-    lab(x+20,y+52,value,INK,1);
-    lab(x+20,y+84,sub,DIM,0);
+    if(mtext(value,1)<=204){
+        lab(x+20,y+52,value,INK,1);
+        lab(x+20,y+84,sub,DIM,0);
+    }else{
+        // Device strings come from the ASCII identification fields.
+        char first[80];int i=0,space=0;
+        while(value[i] && i<78){
+            first[i]=value[i];first[i+1]=0;
+            if(mtext(first,0)>204)break;
+            if(first[i]==' ')space=i;
+            i++;
+        }
+        if(value[i] && space)i=space;
+        first[i]=0;
+        lab(x+20,y+49,first,INK,0);
+        while(value[i]==' ')i++;
+        if(!value[i])lab(x+20,y+79,sub,DIM,0);
+        else{
+            put(first,0,value+i);
+            int n=0;while(first[n])n++;
+            while(n && mtext(first,0)>204)first[--n]=0;
+            lab(x+20,y+74,first,INK,0);
+        }
+    }
 }
 static void about_page(void){
     char gpu[40],res[24],mem[16];
@@ -136,9 +158,9 @@ static void about_page(void){
     fmt_mib(v1t,st.disk1Total);
     fmt_mib(v1u,st.disk1Total>st.disk1Free?st.disk1Total-st.disk1Free:0);
     heading("关于",1);
-    tile(OX,44,IL_GAUGE,"处理器","QEMU Virtual CPU","x86  /  单核");
-    tile(OX+252,44,IL_DATABASE,"内存",mem,"虚拟机物理内存");
-    tile(OX,168,IL_PROJECTOR,"显卡",st.gpuName[0]?st.gpuName:"未识别","CPU 软件合成");
+    tile(OX,44,IL_GAUGE,"处理器",st.cpuModel,"x86-64");
+    tile(OX+252,44,IL_DATABASE,"内存",mem,"物理内存");
+    tile(OX,168,IL_PROJECTOR,"显卡",st.has3d?st.gpuModel:st.gpuName,st.has3d?"VirGL":"软件合成");
     tile(OX+252,168,IL_HDD,"存储","系统盘 + 个人盘","StatFS 卷  /  MBR 分区");
     panel(OX,292,OW,140);
     lab(OX+20,308,"显示",DIM,0);
@@ -162,7 +184,7 @@ static void display_page(void){
     lib_icon(OX+20,56+OY,IL_GAUGE,24,INK);lab(OX+54,60,"图形处理器",DIM,0);
     lab(OX+20,98,st.gpuName[0]?st.gpuName:"未识别",INK,1);
     const char *k[]={"当前分辨率","驱动","加速","调整分辨率"};
-    const char *v[]={res,"Canvas.sys",st.gpuAccel?"SVGA 命令队列":"线性帧缓冲",st.gpuResize?"可用":"不可用"};
+    const char *v[]={res,"Canvas.skd",st.gpuAccel?"SVGA 命令队列":"线性帧缓冲",st.gpuResize?"可用":"不可用"};
     for(int i=0;i<4;i++){
         int y=136+i*58;
         lab(OX+20,y,k[i],DIM,0);
@@ -197,7 +219,7 @@ static void gpu_page(void){
     if(st.gpuVramKB>=1024)putnum(vram,0,st.gpuVramKB/1024," MiB");
     else putnum(vram,0,st.gpuVramKB," KiB");
     const char *k[]={"厂商 / 设备","显存","加速","驱动","当前分辨率"};
-    const char *v[]={info,vram,st.gpuAccel?"SVGA 命令队列":"线性帧缓冲","Canvas.sys",res};
+    const char *v[]={info,vram,st.gpuAccel?"SVGA 命令队列":"线性帧缓冲","Canvas.skd",res};
     row(k[0],v[0],0);
     int i;
     for(i=1;i<5;i++){
@@ -206,7 +228,7 @@ static void gpu_page(void){
         int tw=mtext(v[i],0);lab(OX+OW-20-tw,y,v[i],INK,0);
         box(OX+20,y+30+OY,OW-40,1,0,0xeef1f6);
     }
-    lab(OX+20,376,"像素仍由 CPU 绘制，性能页统计合成负载。",DIM,0);
+    lab(OX+20,376,st.has3d?"桌面使用软件合成，3D 应用可使用 VirGL 加速。":"桌面使用软件合成。",DIM,0);
 }
 static void drive_card(int y,int vol,u32 c){
     unsigned total=vol?st.disk1Total:st.disk0Total;
@@ -216,7 +238,7 @@ static void drive_card(int y,int vol,u32 c){
     fmt_mib(t,total);fmt_mib(u,used);fmt_mib(f,free);
     panel(OX,y,OW,106);
     lib_icon(OX+20,y+24+OY,IL_HDD,36,INK);
-    lab(OX+68,y+14,vol?"个人盘 (D:)":"系统盘 (C:)",INK,2);
+    lab(OX+68,y+14,vol?"个人 /home":"系统 /",INK,2);
     meter(OX+68,y+54,404,8,used,total,c);
     int n=put(line,0,"已使用 ");n=put(line,n,u);n=put(line,n,"   共 ");n=put(line,n,t);
     lab(OX+68,y+74,line,DIM,0);

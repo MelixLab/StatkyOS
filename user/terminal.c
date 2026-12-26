@@ -82,7 +82,7 @@ static void out(const char *s,int kind){
 }
 static void err2(const char *a,const char *b){
     char s[256];int n=0;cat(s,&n,a);cat(s,&n,b);out(s,1);
-    msgbox("终端",s,MSG_ERROR);
+    dialog("终端",s,MSG_ERROR);
 }
 
 // ---- filesystem helpers ---------------------------------------------------
@@ -278,10 +278,12 @@ static void do_mkdir(const char *name){
     call(FSMKDIR,(u32)&dreq);
     if(dreq.result<0){err2("新建目录失败: ",name);lastError=1;}
 }
-static int run_program(const char *name){
+static int run_program(const char *name,const char *args){
     int vol=cvol,node,bare=1;
     const char *base=cwd;
-    if(name[0] && name[1]==':'){
+    if(home_path(name)){vol=1;name+=5;base="/";bare=0;}
+    else if(name[0]=='/'){vol=0;base="/";bare=0;}
+    else if(name[0] && name[1]==':'){
         if(lower(name[0])!='c' && lower(name[0])!='d')goto missing;
         vol=lower(name[0])=='d';name+=2;base="/";bare=0;
     }
@@ -294,10 +296,14 @@ static int run_program(const char *name){
     path[n]=0;
     if(!n)goto missing;
     if(resolve_at(vol,path,base,&node,0)<0){
-        if(!bare || resolve_at(0,path,"/System/Apps",&node,0)<0)goto missing;
+        if(!bare || (resolve_at(0,path,"/System/Apps",&node,0)<0 &&
+                     resolve_at(0,path,"/Linux/bin",&node,0)<0))goto missing;
         vol=0;
     }
-    if(spawn_file(vol,node)<0){out("启动失败",1);lastError=1;return 0;}
+    SpawnArgs req={{vol,node},{0}};
+    if(slen(args)>=160){out("参数过长",1);return lastError=1;}
+    copyb(req.args,args,slen(args)+1);
+    if((int)call(SPAWN_ARGS,(u32)&req)<0){out("启动失败",1);lastError=1;return 0;}
     return 1;
 missing:
     err2("找不到应用: ",name);lastError=1;return 0;
@@ -475,7 +481,7 @@ static int runLine(const char *raw){
         cvol=v;cinode=0;cwd[0]='/';cwd[1]=0;
         return 0;
     }
-    if(!scmp(tok,"msgbox")){
+    if(!scmp(tok,"dialog")){
         unsigned kind=MSG_INFO;
         char flag[8];int k=0;
         while(rest[k] && rest[k]!=' ' && rest[k]!=9 && k<7){flag[k]=rest[k];k++;}
@@ -486,21 +492,21 @@ static int runLine(const char *raw){
         }
         int len=slen(rest);
         if(len>=2 && rest[0]=='"' && rest[len-1]=='"'){rest[len-1]=0;rest++;}
-        if(!*rest){out("用法: msgbox [/error | /info] 消息内容",1);return lastError=1;}
-        int result=msgbox("终端",rest,kind);
+        if(!*rest){out("用法: dialog [/error | /info] 消息内容",1);return lastError=1;}
+        int result=dialog("终端",rest,kind);
         if(result)out(result==-2?"弹窗队列已满":"消息内容无效",1);
         return lastError=result!=0;
     }
     if(!scmp(tok,"help")){
-        out("内置命令: help cls ver date dir cd type del mkdir echo set if for goto rem exit",0);
-        out("系统工具: tasklist run <应用>  |  *.cmd 与 *.sh 脚本可直接运行",0);
-        out("弹窗: msgbox Hello  |  msgbox /error File not found",0);
-        out("示例: set NAME=Statky        echo %NAME%",0);
-        out("      for %%i in (a b c) do echo %%i",0);
+        out("内置命令: help clear version date ls cd cat rm mkdir echo set if for goto rem exit",0);
+        out("系统工具: ps  |  run <应用>  |  linux <命令> [参数]  |  .sh 脚本",0);
+        out("弹窗: dialog Hello  |  dialog /error File not found",0);
+        out("示例: linux uname -a     linux ls /     cd /home",0);
+        out("      run bench          dialog Hello",0);
         return 0;
     }
-    if(!scmp(tok,"cls")){scrN=0;scrScroll=0;return 0;}
-    if(!scmp(tok,"ver")){out("Statky OS 0.5  [版本 0.5.1]   终端 0.5",0);return 0;}
+    if(!scmp(tok,"clear")){scrN=0;scrScroll=0;return 0;}
+    if(!scmp(tok,"version")){out("Statky OS 0.5  [版本 0.5.1]   终端 0.5",0);return 0;}
     if(!scmp(tok,"date")){
         Clock c;
         if(call(CLOCK,(u32)&c)==0){
@@ -517,10 +523,23 @@ static int runLine(const char *raw){
         }else out("时钟不可用。",1);
         return 0;
     }
-    if(!scmp(tok,"dir") || !scmp(tok,"ls")){do_dir(rest);return lastError;}
-    if(!scmp(tok,"cd")){do_cd(rest);return lastError;}
-    if(!scmp(tok,"type") || !scmp(tok,"cat")){do_type(rest);return lastError;}
-    if(!scmp(tok,"del") || !scmp(tok,"rm")){do_del(rest);return lastError;}
+    if(!scmp(tok,"dir") || !scmp(tok,"ls") || !scmp(tok,"cat") || !scmp(tok,"type") || !scmp(tok,"del") || !scmp(tok,"rm")){
+        int old=cvol;
+        if(home_path(rest)){cvol=1;rest+=5;if(!*rest)rest="/";}
+        else if(*rest=='/')cvol=0;
+        if(!scmp(tok,"ls") || !scmp(tok,"dir"))do_dir(rest);
+        else if(!scmp(tok,"cat") || !scmp(tok,"type"))do_type(rest);
+        else do_del(rest);
+        cvol=old;return lastError;
+    }
+    if(!scmp(tok,"cd")){
+        int old=cvol;
+        if(home_path(rest)){cvol=1;rest+=5;if(!*rest)rest="/";}
+        else if(*rest=='/')cvol=0;
+        else if(cvol && !cwd[1] && !scmp(rest,"..")){cvol=0;rest="/";}
+        do_cd(rest);if(lastError)cvol=old;
+        return lastError;
+    }
     if(!scmp(tok,"mkdir") || !scmp(tok,"md")){do_mkdir(rest);return lastError;}
     if(!scmp(tok,"echo")){
         if(lower(rest[0])=='o' && lower(rest[1])=='f' && lower(rest[2])=='f' && (!rest[3] || rest[3]==' ')){echoOn=0;return 0;}
@@ -547,7 +566,7 @@ static int runLine(const char *raw){
     if(!scmp(tok,"rem"))return 0;
     if(!scmp(tok,"pause"))return 0;
     if(!scmp(tok,"exit")){exitReq=1;return 0;}
-    if(!scmp(tok,"tasklist")){
+    if(!scmp(tok,"ps")){
         call(QUERY,(u32)&st);
         static AppList apps;
         call(APPINFO,(u32)&apps);
@@ -568,47 +587,42 @@ static int runLine(const char *raw){
         }
         return 0;
     }
-    if(!scmp(tok,"run") || !scmp(tok,"start")){
-        char app[132];int n=0;
-        if(slen(rest)>127){err2("路径过长","");return lastError=1;}
-        while(*rest)app[n++]=*rest++;
-        app[n]=0;
-        if(!endsWith(app,".exe") && n+4<132){
-            app[n]='.';app[n+1]='e';app[n+2]='x';app[n+3]='e';app[n+4]=0;
+    if(!scmp(tok,"run") || !scmp(tok,"linux")){
+        char app[132];int n=0,elf=!scmp(tok,"linux");
+        if(elf){
+            int k=0;while(rest[k] && rest[k]!=' ')k++;
+            if(*rest!='/' && *rest!='.' && *rest!='"' && (k<4 || rest[k-4]!='.' || lower(rest[k-3])!='e' || lower(rest[k-2])!='l' || lower(rest[k-1])!='f')){
+                run_program("/Linux/bin/statbox.elf",rest);return lastError;
+            }
         }
-        run_program(app);
+        int quoted=*rest=='"';if(quoted)rest++;
+        while(*rest && (quoted?*rest!='"':*rest!=' ') && n<127)app[n++]=*rest++;
+        if(!n || (quoted && *rest!='"') || (n==127 && *rest)){out("请指定应用路径",1);return lastError=1;}
+        if(quoted)rest++;
+        while(*rest==' ')rest++;
+        app[n]=0;
+        if(!elf && !endsWith(app,".stx") && !endsWith(app,".elf") && !endsWith(app,".exe"))
+            copyb(app+n,elf?".elf":".stx",5);
+        run_program(app,rest);
         return lastError;
     }
     if(endsWith(tok,".cmd") || endsWith(tok,".sh") || endsWith(tok,".bat")){run_script(tok);return lastError;}
-    if(endsWith(tok,".exe")){run_program(tok);return lastError;}
+    if(endsWith(tok,".stx") || endsWith(tok,".elf")){run_program(tok,rest);return lastError;}
     {
-        char cand[48];int n=0;cat(cand,&n,tok);cat(cand,&n,".cmd");
+        char cand[256];int n=0;cat(cand,&n,tok);cat(cand,&n,".cmd");
         int node;char np[64];
         if(resolve_at(cvol,cand,cwd,&node,np)==0){run_script(cand);return lastError;}
     }
-    err2("不是内部或外部命令: ",tok);
+    err2("未知命令: ",tok);
     lastError=1;
     return 1;
 }
 
 // ---- window ---------------------------------------------------------------
-// Windows Terminal look: dark tab strip at the top, pure black console, a
-// banner and a "C:\\>" prompt with a bar caret.
-static void disp_path(char *out,const char *p){
-    int n=0;
-    while(*p && n<200){
-        if(*p=='/' && p[1]==0){p++;continue;}
-        out[n++]=(*p=='/')?'\\':*p;p++;
-    }
-    out[n]=0;
-}
 static void prompt_text(char *p,int *n){
-    int sn=*n;
-    cat(p,n,cvol?"D:":"C:");
-    char dp[100];disp_path(dp,cwd);
-    cat(p,n,dp);
-    cat(p,n,">");
-    if(*n-sn>42){*n=sn;cat(p,n,cvol?"D:\\...>":"C:\\...>");}
+    cat(p,n,cvol?"/home":"");
+    if(!cvol || cwd[1])cat(p,n,slen(cwd)>36?"/...":cwd);
+    cat(p,n," $ ");
 }
 // The prompt is not stored in the scrollback: paint() draws it, together with
 // the text being typed, right after the last output line.
@@ -698,7 +712,7 @@ void app(void){
     cvol=0;cinode=0;cwd[0]='/';cwd[1]=0;inputN=0;scrN=0;scrScroll=0;
     call(QUERY,(u32)&st);
     out("Statky 终端 0.5",0);
-    out("版权所有 (C) Statky OS。保留所有权利。",0);
+    out("输入 help 查看命令。",0);
     out_line("",0);
     prompt_line();
     for(;;){
@@ -718,6 +732,8 @@ void app(void){
             if(c==27)continue;
             if(c>=32 && c<127 && inputN<COLS-1){input[inputN++]=(char)c;input[inputN]=0;}
         }
+        ConsoleChunk chunk;
+        while((int)call(CONSOLE_READ,(u32)&chunk)>0)out(chunk.text,0);
         api_serve();
         paint();
         call(COMMIT,(u32)surface);

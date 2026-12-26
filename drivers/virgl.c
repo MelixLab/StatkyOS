@@ -3,6 +3,7 @@
 #include "../kernel/drivers.h"
 #include "io.h"
 char gpu_model[65];
+unsigned gpu_draw_time,gpu_copy_time,gpu_slot;
 unsigned gpu_mmio,gpu_ready,gpu_frames,gpu_triangles;
 typedef struct {u64 addr;u32 len;u16 flags,next;} Descriptor;
 static Descriptor desc[8] __attribute__((aligned(16)));
@@ -23,6 +24,7 @@ static unsigned pci(unsigned reg){
 static int transport(void){
     for(dev=0;dev<32;dev++)if(pci(0)==0x10501af4)break;
     if(dev==32)return 0;
+    gpu_slot=dev<<3;
     unsigned cmd=pci(4);outl(0xcfc,(cmd&65535)|6);
     unsigned cap=pci(0x34)&255,mul=0;u64 bell=0;
     for(int k=0;k<48 && cap>=64 && cap<=240;k++){
@@ -141,9 +143,14 @@ static int draw(const Vertex3D *v,unsigned count){
     }
     EMIT(CMD(7,0,8),5,0x3d800000,0x3dc00000,0x3e400000,0x3f800000,0,0x3ff00000,0);
     EMIT(CMD(8,0,12),0,count,4,0,1,0,0,0,0,0,count-1,0);
+    unsigned start=clock_now();
     if(!submit())return 0;
+    unsigned submitted=clock_now();
+    gpu_draw_time+=submitted-start;
     begin(0x206,1);req[9]=G3W;req[10]=G3H;req[11]=1;req[14]=1;
-    return send(18);
+    int ok=send(18);
+    gpu_copy_time+=clock_now()-submitted;
+    return ok;
 }
 void gpu_init(void){
     if(!transport()){logline("No VirGL transport");return;}
@@ -160,6 +167,8 @@ void gpu_init(void){
             for(unsigned i=start;i<len;i++)if(model[i]==',' ||
                 (i+3<len && model[i]=='(' && model[i+1]=='0' && model[i+2]=='x')){len=i;break;}
         }
+        for(unsigned i=start;i+4<len;i++)if(model[i]=='/' && model[i+1]=='P' &&
+            model[i+2]=='C' && model[i+3]=='I' && model[i+4]=='e'){len=i;break;}
         while(len>start && model[len-1]==' ')len--;
         for(unsigned i=start;i<len;i++)gpu_model[i-start]=model[i];
         if(gpu_model[0])logline(gpu_model);
@@ -170,6 +179,7 @@ void gpu_init(void){
     if((image[G3W*(G3H/2)+G3W/2]&0xffffff)!=0xff0000 || image[0]==image[G3W*(G3H/2)+G3W/2]){
         logline("VirGL triangle verification failed");return;
     }
+    gpu_draw_time=gpu_copy_time=0;
     gpu_ready=1;logline("PASS VirGL triangle readback");
 }
 int gpu_draw(const Scene3D *scene,u32 *out){

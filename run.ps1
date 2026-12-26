@@ -51,12 +51,7 @@ else {
         $display='gtk,gl=on,zoom-to-fit=off'
     }
     $opts+=@('-display',$display,'-name','Statky-0.4','-serial',"file:$log")
-    $meter=Get-Command nvidia-smi.exe -ErrorAction Ignore
-    if ($display -ne 'gtk' -and $meter -and (Get-Command node.exe -ErrorAction Ignore)) {
-        & node tools/gpu-host.js $meter.Source $Qemu @opts
-    } else {
-        & $Qemu @opts
-    }
+    & $Qemu @opts
 }
 if ($LASTEXITCODE) { throw "QEMU run failed ($LASTEXITCODE)" }
 

@@ -1,5 +1,5 @@
-// Package.exe — 包管理中心（slot 11）。列出已安装的包，通过系统文件选择器
-// （Atlas.exe 的选择模式）挑选 .pkg，确认权限后安装，也可以卸载和改权限。
+// Package.stx — 包管理中心（slot 11）。列出已安装的包，通过系统文件选择器
+// （Atlas.stx 的选择模式）挑选 .pkg，确认权限后安装，也可以卸载和改权限。
 // 画进 PKGSURF（本任务 slab 尾部），合成器零拷贝读取。
 #include "ui.h"
 #include "filedlg.h"
@@ -26,9 +26,8 @@ static int cy0(int i){return i*24;}
 static void mid_label(int x,int y,int w,int h,const char *s,u32 c,int size){
     static const int inkTop[4]={3,4,6,8};
     static const int inkH[4]={13,16,19,26};
-    int tw=text_w(s,size==3?15:size==2?13:9,9);
     int ty=y+(h-inkH[size]+1)/2-inkTop[size];
-    label(x+(w-tw)/2,ty,s,c,size);
+    label(x+(w-label_w(s,size))/2,ty,s,c,size);
 }
 static void set_msg(const char *s,int tone){
     int n=0;while(s[n] && n<70){msg[n]=s[n];n++;}msg[n]=0;msgTone=tone;
@@ -81,32 +80,55 @@ static void paint_row(int k,int y){
     box(PACKW-112,y+16,72,30,9,on?0xf0d6dc:0xf7e8ec);
     mid_label(PACKW-112,y+16,72,30,"卸载",0xa32a3c,0);
 }
+static const int CF_W=440,CF_H=308;
+static int cf_x(void){return (PACKW-CF_W)/2;}
+static int cf_y(void){return (PACKH-CF_H)/2;}
+static int cf_perm0(void){return cf_y()+158;}
+static int cf_btny(void){return cf_y()+CF_H-50;}
 static void paint_confirm(void){
-    int w=420,h=248,x=(PACKW-w)/2,y=(PACKH-h)/2;
-    box(x-1,y-1,w+2,h+2,14,0xc9d5ea);
-    box(x,y,w,h,13,WHITE);
-    label(x+22,y+18,"安装包",INK,2);
-    label(x+22,y+52,pendName[0]?pendName:pendId,DIM,0);
-    if(pendVersion[0])label(x+22,y+72,pendVersion,DIM,0);
-    box(x+20,y+94,w-40,1,0,LINE);
-    label(x+22,y+104,"该程序申请以下权限：",INK,0);
+    int x=cf_x(),y=cf_y(),w=CF_W,h=CF_H;
+    // 柔和阴影（白色背景上预混合的浅灰层）
+    for(int i=5;i>=1;i--)box(x-i,y-i+3,w+2*i,h+2*i,12+i,mix(WHITE,0x1a2b4a,4+(5-i)*6));
+    // 卡片 + 标题栏
+    box(x,y,w,h,12,WHITE);
+    box(x,y,w,42,12,0xf3f5fa);
+    box(x,y+30,w,12,0,0xf3f5fa);
+    box(x,y+41,w,1,0,LINE);
+    label(x+18,y+13,"安装包",INK,1);
+    if(pendName[0])label(x+w-22-label_w(pendName,0),y+15,pendName,DIM,0);
+    // 包信息
+    label(x+24,y+60,pendName[0]?pendName:pendId,INK,2);
+    if(pendVersion[0])label(x+24,y+90,pendVersion,DIM,0);
+    box(x+24,y+118,w-48,1,0,LINE);
+    label(x+24,y+130,"该程序申请以下权限：",INK,0);
     const char *names[]={"读写自己的文件","读取系统图标","读取系统时间","网络访问","注册文件关联"};
     const unsigned bits[]={PERM_FILES,PERM_ICONS,PERM_TIME,PERM_NET,PERM_REGISTRY};
-    int cy=y+128,shown=0;
+    int cy=cf_perm0(),shown=0;
     for(int i=0;i<5;i++){
         if(!(pendPerms&bits[i]))continue;
-        int on=(grant&bits[i])!=0;
-        box(x+24,cy+cy0(shown),18,18,5,on?BLUE:0xa8b6cb);
-        if(on){box(x+28,cy+cy0(shown)+3,10,10,3,WHITE);}
-        label(x+52,cy+cy0(shown)+1,names[i],INK,0);
+        int on=(grant&bits[i])!=0,py=cy+shown*26;
+        if(on){
+            box(x+24,py,18,18,5,BLUE);
+            // 2px 细对勾
+            for(int d=0;d<2;d++){
+                line(x+28,py+9+d,x+32,py+13+d,WHITE);
+                line(x+32,py+12+d,x+38,py+5+d,WHITE);
+            }
+        }else{
+            box(x+24,py,18,18,5,0xc3cedd);
+            box(x+25,py+1,16,16,4,WHITE);
+        }
+        label(x+52,py+1,names[i],INK,0);
         shown++;
     }
     if(!shown)label(x+52,cy+1,"无",DIM,0);
-    box(x+1,y+h-58,w-2,1,0,0xe5e8ee);
-    box(x+w-232,y+h-46,96,34,9,0xeef2fa);
-    mid_label(x+w-232,y+h-46,96,34,"取消",INK,0);
-    box(x+w-124,y+h-46,96,34,9,BLUE);
-    mid_label(x+w-124,y+h-46,96,34,"安装",WHITE,0);
+    // 底部按钮区
+    int by=cf_btny();
+    box(x+1,y+h-64,w-2,1,0,0xe5e8ee);
+    box(x+w-232,by,96,34,6,0xeef2fa);
+    mid_label(x+w-232,by,96,34,"取消",INK,0);
+    box(x+w-124,by,96,34,6,BLUE);
+    mid_label(x+w-124,by,96,34,"安装",WHITE,0);
 }
 static void paint(void){
     box(0,0,PACKW,PACKH,0,WHITE);
@@ -126,7 +148,7 @@ static void paint(void){
     box(24,PACKH-58,150,42,11,BLUE);
     mid_label(24,PACKH-58,150,42,"安装 .pkg",WHITE,1);
     if(msg[0])label(190,PACKH-46,msg,msgTone?0xbb274b:0x0f7b32,0);
-    else label(190,PACKH-46,".pkg 文件放在个人盘（D:）",DIM,0);
+    else label(190,PACKH-46,".pkg 文件放在个人卷 /home",DIM,0);
     if(confirming)paint_confirm();
 }
 // 确认框里每一行的 y 偏移（最多 5 行，紧凑排布）。
@@ -173,7 +195,7 @@ static void begin_pick(void){
     paint();
     call(COMMIT,(u32)surface);
     char path[64];
-    if(file_dialog(PICK_PKG,1,path,sizeof path)!=0){
+    if(file_dialog(surface,PICK_PKG,1,path,sizeof path)!=0){
         set_msg("已取消选择",0);
         call(QUERY,(u32)&st);
         return;
@@ -187,16 +209,17 @@ static void begin_pick(void){
 }
 static void click(int x,int y){
     if(confirming){
-        int w=420,h=248,cx=(PACKW-w)/2,cy=(PACKH-h)/2;
+        int cx=cf_x();
         const unsigned bits[]={PERM_FILES,PERM_ICONS,PERM_TIME,PERM_NET,PERM_REGISTRY};
         int shown=0;
         for(int i=0;i<5;i++){
             if(!(pendPerms&bits[i]))continue;
-            if(hit(x,y,cx+20,cy+128+cy0(shown)-2,w-40,24)){grant^=bits[i];return;}
+            if(hit(x,y,cx+20,cf_perm0()+shown*26-2,CF_W-40,24)){grant^=bits[i];return;}
             shown++;
         }
-        if(hit(x,y,cx+w-232,cy+h-46,96,34)){confirming=0;return;}
-        if(hit(x,y,cx+w-124,cy+h-46,96,34)){do_install();return;}
+        int by=cf_btny();
+        if(hit(x,y,cx+CF_W-232,by,96,34)){confirming=0;return;}
+        if(hit(x,y,cx+CF_W-124,by,96,34)){do_install();return;}
         return;
     }
     if(hit(x,y,24,PACKH-58,150,42)){begin_pick();return;}

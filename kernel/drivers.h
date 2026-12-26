@@ -1,7 +1,6 @@
 #pragma once
 #include "../abi.h"
-// Drivers are PE32+ for x86-64 while the kernel uses the System V ABI, so every
-// cross-boundary function is declared sysv_abi.
+// SKD drivers use the same x86-64 System V convention as the kernel.
 #define SYSV __attribute__((sysv_abi))
 typedef struct {
     u32 base; void (SYSV *paint)(const u32 *,Rect *);
@@ -12,6 +11,7 @@ typedef struct {
     unsigned gpu3d,copyPct,vramUsedKB,sharedTotalKB,sharedUsedKB,commands;
     unsigned rawPixels,rawCopyPixels,rawCommands;
     void *(SYSV *map)(u32 phys); // map a physical MMIO page into a kernel window
+    unsigned pciSlot; // bus 0, device << 3 | function
 } Display;
 typedef struct {void (SYSV *irq)(void); unsigned (SYSV *pointer)(void); int (SYSV *key)(void); int (SYSV *wheel)(void); unsigned absolute; unsigned width,height;} Input;
 typedef struct {
@@ -36,8 +36,9 @@ u32 load_volume(unsigned,const char *,u32,u32,u32,u64 *);
 void drop_temp(unsigned);
 int temp_io(unsigned,unsigned,FsReq *);
 int fs_image_path(unsigned,u32,char *,char *);
-u32 load_pe(const char *,u32,u32,u32,u64 *);
+u32 load_module(const char *,u32,u32,u32,u64 *);
 void fs_init(void);
+void fs_disks(DiskList *out);
 int ata_identify(int,DiskInfo *);
 int fs_stat(int,Volume *);
 int fs_table(int,u32,FsReq *);
@@ -50,6 +51,10 @@ int fs_delete(int,u32);
 int fs_rename(int,u32,const char *);
 int fs_move(int,u32,u32,const char *);
 int fs_read_at(int,u32,u32,u8 *,u32);
+// Extent transfer in one ATA command batch (<=255 sectors each). Used by the
+// temp-file path so sequential I/O is not limited by per-command overhead.
+int vol_read_many(int,u32,void *,u32);
+int vol_write_many(int,u32,const void *,u32);
 u32 fs_dir_bytes(int,const char *);
 int fs_parent(int,u32,u32 *);
 int fs_in_subtree(int,u32,u32);
@@ -84,4 +89,5 @@ int gpu_draw(const Scene3D *scene,u32 *out);
 
 extern char gpu_model[65];
 void hw_init(Stats *s);
-void hw_poll(Stats *s);
+extern unsigned gpu_draw_time,gpu_copy_time,gpu_slot;
+u32 clock_now(void);

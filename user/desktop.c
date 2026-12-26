@@ -1,6 +1,6 @@
-// Desktop.exe — the desktop shell. It owns only the wallpaper and the taskbar
+// Desktop.stx — the desktop shell. It owns only the wallpaper and the taskbar
 // and paints them into the shared BACK buffer. Every window, border, dock and
-// flyout is drawn by the render process (Dwm.exe), so ending this process
+// flyout is drawn by the render process (Prism.stx), so ending this process
 // never stops application rendering.
 #include "ui.h"
 static u32 *const back=(void*)BACK;

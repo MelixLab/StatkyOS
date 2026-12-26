@@ -8,8 +8,8 @@
 //     char path[64];
 //     if(file_dialog(PICK_PKG,1,path,sizeof path)==0){ ... 已选中 ... }
 enum { PICK_ANY=0, PICK_PKG=1 };
-#define FDW 760
-#define FDH 470
+#define FDW PACKW
+#define FDH PACKH
 
 static int fd_len(const char *s){int n=0;while(*s++)n++;return n;}
 static int fd_low(int c){return c>='A'&&c<='Z'?c+32:c;}
@@ -33,10 +33,7 @@ static void fd_mid(int x,int y,int w,int h,const char *s,u32 c,int size){
     static const int inkTop[4]={3,4,6,8};
     static const int inkH[4]={13,16,19,26};
     int ty=y+(h-inkH[size]+1)/2-inkTop[size];
-    int tw=fd_tw(s,size==3?15:size==2?13:9,9);
-    int tx=x+(w-tw)/2;
-    int end=label(tx,ty,s,c,size);
-    if(end-tx!=tw)label(x+(w-(end-tx))/2,ty,s,c,size);
+    label(x+(w-label_w(s,size))/2,ty,s,c,size);
 }
 
 static FsEntry fd_all[160],fd_view[160];
@@ -120,9 +117,9 @@ static int fd_result(char *out,int outLen){
     if(fd_sel<0 || fd_sel>=fd_n)return -1;
     if(fd_view[fd_sel].type==FS_DIR)return -1;
     int n=0;
-    out[n++]=fd_vol?'D':'C';out[n++]=':';
+    if(fd_vol)for(int j=0;j<5;j++)out[n++]="/home"[j];
     for(int i=0;fd_path[i] && n<outLen-30;i++)out[n++]=fd_path[i];
-    if(n==2 || out[n-1]!='/')out[n++]='/';
+    if(!n || out[n-1]!='/')out[n++]='/';
     const char *nm=fd_view[fd_sel].name;
     for(int i=0;nm[i] && n<outLen-1;i++)out[n++]=nm[i];
     out[n]=0;
@@ -141,12 +138,16 @@ static void fd_paint(int W,int H){
     lib_icon(W-214,14,IL_SEARCH,24,DIM);
     label(W-186,15,fd_filter[0]?fd_filter:"搜索当前目录",DIM,0);
     box(0,52,W,1,0,LINE);
-    // 盘切换行
+    // 盘切换行：标题 + 提示在左，两个驱动器分段按钮靠右
     box(0,53,W,32,0,0xfafbfe);
-    label(20,62,fd_mode==PICK_PKG?"选择 .pkg 安装包":"选择文件",INK,1);
-    box(W-300,57,140,24,6,fd_vol?0xe9f2ff:0xdde7f5);
-    label(W-288,63,fd_vol?"个人 (D:)":"系统 (C:)",fd_vol?BLUE:INK,0);
-    label(W-146,63,"单击选中，再点进入",DIM,0);
+    const char *title=fd_mode==PICK_PKG?"选择 .pkg 安装包":"选择文件";
+    label(20,62,title,INK,1);
+    label(36+label_w(title,1),64,"单击选中，双击文件夹进入",DIM,0);
+    for(int i=0;i<2;i++){
+        int bx=W-20-2*112-8+i*(112+8),on=fd_vol==i;
+        box(bx,57,112,24,6,on?BLUE:0xe8eef7);
+        fd_mid(bx,57,112,24,i?"个人 /home":"系统 /",on?WHITE:INK,0);
+    }
     box(0,85,W,1,0,LINE);
     // 列表
     int ly=86;
@@ -197,11 +198,10 @@ static void fd_paint(int W,int H){
     box(W-132,by+10,96,32,6,can?BLUE:0xb8c4d4);
     fd_mid(W-132,by+10,96,32,"打开",WHITE,0);
 }
-// 申请一个独立窗口并在其中运行浏览界面；0 = 选中（out 为路径），-1 = 取消。
-static int file_dialog(int mode,int startVol,char *out,int outLen){
+// 申请子窗口：浏览界面绘制在调用方自己的窗口上（覆盖层 + 遮罩），
+// 选完恢复原界面。不占额外槽位，也不需另启动进程。
+static int file_dialog(u32 *surf,int mode,int startVol,char *out,int outLen){
     fd_mode=mode?PICK_PKG:PICK_ANY;fd_sel=-1;
-    if(create_window(fd_mode==PICK_PKG?"选择 .pkg 安装包":"浏览",FDW,FDH,mode?IL_PUZZLE:IL_FOLDER))return -1;
-    static u32 surf[FDW*FDH];
     target(surf,FDW,FDH);
     fd_load(startVol?1:0,0);
     for(;;){
@@ -223,7 +223,8 @@ static int file_dialog(int mode,int startVol,char *out,int outLen){
                     if(fd_result(out,outLen)==0)return 0;
                     continue;
                 }
-                if(hit(x,y,FDW-300,57,140,24)){fd_load(fd_vol?0:1,0);continue;}
+                if(hit(x,y,FDW-20-2*112-8,57,112,24)){if(fd_vol!=0)fd_load(0,0);continue;}
+                if(hit(x,y,FDW-20-112,57,112,24)){if(fd_vol!=1)fd_load(1,0);continue;}
                 if(hit(x,y,21,14,32,32)||hit(x,y,101,14,32,32)){
                     int inode;
                     if(fd_up(&inode)==0)fd_load(fd_vol,inode);

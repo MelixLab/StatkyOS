@@ -1,4 +1,4 @@
-// NetSvc.exe — user-mode network service host (slot SVC_SLOT, SYSTEM level).
+// NetSvc.stx — user-mode network service host (slot SVC_SLOT, SYSTEM level).
 // It owns the only path from programs to the NIC: clients submit a NetReq
 // through the kernel mailbox (NETREQ), this service performs the work by
 // asking the kernel network driver (NETTX/NETINFO) and posts the reply

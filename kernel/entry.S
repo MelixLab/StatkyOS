@@ -39,6 +39,32 @@ vectors:
     gate %n
     .set n,n+1
 .endr
+# SYSCALL does not switch stacks. Save user RSP without touching user
+# memory, then build the same frame as an interrupt from ring 3.
+# Single CPU only, with interrupts masked by IA32_FMASK on entry.
+.global linux_entry
+linux_entry:
+    mov %rsp,linux_user_rsp(%rip)
+    mov linux_rsp0(%rip),%rsp
+    pushq $0x23
+    pushq linux_user_rsp(%rip)
+    push %r11
+    pushq $0x3b
+    push %rcx
+    pushq $0
+    pushq $49
+    jmp common
+.global compat_entry
+compat_entry:
+    mov %rsp,linux_user_rsp(%rip)
+    mov linux_rsp0(%rip),%rsp
+    pushq $0x23
+    pushq linux_user_rsp(%rip)
+    pushq $0x202
+    pushq $0x1b
+    push %rcx
+    pushq $0
+    pushq $6
 common:
     cld
     push %r15
@@ -65,6 +91,24 @@ launch:
     # Frame* in rdi
 restore:
     mov %rdi,%rsp
+    # The 32-bit clients use flat segments. IRETQ restores CS and SS only;
+    # a ring-0 DS/ES becomes unusable when returning to ring 3. Load the
+    # user data descriptor (GDT index 4, RPL 3) before restoring RAX.
+    # CS follows 15 registers, vector, error code and RIP.
+    testb $3,144(%rsp)
+    jz .Lrestore_regs
+    mov $0x23,%eax
+    mov %ax,%ds
+    mov %ax,%es
+    mov %ax,%fs
+    mov %ax,%gs
+    cmpq $0,linux_fs_base(%rip)
+    je .Lrestore_regs
+    mov linux_fs_base(%rip),%rax
+    xor %edx,%edx
+    mov $0xc0000100,%ecx
+    wrmsr
+.Lrestore_regs:
     pop %rax
     pop %rcx
     pop %rdx

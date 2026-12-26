@@ -1,0 +1,13 @@
+Statky Lab
+
+Open ClickLab.stx, click the blue button and try Reset.
+Open probe.elf to check Linux TLS and SSE2.
+Open statbox.elf to list the 20 commands.
+
+Terminal examples
+  run /home/ClickLab.stx
+  linux /home/probe.elf ok
+  linux /home/statbox.elf uname -a
+  linux ls /
+  linux cat /welcome.txt
+  linux seq 10

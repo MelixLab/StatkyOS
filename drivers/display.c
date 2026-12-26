@@ -88,8 +88,11 @@ static void SYSV paint(const u32 *buf, Rect *r) {
         unsigned srcOff = (r->y + j) * scrw + r->x;
         u32 *dst = (u32 *)((u8 *)fb + (u64)(r->y + j) * stride) + r->x;
         const u32 *src = buf + srcOff;
-        unsigned n = r->w;
-        asm volatile("rep movsl" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
+        // x86-64 permits unaligned pairs. Avoid one string-loop iteration
+        // per 32-bit pixel when streaming a large damaged rectangle.
+        unsigned n = r->w/2;
+        asm volatile("rep movsq" : "+D"(dst), "+S"(src), "+c"(n) :: "memory");
+        if(r->w&1)*dst=*src;
     }
     asm volatile("sfence" ::: "memory");
     if (vmware) svga_update(r->x, r->y, r->w, r->h);
@@ -142,6 +145,7 @@ static int qemu_vga(unsigned dev, unsigned fn, Display *d) {
     vmware = 0;
     gpu_name = "QEMU Standard VGA";
     d->base = base;
+    d->pciSlot = (dev << 3) | fn;
     d->paint = paint;
     d->vendor = 0x1234;
     d->device = 0x1112;
@@ -193,6 +197,7 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
     vmware = 1;
     gpu_name = devid == 0x0710u ? "VMware SVGA 3" : "VMware SVGA II";
     d->base = base;
+    d->pciSlot = (dev << 3) | fn;
     d->paint = paint;
     d->vendor = 0x15ad;
     d->device = devid;
