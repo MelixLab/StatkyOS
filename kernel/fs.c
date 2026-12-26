@@ -74,9 +74,9 @@ static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
             // handshake; reading/writing before it is ready yields garbage.
             if(s && !ata_wait(port,1))return 0;
             if(write){
-                asm volatile("rep outsw":"+S"(buf),"+c"(w):"d"(port+0):"memory");
+                asm volatile("rep outsw":"+S"(buf),"+c"(w):"d"(port):"memory");
             }else{
-                asm volatile("rep insw":"+D"(buf),"+c"(w):"d"(port+0):"memory");
+                asm volatile("rep insw":"+D"(buf),"+c"(w):"d"(port):"memory");
                 sectors++;
             }
             // The read/write operand of REP INSW/OUTSW has already advanced by 512.
@@ -110,7 +110,7 @@ int ata_identify(int vol,DiskInfo *out){
     if(!s || s==255)return 0;
     if(!ata_wait(port,1))return 0;
     static u16 w[256];u16 *p=w;unsigned n=256;
-    asm volatile("rep insw":"+D"(p),"+c"(n):"d"(port+0):"memory");
+    asm volatile("rep insw":"+D"(p),"+c"(n):"d"(port):"memory");
     if(!w[0] || w[0]==0xffff)return 0;
     out->cyls=w[1];out->heads=w[3];
     out->sectors=(u32)w[60]|((u32)w[61]<<16);
@@ -380,7 +380,7 @@ int fs_write(int vol,u32 inode,const void *src,u32 size){
 static unsigned scratch[TASK_SLOTS];
 static unsigned char scratchVol[TASK_SLOTS];
 static int free_inode(int vol,int idx){
-    if(vol>=0 && vol<=1)for(int i=APP_FIRST;i<TASK_SLOTS;i++)
+    if(vol>=0 && vol<IDE_SLOTS)for(int i=APP_FIRST;i<TASK_SLOTS;i++)
         if(scratchVol[i]==(unsigned)vol && scratch[i]==(unsigned)idx)scratch[i]=0;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[idx];

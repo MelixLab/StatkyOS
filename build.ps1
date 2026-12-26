@@ -139,6 +139,13 @@ Invoke-Compiler clang @('--target=x86_64-linux-gnu','-c','linux/probe.S','-o','b
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/probe.elf','build/probe.o')
 $mods+=,@("$PWD/build/linux-tools.elf",'/Linux/bin/statbox.elf')
 $mods+=,@("$PWD/linux/welcome.txt",'/Linux/welcome.txt')
+# Dynamically linked test: libstatky.so in /Linux/lib and dynmain.elf in /Linux/bin.
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIC','-Os','-Wall','-Werror','-c','linux/libstatky.c','-o','build/libstatky.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-soname','libstatky.so','--build-id=none','-o','build/libstatky.so','build/libstatky.o')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-Os','-Wall','-Werror','-c','linux/dynmain.c','-o','build/dynmain.o')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-nostdlib','-no-pie','-Wl,--image-base=0x400000,-build-id=none','-o','build/dynmain.elf','build/linux-start.o','build/dynmain.o','build/libstatky.so')
+$mods+=,@("$PWD/build/dynmain.elf",'/Linux/bin/dynmain.elf')
+$mods+=,@("$PWD/build/libstatky.so",'/Linux/lib/libstatky.so')
 $image=$null
 $image=New-DiskImage $mods
 [IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)

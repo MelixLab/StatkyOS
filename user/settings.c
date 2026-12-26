@@ -249,6 +249,21 @@ static void drive_card(int y,int vol,u32 c){
 static void storage_page(void){
     char b[16];
     heading("存储",1);
+    static DiskList disks;
+    call(DISK_LIST,(u32)&disks);
+    if(disks.count!=2 || !disks.entries[0].mounted || !disks.entries[1].mounted || disks.entries[1].slot!=1){
+        for(unsigned i=0;i<disks.count && i<6;i++){
+            DiskEntry *d=&disks.entries[i];int y=42+60*i;
+            char size[24],model[23];disk_capacity(size,d->mib);
+            memcpy(model,d->model,22);model[22]=0;
+            panel(OX,y,OW,54);
+            lab(OX+16,y+16,d->mounted?volume_title(d->slot):d->slot>=128?"仅识别":"未挂载",INK,0);
+            lab(OX+154,y+16,model,DIM,0);
+            lab(OX+OW-18-mtext(size,0),y+16,size,BLUE,0);
+        }
+        if(disks.count>6)lab(OX+16,410,"在文件管理器中查看全部磁盘",DIM,0);
+        return;
+    }
     drive_card(40,0,BLUE);
     drive_card(156,1,GREEN);
     unsigned total=st.disk0Total;

@@ -18,36 +18,198 @@ typedef struct {
     u64 entry,phoff,shoff;u32 flags;u16 ehsize,phsize,count,shsize,shnum,shstr;
 } ElfHeader;
 typedef struct {u32 type,flags;u64 offset,va,pa,file,mem,align;} Segment;
-static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 dst,u64 *pt){
-    Segment seg[24];unsigned end=0,exec=0;
-    if(e->ident[4]!=2 || e->ident[5]!=1 || e->ident[6]!=1 || e->type!=2 ||
-       e->machine!=62 || e->version!=1 || e->ehsize!=64 || e->phsize!=56 ||
-       !e->count || e->count>24 || e->phoff>size || e->count*56u>size-e->phoff)return 0;
+// ---- In-kernel ELF dynamic linker -----------------------------------------
+// A dynamic executable (ET_DYN/ET_EXEC with PT_DYNAMIC) is loaded together
+// with the shared libraries named by DT_NEEDED. All objects share the task's
+// 4 MiB window at 0x400000, so the linker assigns each library its own base
+// and resolves PLT/GOT relocations without an external ld.so.
+typedef struct {
+    u32 dst, bias;          // slab base and runtime-base-minus-min-vaddr
+    u32 nsym, symtab, strtab; // physical addresses of .dynsym / .dynstr
+    int loaded;
+} DynLib;
+typedef struct {
+    u32 symtab, strtab, rela, relasz, jmprel, pltrelsz;
+} DynInfo;
+static DynLib dynlib[4];
+static unsigned ndynlib;
+static u32 rd32(u32 a){return *(volatile u32*)(u64)a;}
+static u64 rd64(u32 a){return *(volatile u64*)(u64)a;}
+static void wr64(u32 a,u64 v){*(volatile u64*)(u64)a=v;}
+static int str_eq(u32 a,const char *b){
+    for(;;){char c=*(volatile char*)(u64)a++;if(c!=*b)return 0;if(!c)return 1;b++;}
+}
+// File vaddr -> physical address in the destination window.
+static u32 rv2p(DynLib *l,u64 v){return l->dst+(u32)(v+l->bias-0x400000);}
+// Resolve an external symbol by name across the loaded libraries.
+static u64 sym_lookup(const char *name){
+    for(unsigned k=0;k<ndynlib;k++){
+        DynLib *l=dynlib+k;
+        if(!l->loaded)continue;
+        for(unsigned i=1;i<l->nsym;i++){
+            u32 sym=l->symtab+i*24;
+            u32 nm=rd32(sym);
+            if(!nm)continue;
+            if(!str_eq(l->strtab+nm,name))continue;
+            u16 shndx=(u16)(rd32(sym+4)>>16);
+            if(shndx==0)continue;          // undefined symbol
+            return rd64(sym+8)+l->bias;     // st_value + bias
+        }
+    }
+    return 0;
+}
+// Write the vaddr of undefined-symbol resolution into each relocation slot.
+static int do_relocs(DynLib *rec,u32 rela,u32 relasz){
+    if(!rela||!relasz)return 1;
+    for(u32 o=0;o+24<=relasz;o+=24){
+        u32 rp=rela+o;
+        u64 off=rd64(rp), info=rd64(rp+8), add=rd64(rp+16);
+        u32 type=(u32)(info&0xffffffff), sym=(u32)(info>>32);
+        u32 target=rv2p(rec,off);
+        if(type==8){                        // R_X86_64_RELATIVE
+            wr64(target,add+rec->bias);
+        }else if(type==7 || type==6){       // JUMP_SLOT / GLOB_DAT
+            u32 nm=rd32(rec->symtab+sym*24);
+            u64 v=sym_lookup((const char*)(u64)(rec->strtab+nm));
+            if(!v)return 0;
+            wr64(target,v);
+        }else return 0;                     // relocation type unsupported
+    }
+    return 1;
+}
+// Count .dynsym entries via section headers (the only reliable count).
+static u32 dynsym_count(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
+    if(!e->shoff||!e->shnum||e->shnum>64||e->shoff>size||(u64)e->shnum*64>size-e->shoff)return 0;
+    static u8 sh[64*64];
+    if(fs_read_at(vol,inode,(u32)e->shoff,(void*)sh,e->shnum*64)<0)return 0;
+    for(unsigned i=0;i<e->shnum;i++){
+        u8 *s=sh+i*64;
+        if(*(u32*)(s+4)==11)return (u32)(*(u64*)(s+32)/24); // SHT_DYNSYM
+    }
+    return 0;
+}
+// Parse the PT_DYNAMIC table: fill pointers and collect DT_NEEDED names.
+static void parse_dyn(DynLib *rec,u32 dynp,DynInfo *di,char needed[][48],unsigned *nneed){
+    u32 strtab=0;
+    for(u32 p=dynp;p<dynp+4096;p+=16){u64 tag=rd64(p),val=rd64(p+8);if(tag==0)break;if(tag==5)strtab=rv2p(rec,val);}
+    di->symtab=di->strtab=di->rela=di->relasz=di->jmprel=di->pltrelsz=0;
+    rec->strtab=strtab;
+    for(u32 p=dynp;p<dynp+4096;p+=16){
+        u64 tag=rd64(p),val=rd64(p+8);
+        if(tag==0)break;
+        if(tag==6)di->symtab=rv2p(rec,val);
+        else if(tag==5)di->strtab=rv2p(rec,val);
+        else if(tag==7)di->rela=rv2p(rec,val);
+        else if(tag==8)di->relasz=(u32)val;
+        else if(tag==23)di->jmprel=rv2p(rec,val);
+        else if(tag==2)di->pltrelsz=(u32)val;
+        else if(tag==1 && strtab && *nneed<4){
+            char *d=needed[(*nneed)++];
+            u32 sp=strtab+(u32)val;unsigned j=0;
+            while(j<47){char c=*(volatile char*)(u64)(sp+j);d[j]=c;if(!c)break;j++;}
+            d[j]=0;
+        }
+    }
+    rec->symtab=di->symtab;
+}
+// Load one ELF's LOAD segments at runtime `base` into the shared window.
+static int load_segments(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 dst,u64 *pt,u32 base,DynLib *rec,u32 *outend){
+    Segment seg[24];
+    if(e->ident[4]!=2||e->ident[5]!=1||e->ident[6]!=1||(e->type!=2&&e->type!=3)||
+       e->machine!=62||e->version!=1||e->ehsize!=64||e->phsize!=56||
+       !e->count||e->count>24||e->phoff>size||e->count*56u>size-e->phoff)return 0;
     if(fs_read_at(vol,inode,e->phoff,(void*)seg,e->count*56)<0)return 0;
-    linux_phdr=linux_phnum=0;
+    u64 minva=~0ull;
+    for(unsigned i=0;i<e->count;i++){Segment *p=seg+i;if(p->type==1&&p->mem&&p->va<minva)minva=p->va;}
+    if(minva==~0ull)return 0;
+    u32 bias=(u32)(base-minva);
+    unsigned end=0;
     for(unsigned i=0;i<e->count;i++){
         Segment *p=seg+i;
-        if(p->type==2 || p->type==3)return 0;
-        if(p->type!=1 || !p->mem)continue;
-        if(p->va<0x400000+end || p->va>=0x7e0000 || p->mem>0x7e0000-p->va ||
-           p->offset>size || p->file>size-p->offset || p->file>p->mem ||
-           ((p->va^p->offset)&4095) || (p->flags&3)==3)return 0;
-        if(p->offset<=e->phoff && e->phoff+56*e->count<=p->offset+p->file){
-            linux_phdr=p->va+e->phoff-p->offset;linux_phnum=e->count;
+        if(p->type!=1||!p->mem)continue;
+        u64 rv=p->va+bias;
+        if(rv<0x400000||rv+p->mem>0x7e0000||p->offset>size||p->file>size-p->offset||
+           p->file>p->mem||((p->va^p->offset)&4095)||(p->flags&3)==3)return 0;
+        unsigned off=(u32)(rv-0x400000);
+        if(off+p->mem>end)end=off+(u32)p->mem;
+    }
+    for(unsigned i=0;i<e->count;i++){
+        Segment *p=seg+i;
+        if(p->type!=1||!p->mem)continue;
+        unsigned off=(u32)(p->va+bias-0x400000);
+        if(p->file&&fs_read_at(vol,inode,p->offset,(void*)(dst+off),p->file)<0)return 0;
+        for(u32 j=0;j<(u32)(p->mem-p->file);j++)*(u8*)(dst+off+p->file+j)=0;
+        if(pt&&!(p->flags&2))for(unsigned j=off&~4095u;j<off+p->mem;j+=4096)pt[j>>12]&=~2ULL;
+    }
+    rec->dst=dst;rec->bias=bias;rec->loaded=1;rec->nsym=0;rec->symtab=0;rec->strtab=0;
+    if(outend)*outend=(end+4095)&~4095u;
+    return 1;
+}
+static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 dst,u64 *pt){
+    DynLib main; u32 end=0;
+    if(!load_segments(vol,inode,size,e,dst,pt,0x400000,&main,&end))return 0;
+    // Entry must lie in an executable LOAD segment.
+    int exec=0;
+    {
+        Segment seg[24];
+        if(fs_read_at(vol,inode,e->phoff,(void*)seg,e->count*56)>=0){
+            u32 bias=main.bias;
+            for(unsigned i=0;i<e->count;i++){
+                Segment *p=seg+i;
+                if(p->type!=1||!p->mem)continue;
+                u64 rv=p->va+bias;
+                if(rv<=e->phoff && e->phoff+56u*e->count<=rv+p->file)linux_phdr=(u32)(rv+e->phoff-p->offset),linux_phnum=e->count;
+                if((p->flags&1)&&e->entry+bias>=rv&&e->entry+bias-rv<p->file)exec=1;
+            }
         }
-        end=(p->va+p->mem-0x400000+4095)&~4095u;
-        if((p->flags&1) && e->entry>=p->va && e->entry-p->va<p->file)exec=1;
     }
     if(!exec)return 0;
-    for(unsigned i=0;i<e->count;i++){
-        Segment *p=seg+i;
-        if(p->type!=1 || !p->mem)continue;
-        unsigned off=p->va-0x400000;
-        if(p->file && fs_read_at(vol,inode,p->offset,(void*)(dst+off),p->file)<0)return 0;
-        if(!(p->flags&2))for(unsigned j=off&~4095u;j<off+p->mem;j+=4096)pt[j>>12]&=~2ULL;
+    // Locate PT_DYNAMIC, if any.
+    u32 dynp=0;
+    {
+        Segment seg[24];
+        if(fs_read_at(vol,inode,e->phoff,(void*)seg,e->count*56)>=0)
+            for(unsigned i=0;i<e->count;i++){
+                Segment *p=seg+i;
+                if(p->type==2){dynp=dst+(u32)(p->va+main.bias-0x400000);break;}
+            }
     }
+    if(!dynp){
+        loaded_linux=end;loaded_kb=end/1024;loaded_pe32=0;load_error=0;
+        return (u32)(e->entry+main.bias);
+    }
+    // Resolve DT_NEEDED libraries, then relocate everything.
+    DynInfo di; char needed[4][48]; unsigned nneed=0;
+    main.nsym=0; parse_dyn(&main,dynp,&di,needed,&nneed);
+    ndynlib=0;
+    u32 cursor=0x400000+((end+0xffff)&~0xffffu);
+    for(unsigned n=0;n<nneed;n++){
+        char path[96]="/Linux/lib/"; unsigned j=11;
+        for(unsigned k=0;needed[n][k]&&j<sizeof path-1;k++)path[j++]=needed[n][k];
+        path[j]=0;
+        u32 li; if(fs_lookup(0,path,&li)<0)return 0;
+        u32 lsz=fs_size(0,li); static u8 lhdr[64];
+        if(lsz<64||fs_read_at(0,li,0,lhdr,64)<0)return 0;
+        ElfHeader *le=(ElfHeader*)lhdr;
+        DynLib *lib=dynlib+ndynlib;
+        u32 lend=0;
+        if(!load_segments(0,li,lsz,le,dst,0,cursor,lib,&lend))return 0;
+        lib->nsym=dynsym_count(0,li,lsz,le);
+        // The library's own dynamic table.
+        Segment seg[24]; u32 ldynp=0;
+        if(fs_read_at(0,li,le->phoff,(void*)seg,le->count*56)>=0)
+            for(unsigned i=0;i<le->count;i++){Segment *p=seg+i;if(p->type==2){ldynp=dst+(u32)(p->va+lib->bias-0x400000);break;}}
+        unsigned nn2=0; DynInfo ldi; char lneed[4][48];
+        if(ldynp)parse_dyn(lib,ldynp,&ldi,lneed,&nn2);
+        ndynlib++;
+        if(ldynp && !do_relocs(lib,ldi.rela,ldi.relasz))return 0;
+        cursor=0x400000+((lend+0xffff)&~0xffffu);
+    }
+    main.nsym=dynsym_count(vol,inode,size,e);
+    if(!do_relocs(&main,di.jmprel,di.pltrelsz))return 0;
+    if(!do_relocs(&main,di.rela,di.relasz))return 0;
     loaded_linux=end;loaded_kb=end/1024;loaded_pe32=0;load_error=0;
-    return e->entry;
+    return (u32)(e->entry+main.bias);
 }
 u32 load_module(const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
     return load_volume(0,path,dest,base,limit,pt);

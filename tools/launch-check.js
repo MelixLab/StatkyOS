@@ -9,10 +9,21 @@ function send(execute,args={}){
   vm.stdin.write(JSON.stringify({execute,arguments:args,id:n})+'\n');
  });
 }
+const third=process.argv.includes('--third');
+const sata=process.argv.includes('--sata');
+const storage=sata||process.argv.includes('--disks');
+const extra=sata?['-device','ich9-ahci,id=ahci']:[];
+if(third)extra.push('-drive','file=build/launch-scratch.img,format=raw,if=ide,index=2,snapshot=on');
+if(storage)for(const i of [0,1]){
+ const file='build/Statky-Storage/Data'+(4+2*i)+'.vmdk';
+ assert(fs.existsSync(file),'Export Statky-Storage with -Samples -StorageDemo first');
+ extra.push('-drive','file='+file+',format=vmdk,snapshot=on,'+(sata?'if=none,id=d'+i:'if=ide,index='+(2+i)));
+ if(sata)extra.push('-device','ide-hd,drive=d'+i+',bus=ahci.'+i);
+}
 const persist=process.argv.includes('--persist');
 async function boot(image='build/Statky.img'){
  fs.writeFileSync('build/launch.log','');
- vm=spawn('qemu/qemu-system-x86_64.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu64','-m','512','-vga','vmware','-net','none',...(gpu?['-device','virtio-gpu-gl-pci','-display','egl-headless']:['-display','none']),'-qmp','stdio','-serial','file:build/launch.log','-drive','file='+image+',format=raw,if=ide'+(persist?'':',snapshot=on'),'-drive','file=build/launch-scratch.img,format=raw,if=ide,index=1'],{windowsHide:true});
+ vm=spawn('qemu/qemu-system-x86_64.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu64','-m','512','-vga','vmware','-net','none',...(gpu?['-device','virtio-gpu-gl-pci','-display','egl-headless']:['-display','none']),'-qmp','stdio','-serial','file:build/launch.log','-drive','file='+image+',format=raw,if=ide'+(persist?'':',snapshot=on'),'-drive',(storage||third)?'file=build/Statky-Storage/Home.vmdk,format=vmdk,if=ide,index=1,snapshot=on':'file=build/launch-scratch.img,format=raw,if=ide,index=1',...extra],{windowsHide:true});
  vm.stderr.pipe(process.stderr);
  vm.on('close',code=>{
   if(pending.size){console.error('QEMU exited during QMP request',code);process.exitCode=1;}
@@ -135,6 +146,24 @@ async function test(){
  if(process.argv.includes('--drag'))return dragCheck(snap);
  if(gpu)return gpuCheck(snap);
  const command=async str=>type([...str].map(c=>c==='.'?'dot':c===' '?'spc':c==='/'?'slash':c==='-'?'minus':c).concat('ret'));
+ if(third){
+  await click(416,357);await snap('ThirdDisk');
+  await click(676,692);await sleep(620);await command('cd /disk2');await command('ls');
+  await snap('ThirdList');await command('run demo.stx');await sleep(800);await quit();
+  const log=fs.readFileSync('build/launch.log','utf8');
+  assert(log.includes('Disk2 mounted') && log.includes('/Demo.stx') && !log.includes('User exception'),log);
+  console.log('PASS third disk mount and launch');return;
+ }
+ if(storage){
+  await snap(sata?'Sata':'Disks');
+  await click(676,692);await sleep(600);await command('disks');await snap(sata?'SataList':'DiskList');
+  await quit();
+  const log=fs.readFileSync('build/launch.log','utf8');
+  assert(log.includes('Desktop frame') && !/Fault |User exception|STATKY STOP/.test(log),log);
+  assert.strictEqual((log.match(/disk detected/g)||[]).length,2,log);
+  assert.strictEqual((log.match(/BIOS disk detected/g)||[]).length,sata?2:0,log);
+  console.log('PASS storage inventory');return;
+ }
  if(process.argv.includes('--linux')){
   await click(676,692);await sleep(650);
   const commands=['linux uname -a','linux ls /','linux cat /welcome.txt','linux wc /welcome.txt','linux seq 3','linux id'];

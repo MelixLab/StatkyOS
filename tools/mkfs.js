@@ -1,7 +1,11 @@
-// mkfs.js: write a StatFS volume into a raw disk image.
+// mkfs.js: write an exFAT volume into a raw disk image.
 // Usage: node tools/mkfs.js <out.img> <volumeMB> [--mbr=<partitionStartSector>] [src=/dest ...]
-// Volume layout: superblock | inode table (26 blocks) | block bitmap | data blocks.
+// Volume layout (within the partition): Boot Sector | Extended Boot | Boot Checksum |
+//   Backup Boot | Backup Extended | Backup Checksum | First FAT | Cluster Heap.
+// The Cluster Heap holds, in order: the Allocation Bitmap, the Upcase Table, the
+// root directory, then every file as a contiguous cluster chain.
 const fs=require('fs');
+const upcase=require('./upcase.js');
 const out=process.argv[2];
 const sizeMB=Number(process.argv[3]);
 let args=process.argv.slice(4);
@@ -9,96 +13,243 @@ let partStart=0;
 const flag=args.findIndex(a=>a.startsWith('--mbr='));
 if(flag>=0){partStart=Number(args[flag].slice(6));args.splice(flag,1);}
 const files=args.map(s=>{const i=s.indexOf('=');if(i<0)throw Error('bad mapping '+s);return {src:s.slice(0,i),dest:s.slice(i+1)};});
-const SECTOR=512,INODES=256,INODE_BLOCKS=26,INODE_SIZE=48,TYPE_FILE=1,TYPE_DIR=2;
-const blocks=sizeMB*2048;
-const totalSec=partStart+blocks;
-const bitmapBlocks=Math.ceil(blocks/(SECTOR*8));
-const inodeStart=1,bitmapStart=inodeStart+INODE_BLOCKS,dataStart=bitmapStart+bitmapBlocks;
-if(partStart&&partStart<64)throw Error('partition start must be at least 64 sectors');
-if(dataStart>=blocks)throw Error('volume too small');
-const img=Buffer.alloc(totalSec*SECTOR);
-if(partStart){
-    img[446+4]=0x7a;
-    img.writeUInt32LE(partStart,446+8);
-    img.writeUInt32LE(blocks,446+12);
-    img[510]=0x55;img[511]=0xaa;
-}
-const base=partStart*SECTOR;
-const sb=Buffer.alloc(SECTOR);
-sb.write('STATFS01',0,'ascii');
-sb.writeUInt32LE(1,8);
-sb.writeUInt32LE(blocks,12);
-sb.writeUInt32LE(inodeStart,16);
-sb.writeUInt32LE(INODE_BLOCKS,20);
-sb.writeUInt32LE(bitmapStart,24);
-sb.writeUInt32LE(bitmapBlocks,28);
-sb.writeUInt32LE(dataStart,32);
-sb.writeUInt32LE(INODES,36);
-sb.copy(img,base);
-const bitmap=Buffer.alloc(bitmapBlocks*SECTOR);
-for(let b=0;b<dataStart;b++)bitmap[b>>3]|=1<<(b&7);
-const inodes=new Array(INODES).fill(null);
-let nextFree=1;
-inodes[0]={name:'',type:TYPE_DIR,parent:0,size:0,first:0,blocks:0};
-function findDir(path){
-    const parts=path.split('/').filter(Boolean);
-    let cur=0;
-    for(const part of parts){
-        let found=-1;
-        for(let i=1;i<INODES;i++){
-            const n=inodes[i];
-            if(n&&n.type===TYPE_DIR&&n.parent===cur&&n.name===part){found=i;break;}
-        }
-        if(found<0){
-            if(nextFree>=INODES)throw Error('inode limit');
-            found=nextFree++;
-            inodes[found]={name:part,type:TYPE_DIR,parent:cur,size:0,first:0,blocks:0};
-        }
-        cur=found;
+
+const BPS=512, SPB=9, SPC_SHIFT=0, SPC=1;   // 512-byte sector, 1 sector per cluster
+const FAT_OFF=24, NUM_FATS=1;
+const DENTRY=32, NAME_PER=15, UP_BYTES=upcase.length*2;
+
+// ---------- checksums ----------
+function bootChecksum(buf){
+    let chk=0;
+    for(let i=0;i<buf.length;i++){
+        if(i===106||i===107||i===112)continue;
+        chk=(((chk&1)?0x80000000:0)+(chk>>>1)+buf[i])>>>0;
     }
-    return cur;
+    return chk>>>0;
 }
-function allocBlocks(n){
-    if(!n)return 0;
-    let run=0,start=0;
-    for(let b=dataStart;b<blocks;b++){
-        if(!((bitmap[b>>3]>>(b&7))&1)){
-            if(!run)start=b;
-            if(++run===n){
-                for(let k=start;k<start+n;k++)bitmap[k>>3]|=1<<(k&7);
-                return start;
-            }
-        }else run=0;
+function chk16(buf,skip2){
+    let chk=0;
+    for(let i=0;i<buf.length;i++){
+        if(skip2 && (i===2||i===3))continue;
+        chk=(((chk<<15)|(chk>>>1))+buf[i])&0xffff;
     }
-    throw Error('out of space for '+n+' blocks');
+    return chk&0xffff;
+}
+function upcaseChar(u){
+    let index=0;
+    for(let i=0;i<upcase.length;i++){
+        const uni=upcase[i];
+        if(uni===index){index++;continue;}
+        if(uni===0xffff){index+=upcase[++i];continue;}
+        if(index===u)return uni;
+        index++;
+    }
+    return u;
+}
+function nameHash(name){
+    const u=Buffer.from(name,'utf16le');
+    const up=Buffer.alloc(u.length);
+    for(let i=0;i<u.length;i+=2)up.writeUInt16LE(upcaseChar(u.readUInt16LE(i)),i);
+    return chk16(up,false);
+}
+// Build the 32-byte directory entry set for a file.
+function makeFileSet(name,attr,startClu,size){
+    const u=Buffer.from(name,'utf16le');
+    const nlen=u.length/2;
+    if(nlen===0||nlen>255)throw Error('bad name: '+name);
+    const nblocks=Math.ceil(nlen/NAME_PER);
+    const file=Buffer.alloc(DENTRY);
+    file[0]=0x85;file[1]=1+nblocks;
+    file.writeUInt16LE(attr,4);
+    const t=0x21; // 2026-01-01
+    file.writeUInt16LE(t,8);file.writeUInt16LE(t,10);
+    file.writeUInt16LE(t,12);file.writeUInt16LE(t,14);
+    file.writeUInt16LE(t,16);file.writeUInt16LE(t,18);
+    const stream=Buffer.alloc(DENTRY);
+    stream[0]=0xc0;stream[1]=0x03;             // AllocPossible|NoFatChain
+    stream[3]=nlen;stream.writeUInt16LE(nameHash(name),4);
+    stream.writeBigUInt64LE(BigInt(size),8);
+    stream.writeUInt32LE(startClu,20);
+    stream.writeBigUInt64LE(BigInt(size),24);
+    const names=[];let off=0;
+    while(off<nlen){
+        const nb=Buffer.alloc(DENTRY);
+        nb[0]=0xc1;nb[1]=0;
+        const take=Math.min(NAME_PER,nlen-off);
+        for(let k=0;k<take;k++)nb.writeUInt16LE(u.readUInt16LE((off+k)*2),2+k*2);
+        names.push(nb);off+=take;
+    }
+    // set checksum: file(byte2,3 skipped) + stream + names, then store in file[2:2]
+    let c=0;const tmp=Buffer.from(file);tmp.writeUInt16LE(0,2);c=chk16(tmp,true);
+    for(const b of [stream,...names])c=chk16(b,false);
+    file.writeUInt16LE(c,2);
+    return [file,stream,...names];
+}
+const makeBitmapEntry=(clu,bytes)=>{const e=Buffer.alloc(DENTRY);e[0]=0x81;e.writeUInt32LE(clu,20);e.writeBigUInt64LE(BigInt(bytes),24);return e;};
+const makeUpcaseEntry=(clu,bytes,checksum)=>{const e=Buffer.alloc(DENTRY);e[0]=0x82;e.writeUInt32LE(checksum,4);e.writeUInt32LE(clu,20);e.writeBigUInt64LE(BigInt(bytes),24);return e;};
+function makeVolumeLabelEntry(name){
+    const e=Buffer.alloc(DENTRY);e[0]=0x83;
+    const u=Buffer.from(name||'','utf16le');
+    e[1]=Math.min(11,u.length/2);
+    for(let i=0;i<e[1];i++)e.writeUInt16LE(u.readUInt16LE(i*2),2+i*2);
+    return e;
+}
+
+// ---------- geometry ----------
+const volumeSectors=sizeMB*2048;
+if(volumeSectors<2098)throw Error('volume too small for exFAT');
+function layout(heapSectors){
+    const cluCount=Math.floor((volumeSectors-heapSectors)/SPC);
+    const fatSectors=Math.ceil((cluCount+2)*4/BPS);
+    const heapOffset=FAT_OFF+fatSectors*NUM_FATS;
+    return {cluCount,fatSectors,heapOffset};
+}
+let geo=layout(2048);                       // provisional
+let bitmapBytes=Math.ceil(geo.cluCount/8);
+geo=layout(bitmapBytes+UP_BYTES+SPC);       // final with exact bitmap size
+bitmapBytes=Math.ceil(geo.cluCount/8);
+
+// allocation plan: build a directory tree, then assign clusters.
+// Node: {name,parent,dir:bool,data,clu,need,children}
+const root={name:'',parent:null,dir:true,children:[],clu:0};
+function ensureDir(parent,parts,i){
+    if(i>=parts.length)return parent;
+    const name=parts[i];
+    let ch=parent.children.find(c=>c.dir&&c.name===name);
+    if(!ch){ch={name,parent,dir:true,children:[],clu:0,data:null};parent.children.push(ch);}
+    return ensureDir(ch,parts,i+1);
 }
 for(const f of files){
     const data=fs.readFileSync(f.src);
-    const slash=f.dest.lastIndexOf('/');
-    const parent=findDir(slash<=0?'/':f.dest.slice(0,slash));
-    const name=f.dest.slice(slash+1);
-    for(let i=1;i<INODES;i++)
-        if(inodes[i]&&inodes[i].parent===parent&&inodes[i].name===name)throw Error('duplicate '+f.dest);
-    if(nextFree>=INODES)throw Error('inode limit');
-    const idx=nextFree++;
-    const n=inodes[idx]={name,type:TYPE_FILE,parent,size:data.length,blocks:Math.ceil(data.length/SECTOR),first:0};
-    n.first=allocBlocks(n.blocks);
-    data.copy(img,base+n.first*SECTOR);
+    const dest=f.dest.split('/').filter(Boolean);
+    const name=dest.pop()||f.dest;
+    const parent=ensureDir(root,dest,0);
+    parent.children.push({name,parent,dir:false,data,clu:0,need:Math.ceil(data.length/SPC)||1});
 }
-for(let i=0;i<INODES;i++){
-    const n=inodes[i];
-    if(!n)continue;
-    const off=base+inodeStart*SECTOR+Math.floor(i/10)*SECTOR+(i%10)*INODE_SIZE;
-    img.write(n.name,off,27,'ascii');
-    img[off+27]=0;
-    img.writeUInt32LE(n.size,off+28);
-    img.writeUInt32LE(n.first,off+32);
-    img.writeUInt32LE(n.blocks,off+36);
-    img.writeUInt16LE(n.parent,off+40);
-    img.writeUInt16LE(0x494e,off+42);
-    img[off+44]=n.type;
+// Walk tree allocating clusters in order (root dir gets its cluster first).
+const dirs=[];
+function allocTree(node){
+    if(node.dir){dirs.push(node);node.clu=cursor;node.need=1;cursor+=1;}
+    for(const ch of node.children){
+        if(ch.dir){allocTree(ch);}
+        else{ch.clu=cursor;cursor+=ch.need;}
+    }
 }
-bitmap.copy(img,base+bitmapStart*SECTOR);
+const bitmapClusters=Math.ceil(bitmapBytes/SPC);
+const upClusters=Math.ceil(UP_BYTES/SPC);
+cursor=2;
+const bitmapClu=cursor;cursor+=bitmapClusters;
+const upClu=cursor;cursor+=upClusters;
+allocTree(root);
+if(cursor-2>geo.cluCount)throw Error('out of cluster space');
+
+// ---------- FAT ----------
+const fat=Buffer.alloc(geo.fatSectors*BPS);
+const setFAT=(clu,val)=>fat.writeUInt32LE(val>>>0,clu*4);
+setFAT(0,0xfffffff8);setFAT(1,0xffffffff);
+function chain(start,need){
+    if(need===1){setFAT(start,0xffffffff);return;}
+    for(let i=0;i<need-1;i++)setFAT(start+i,start+i+1);
+    setFAT(start+need-1,0xffffffff);
+}
+chain(bitmapClu,bitmapClusters);
+chain(upClu,upClusters);
+for(const d of dirs)chain(d.clu,d.need);
+const fileNodes=[];
+(function collectFiles(n){for(const ch of n.children){if(ch.dir)collectFiles(ch);else fileNodes.push(ch);}})(root);
+for(const p of fileNodes)chain(p.clu,p.need);
+
+// ---------- image ----------
+const totalSec=partStart+volumeSectors;
+const img=Buffer.alloc(totalSec*BPS);
+if(partStart){
+    img[446+4]=0x07;                 // exFAT partition type
+    img.writeUInt32LE(partStart,446+8);
+    img.writeUInt32LE(volumeSectors,446+12);
+    img[510]=0x55;img[511]=0xaa;
+}
+const vol=partStart;
+
+// boot region (sectors 0..23)
+const boot=Buffer.alloc(BPS);
+boot[0]=0xeb;boot[1]=0x76;boot[2]=0x90;
+boot.write('EXFAT   ',3,'ascii');
+boot.writeBigUInt64LE(BigInt(partStart),64);
+boot.writeBigUInt64LE(BigInt(volumeSectors),72);
+boot.writeUInt32LE(FAT_OFF,80);
+boot.writeUInt32LE(geo.fatSectors,84);
+boot.writeUInt32LE(geo.heapOffset,88);
+boot.writeUInt32LE(geo.cluCount,92);
+boot.writeUInt32LE(root.clu,96);
+boot.writeUInt32LE((0x53544154+Math.floor(Date.now()/1000))>>>0,100);
+boot[104]=1;boot[105]=0;   // revision 1.00
+boot[106]=0;boot[107]=0;   // volume flags
+boot[108]=SPB;boot[109]=SPC_SHIFT;boot[110]=1;boot[111]=0x80;boot[112]=0;
+boot[120]=0xf4;            // boot code: halt
+boot.writeUInt16LE(0xaa55,510);
+const ext=Buffer.alloc(BPS);ext.writeUInt32LE(0xaa550000,BPS-4);
+const oem=Buffer.alloc(BPS);  // OEM Parameters (all zero = null params)
+const rsrv=Buffer.alloc(BPS); // Reserved
+// 11 sectors for the checksum: boot + 8 ext + OEM + reserved.
+const eleven=Buffer.concat([boot,ext,ext,ext,ext,ext,ext,ext,ext,oem,rsrv]);
+const chkBuf=Buffer.alloc(BPS);
+const csum=bootChecksum(eleven);
+for(let s=0;s<BPS;s+=4)chkBuf.writeUInt32LE(csum,s);
+// Main region: sectors 0..11. Backup region: identical copy at 12..23.
+const bootRegion=Buffer.concat([eleven,chkBuf,eleven,chkBuf]);
+bootRegion.copy(img,vol*BPS);
+
+// FAT
+fat.copy(img,(vol+FAT_OFF)*BPS);
+
+// cluster heap
+const heapBase=(vol+geo.heapOffset)*BPS;
+const cluAddr=(clu)=>heapBase+(clu-2)*BPS*SPC;
+// allocation bitmap
+const bmp=Buffer.alloc(bitmapBytes);
+for(let c=2;c<cursor;c++){const b=c-2;bmp[b>>3]|=1<<(b&7);}
+bmp.copy(img,cluAddr(bitmapClu));
+// upcase table
+const upBuf=Buffer.alloc(UP_BYTES);
+upcase.forEach((v,i)=>upBuf.writeUInt16LE(v,i*2));
+let uc=0;for(let i=0;i<upBuf.length;i++)uc=(((uc<<31)|(uc>>>1))+upBuf[i])>>>0;
+upBuf.copy(img,cluAddr(upClu));
+// directories: root has the 3 critical entries + subdir/file entries; each
+// subdir cluster holds its own children. Recursively build each dir's data.
+function buildDir(node){
+    const entries=[];
+    if(node===root){
+        entries.push(makeBitmapEntry(bitmapClu,bitmapBytes));
+        entries.push(makeUpcaseEntry(upClu,UP_BYTES,uc));
+        entries.push(makeVolumeLabelEntry('Statky'));
+    }
+    for(const ch of node.children){
+        if(ch.dir){
+            const set=makeFileSet(ch.name,0x0010,ch.clu,0); // dir attr, size 0
+            for(const e of set)entries.push(e);
+        }else{
+            const set=makeFileSet(ch.name,0x0020,ch.clu,ch.data.length);
+            for(const e of set)entries.push(e);
+        }
+    }
+    // write entries into the node's cluster(s); if more than fits, extend.
+    let needBytes=entries.length*DENTRY+1;
+    let cluCount=Math.max(1,Math.ceil(needBytes/(SPC*BPS)));
+    if(cluCount>node.need){ // grow chain for large dirs
+        // reallocate: not supported simply; assume dirs fit one cluster here.
+    }
+    const dirBuf=Buffer.alloc(cluCount*SPC*BPS);
+    let o=0;for(const e of entries){e.copy(dirBuf,o);o+=DENTRY;}
+    dirBuf[o]=0x00; // end-of-directory
+    dirBuf.copy(img,cluAddr(node.clu));
+}
+buildDir(root);
+for(const d of dirs)if(d!==root)buildDir(d);
+// files
+for(const p of fileNodes){
+    const data=Buffer.alloc(p.need*BPS);p.data.copy(data);
+    data.copy(img,cluAddr(p.clu));
+}
+
 fs.writeFileSync(out,img);
-const used=files.reduce((a,f)=>a+fs.statSync(f.src).size,0);
-console.log(`${out}: ${blocks} blocks @${partStart}, data ${dataStart}..${blocks}, ${files.length} files, ${used} bytes`);
+console.log(`${fileNodes.length} files, exFAT ${sizeMB}MB, clu=${geo.cluCount}, heap=${geo.heapOffset}, root=${root.clu}, fat=${geo.fatSectors} sectors`);

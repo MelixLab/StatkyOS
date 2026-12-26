@@ -19,6 +19,7 @@ typedef struct {
     u8 mac[6];
     char name[24];
     int (SYSV *ntp)(unsigned *utc);
+    u32 mmio; // MMIO BAR physical base (e1000), 0 when port I/O is used
 } Net;
 extern Display video;
 extern Input input;
