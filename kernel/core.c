@@ -168,7 +168,7 @@ static void svc_init(void){
 // ---- User-mode network service mailbox ------------------------------------
 // Applications may call NETREQ/NETPOLL/NETREPLY. The kernel brokers the request
 // to the NetSvc process (slot SVC_SLOT), which owns the only path to drivers.
-static struct { unsigned active,taken,owner,op,ip; } netReq;
+static struct { unsigned active,taken,owner,op,ip; char text[28]; } netReq;
 static unsigned netDone;
 static NetReq netReply;
 static unsigned heartbeat[COUNT],pending[COUNT],wakeAt[COUNT];
@@ -376,6 +376,7 @@ extern unsigned loaded_linux;
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     Task *p=tasks+i;
     elapsed[i]=0;
+    linux_release(i);
     for(unsigned j=0;j<sizeof(LinuxState);j++)((volatile u8*)&linux_state[i])[j]=0;
     p->pd[0][2]=p->pd[0][3]=0;
     for(unsigned j=0;j<sizeof p->fx;j++)((volatile u8*)p->fx)[j]=0;
@@ -395,6 +396,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     p->pml4[0]=(u64)p->pdpt|7;
     for(int k=0;k<4;k++)p->pdpt[k]=(u64)p->pd[k]|7;
     map_page2m(p,0x1000000,0x1000000,0x83);
+    for(unsigned addr=0x1200000;addr<0x1a00000;addr+=0x200000)
+        map_page2m(p,addr,addr,0x83);
     map_page2m(p,0,0,0x83);
     map_page2m(p,0x200000,0x200000,0x83);
     // The 4 MiB user region spans two 2 MiB PDEs; pt[0..511] and pt[512..1023]
@@ -501,10 +504,12 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             for(unsigned j=0;path[j];j++)if(path[j]=='/')name=path+j+1;
             message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
         }
+        linux_build_slot=i;
         f->ip=load_volume(vol,path,dst,BASE,0x3e0000,p->pt);
         if(loaded_linux && (i==SVC_SLOT || i<APP_FIRST))f->ip=0;
+        linux_image_finish(i,f->ip!=0);
         if(!f->ip){
-            const char *why=load_error==3?"仅支持静态链接的 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
+            const char *why=load_error==3?"无法加载 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
             if(post_box(0,MSG_ERROR,path,why))post_box(0,MSG_ERROR,"加载失败",why);
             if(paging)unmap_scratch();
             p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;
@@ -836,6 +841,7 @@ static int syscall(Task *p,unsigned op,u32 a){
             create(i,tasks[i].caps,0,0);
             if(!tasks[i].alive)return -1;
         }else{
+            linux_release(i);
             logline("Process closed by user");
             tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=0;
         }
@@ -866,7 +872,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(ticks-scanTick>=10){
             scanTick=ticks;
             memScan=memScan>=COUNT-1?0:memScan+1;
-            stats.proc[memScan].privateKB=tasks[memScan].alive?resident_kb(memScan):0;
+            stats.proc[memScan].privateKB=tasks[memScan].alive?(linux_state[memScan].brk?linux_private_kb(memScan):resident_kb(memScan)):0;
         }
         if(!scanDone || ticks-censusTick>=100){
             scanDone=1;censusTick=ticks;
@@ -1089,6 +1095,7 @@ static int syscall(Task *p,unsigned op,u32 a){
             WinStyle *w=(WinStyle*)a;
             flags=w->flags&(STYLE_FUSED|STYLE_BORDERLESS);color=w->color&0xffffff;
             if(!(flags&STYLE_FUSED))color=0;
+            stats.styleDrag[current]=w->dragFrom;
         }
         stats.styleFlags[current]=flags;stats.styleColor[current]=color;
         if(current)tasks[0].sleeping=0;
@@ -1197,6 +1204,7 @@ if(current==9)break;
             static const char *reason[COUNT]={"Prism stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped","Package stopped","Package stopped","Package stopped"};
             logline(i>=APP_FIRST?"Application stopped":reason[i]);
             if(i>=APP_FIRST)drop_temp(i);
+            linux_release(i);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
             stats.late&=~(1u<<i);stats.failed&=~(1u<<i);stats.ask&=~(1u<<i);
             if(!i){stats.failed|=1;heartbeat[0]=ticks;}
@@ -1422,6 +1430,7 @@ if(current==9)break;
         NetReq *r=(NetReq*)a;
         if(!r->op)break;
         netReq.active=1;netReq.taken=0;netReq.owner=current;netReq.op=r->op;netReq.ip=r->ip;
+        for(unsigned j=0;j<sizeof netReq.text;j++)netReq.text[j]=r->text[j];
         if(!tasks[SVC_SLOT].alive)create(SVC_SLOT,CLIENT|FILES,0,0);
         if(tasks[SVC_SLOT].alive)tasks[SVC_SLOT].sleeping=0;
         return 0;
@@ -1433,7 +1442,8 @@ if(current==9)break;
         NetReq *r=(NetReq*)a;
         if(current==SVC_SLOT){
             if(!netReq.active || netReq.taken)return 0;
-            r->op=netReq.op;r->ip=netReq.ip;r->result=0;r->value=0;r->text[0]=0;
+            r->op=netReq.op;r->ip=netReq.ip;r->result=0;r->value=0;
+            for(unsigned j=0;j<sizeof r->text;j++)r->text[j]=netReq.text[j];
             netReq.taken=1;
             return 1;
         }
@@ -1485,6 +1495,10 @@ if(current==9)break;
         }else if(r->op==NET_OP_PING){
             r->result=net.link?1:0;
             r->value=net.speed;
+        }else if(r->op==NET_OP_DNS){
+            /* Resolve the hostname in text[] to an IPv4 address in value. */
+            r->value=0;
+            if(net.dns && net.link){unsigned ip=0;if(net.dns(r->text,&ip)){r->value=ip;r->result=1;}}
         }
         return 0;
     }
@@ -1615,6 +1629,7 @@ static void tick_housekeeping(void){
 }
 static void fault_task(unsigned v,Frame *f){
     Task *p=tasks+current;
+    linux_release(current);
     p->alive=0;stats.proc[current].alive=stats.proc[current].paused=0;
     u64 fault;
     asm volatile("mov %%cr2,%0":"=r"(fault));
@@ -1680,7 +1695,7 @@ Frame *dispatch(Frame *f){
 void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     serial_init();logline("Statky 64-bit protected mode");
-tables();acct_init();devices_init();svc_init();
+    tables();acct_init();devices_init();svc_init();linux_vm_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
     create(0,VIDEO|INPUT|MODE|POWER,0,0);

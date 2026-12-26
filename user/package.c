@@ -233,7 +233,7 @@ static void click(int x,int y){
 }
 void app(void){
     target(surface,PACKW,PACKH);
-    static WinStyle style={STYLE_FUSED,0xf3f5fa};
+    static WinStyle style={STYLE_FUSED,0xf3f5fa,0};
     call(STYLE,(u32)&style);
     refresh_list();
     for(;;){

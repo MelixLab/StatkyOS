@@ -192,6 +192,25 @@ static void build_notice(Tab *t,const char *title,const char *body){
     wd_page_title(t,title);
 }
 // Chromium-style local error page, drawn inside the browser content area only.
+// Resolve a hostname through the network service (NetSvc) and return its IPv4
+// address, or 0 when resolution failed. Runs only while loading a page.
+static unsigned resolve_host(const char *host){
+    if(!host || !host[0])return 0;
+    NetReq rq;
+    rq.op=NET_OP_DNS;rq.ip=0;rq.result=0;rq.value=0;
+    int i=0;
+    for(;i<27 && host[i];i++)rq.text[i]=host[i];
+    for(;i<28;i++)rq.text[i]=0;
+    if(call(NETREQ,(u32)&rq)!=0)return 0;
+    unsigned start=st.uptime;
+    for(;;){
+        call(QUERY,(u32)&st);
+        NetReq rep;
+        if(call(NETPOLL,(u32)&rep)==1)return rep.result?rep.value:0;
+        if(st.uptime-start>4000)return 0;
+        call(WAIT,1);
+    }
+}
 static void build_external(Tab *t){
     char host[64];host_of(t->url,host,sizeof host);
     WdPage *p=&t->page;
@@ -215,13 +234,35 @@ static void build_external(Tab *t){
         scat(msg,sizeof msg,&n,"未连接到互联网，无法加载 ");
         scat(msg,sizeof msg,&n,host[0]?host:t->url);
         scat(msg,sizeof msg,&n,"。");
+        wd_add_text(p,bx,by+156,msg,0x3C4043,1);
+        wd_add_text(p,bx,by+190,"ERR_INTERNET_DISCONNECTED",SV_SUB,0);
     }else{
-        scat(msg,sizeof msg,&n,"找不到 ");
-        scat(msg,sizeof msg,&n,host[0]?host:t->url);
-        scat(msg,sizeof msg,&n," 的服务器 IP 地址。");
+        unsigned ip=resolve_host(host);
+        if(ip){
+            scat(msg,sizeof msg,&n,"已解析 ");
+            scat(msg,sizeof msg,&n,host);
+            scat(msg,sizeof msg,&n," 的服务器 IP 地址 ");
+            char num[20];int k=0;
+            for(int sh=24;sh>=0;sh-=8){
+                unsigned v=(ip>>sh)&255;
+                if(v>=100)num[k++]=(char)('0'+v/100);
+                if(v>=10)num[k++]=(char)('0'+(v/10)%10);
+                num[k++]=(char)('0'+v%10);
+                if(sh)num[k++]='.';
+            }
+            num[k]=0;
+            for(int q=0;q<=k;q++)msg[n++]=num[q];
+            scat(msg,sizeof msg,&n,"，但当前构建尚未接入 HTTP 传输。");
+            wd_add_text(p,bx,by+156,msg,0x3C4043,1);
+            wd_add_text(p,bx,by+190,"ERR_HTTP_BACKEND_UNAVAILABLE",SV_SUB,0);
+        }else{
+            scat(msg,sizeof msg,&n,"找不到 ");
+            scat(msg,sizeof msg,&n,host[0]?host:t->url);
+            scat(msg,sizeof msg,&n," 的服务器 IP 地址。");
+            wd_add_text(p,bx,by+156,msg,0x3C4043,1);
+            wd_add_text(p,bx,by+190,"ERR_NAME_NOT_RESOLVED",SV_SUB,0);
+        }
     }
-    wd_add_text(p,bx,by+156,msg,0x3C4043,1);
-    wd_add_text(p,bx,by+190,offline?"ERR_INTERNET_DISCONNECTED":"ERR_NAME_NOT_RESOLVED",SV_SUB,0);
     wd_add_text(p,bx,by+220,"请检查网络连接、代理服务器和防火墙设置后重试。",SV_SUB,0);
     wd_add_rect(p,bx,by+258,116,36,6,SV_ACCENT);
     wd_add_text(p,bx+28,by+266,"重新加载",0xFFFFFF,1);
@@ -731,8 +772,6 @@ static int frame_needed(void){
 void app(void){
     if(create_window("StatkyOS WebDeck",W,H,21))return;
     target(surface,W,H);
-    static WinStyle style={STYLE_FUSED,0xE9EFF7};
-    call(STYLE,(u32)&style);
     call(QUERY,(u32)&st);
     memset(tabs,0,sizeof tabs);
     tab_home(&tabs[0]);
@@ -741,6 +780,18 @@ void app(void){
     editing=1;addrFresh=1;
     for(;;){
         call(QUERY,(u32)&st);
+        // The tab strip is self-drawn: tell the compositor where the tabs and
+        // the new-tab button end so the rest of the strip drags the window.
+        {
+            static unsigned lastDrag;
+            unsigned drag=(unsigned)(tab_left(tabN)+28+12);
+            if(drag!=lastDrag){
+                lastDrag=drag;
+                static WinStyle style;
+                style.flags=STYLE_FUSED;style.color=0xE9EFF7;style.dragFrom=drag;
+                call(STYLE,(u32)&style);
+            }
+        }
         static OpenReq op;
         op.result=-1;
         if(!call(GETOPEN,(u32)&op) && op.result==0)open_from_manager(&op);

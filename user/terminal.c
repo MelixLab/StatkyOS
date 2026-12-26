@@ -1161,7 +1161,7 @@ static void api_serve(void){
 
 void app(void){
     target(surface,TW,TH);
-    static WinStyle style={STYLE_FUSED,0x202020};
+    static WinStyle style={STYLE_FUSED,0x202020,0};
     call(STYLE,(u32)&style);
     cvol=0;cinode=0;cwd[0]='/';cwd[1]=0;inputN=0;scrN=0;scrScroll=0;
     call(QUERY,(u32)&st);

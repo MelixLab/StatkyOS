@@ -147,6 +147,9 @@ foreach($ic in $icons){ $mods += ,@($ic.FullName, "/System/Icons/$($ic.Name)") }
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-Os','-Wall','-Werror','-c','linux/tools.c','-o','build/linux-tools.o')
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-c','linux/start.S','-o','build/linux-start.o')
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/linux-tools.elf','build/linux-start.o','build/linux-tools.o')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-O2','-Wall','-Werror','-c','linux/orbit.c','-o','build/orbit.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/orbit.elf','build/linux-start.o','build/orbit.o')
+$mods+=,@("$PWD/build/orbit.elf",'/Linux/bin/orbit.elf')
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-c','linux/probe.S','-o','build/probe.o')
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/probe.elf','build/probe.o')
 $mods+=,@("$PWD/build/linux-tools.elf",'/Linux/bin/statbox.elf')
@@ -158,6 +161,13 @@ Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-nostdlib','-no-pie','--image-base=0x400000','--build-id=none','-o','build/dynmain.elf','build/linux-start.o','build/dynmain.o','build/libstatky.so')
 $mods+=,@("$PWD/build/dynmain.elf",'/Linux/bin/dynmain.elf')
 $mods+=,@("$PWD/build/libstatky.so",'/Linux/lib/libstatky.so')
+# PIE with a transitive shared-library dependency and a large zero-fill segment.
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIC','-Os','-Wall','-Werror','-c','linux/bridge.c','-o','build/bridge.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-soname','libbridge.so','--build-id=none','-o','build/libbridge.so','build/bridge.o','build/libstatky.so')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIE','-Os','-Wall','-Werror','-c','linux/large.c','-o','build/large.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-pie','--build-id=none','-o','build/large.elf','build/linux-start.o','build/large.o','build/libbridge.so')
+$mods+=,@("$PWD/build/large.elf",'/Linux/bin/large.elf')
+$mods+=,@("$PWD/build/libbridge.so",'/Linux/lib/libbridge.so')
 $image=$null
 $image=New-DiskImage $mods
 [IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)

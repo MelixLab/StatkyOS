@@ -40,6 +40,12 @@ void app(void){
                 call(NETINFO,(u32)&ni);
                 rep.result=ni.present?1:0;
                 rep.value=ni.speed;
+            }else if(req.op==NET_OP_DNS){
+                // Resolve the hostname through the kernel network driver.
+                NetReq q;
+                q.op=NET_OP_DNS;q.ip=0;q.result=0;q.value=0;q.text[0]=0;
+                for(int k=0;k<27 && req.text[k];k++)q.text[k]=req.text[k];
+                if(call(NETTX,(u32)&q)){rep.result=q.result;rep.value=q.value;}
             }
             call(NETREPLY,(u32)&rep);
         }

@@ -90,7 +90,7 @@ typedef struct {
 #define SVC_SLOT APP_FIRST
 // StatkyOS WebDeck browser host: reserved slot next to the network service.
 #define BROWSER_SLOT (SVC_SLOT+1)
-enum { NET_OP_TIME=1, NET_OP_PING=2 };
+enum { NET_OP_TIME=1, NET_OP_PING=2, NET_OP_DNS=3 };
 typedef struct { unsigned op,ip,result,value; char text[28]; } NetReq;
 typedef struct { unsigned present,link,speed,timeOk,localTime,ip,gw; u8 mac[6]; } NetInfo;
 #define APP_MAX_H 480
@@ -168,6 +168,10 @@ typedef struct {
 enum { STYLE_NONE=0, STYLE_FUSED=1, STYLE_BORDERLESS=2 }; // FUSED: title bar takes the app colour and draws no bottom rule
 typedef struct {
     unsigned flags,color;
+    // For apps that draw their own title strip (FUSED): the x offset from
+    // which the strip is empty and may drag the window. Clicks left of it
+    // (tabs, buttons) still go to the app.
+    unsigned dragFrom;
 } WinStyle;
 // Window manager layout reported by the compositor (Dwm) to the kernel.
 // A restarted compositor reads it back from Stats and restores every window.
@@ -272,6 +276,9 @@ typedef struct {
     // bit0 = SVGA_CAP_3D, bit1 = guest-backed objects, bit2 = GPU 3D screen-target
     // presentation active (otherwise the desktop falls back to 2D FIFO compositing).
     unsigned gpu3dCap;
+    // Self-drawn title strip: x offset from which the strip drags the window.
+    // Zero keeps the compositor's legacy behaviour.
+    unsigned styleDrag[TASK_SLOTS];
 } Stats;
 typedef struct {
     unsigned year,month,day,hour,minute,second,weekday;

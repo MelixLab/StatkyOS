@@ -95,9 +95,9 @@ if (isoLbaHits.length !== 1) throw new Error('ISO 中 img_lba 标记数量异常
   const chk = fs.readFileSync(isoOut);
   if (chk.readUInt32LE(isoLbaHits[0]) !== extent) throw new Error('img_lba 回填校验失败');
   const fd2 = fs.openSync(isoOut, 'r');
-  const rb = Buffer.alloc(8); fs.readSync(fd2, rb, 0, 8, extent * 2048 + PAYLOAD_OFFSET); fs.closeSync(fd2);
+  const rb = Buffer.alloc(8); fs.readSync(fd2, rb, 0, 8, extent * 2048 + PAYLOAD_OFFSET + 3); fs.closeSync(fd2);
   const chkPayload = rb.toString('latin1');
-  if (chkPayload !== 'STATFS01') throw new Error('ISO 载荷校验失败: ' + JSON.stringify(chkPayload));
+  if (chkPayload !== 'EXFAT   ') throw new Error('ISO 载荷校验失败: ' + JSON.stringify(chkPayload));
 }
 
 const brd = 17 * 2048;

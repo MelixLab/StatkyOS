@@ -27,6 +27,7 @@ typedef struct {
     u32 startClu;              // first cluster number
     u32 entry; // entry index in the parent directory
     u32 parent;                // inode index of the parent directory
+    u8 owner, mode, flags;     // account owner, ACL nibbles, IF_* flags
 } InodeC;
 
 typedef struct {
@@ -57,7 +58,13 @@ static void copyb(void *d,const void *s,unsigned n){
 static int streq(const char *a,const char *b){while(*a && *a==*b){a++;b++;}return *a==*b;}
 static int slen(const char *s){int n=0;while(s[n])n++;return n;}
 
-// ---- ATA PIO ----
+// ---- ATA PIO / ISO RAM disk ----
+// El Torito ISO boot has no IDE disk: the boot loader copies the disk 0 image
+// to high memory (physical base at 0x504) and the kernel maps its ISO window
+// at virtual 0x10000000 (see core.c task page tables).
+#define ISO_MAGIC 0x314f5349u
+#define ISO_WINDOW 0x10000000u
+static int iso_mode(void){return *(volatile u32*)0x500==ISO_MAGIC;}
 static int ata_wait(u16 port,int drq){
     // Host-backed IDE cache flushes can take much longer than a DRQ handshake.
     for(int n=0;n<10000000;n++){
@@ -72,6 +79,16 @@ static int ata_wait(u16 port,int drq){
 }
 static u8 device(int vol){return (vol&1)?0xf0:0xe0;}
 static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
+    if(iso_mode()){
+        if(vol || write)return 0;
+        u32 total=*(volatile u32*)0x508;
+        if(lba>=total || count>total-lba)return 0;
+        const volatile u8 *src=(const volatile u8*)(ISO_WINDOW+lba*512u);
+        u8 *dst=(u8*)buf;
+        for(u32 i=0;i<count*512u;i++)dst[i]=src[i];
+        sectors+=count;
+        return 1;
+    }
     if((unsigned)vol>=IDE_SLOTS || lba>=0x10000000u || count>0x10000000u-lba)return 0;
     u16 port=vol<2?0x1f0:0x170;
     while(count){
@@ -109,6 +126,17 @@ int ata_identify(int vol,DiskInfo *out){
     if((unsigned)vol>=IDE_SLOTS)return 0;
     u16 port=vol<2?0x1f0:0x170;
     zero(out,sizeof *out);
+    if(iso_mode()){
+        if(vol)return 0;
+        const char *m="Statky ISO 0.6";int i=0;
+        while(m[i] && i<40){out->model[i]=m[i];i++;}
+        const char *sn="STATKY-ISO-0001";
+        for(i=0;sn[i] && i<20;i++)out->serial[i]=sn[i];
+        out->sectors=*(volatile u32*)0x508;
+        out->type=1;
+        capacity[vol]=out->sectors;
+        return 1;
+    }
     outb(port+6,device(vol));
     for(int j=0;j<4;j++)inb(port+0x206);
     outb(port+2,0);outb(port+3,0);outb(port+4,0);outb(port+5,0);
@@ -287,9 +315,39 @@ static int alloc_inode(VolumeState *v,u32 parent,const char *name,u8 type,u32 cl
     n->present=1;n->type=type;n->size=size;n->startClu=clu;
     n->first=clu?clu_sector(v,clu):0;n->blocks=size?((size+v->bps-1)/v->bps):0;
     n->parent=parent;
+    n->owner=0;n->mode=(u8)FM_DEFAULT;n->flags=0;
     int l=slen(name);if(l>MAX_NAME)l=MAX_NAME;
     copyb(n->name,name,l+1);
     return (int)slot;
+}
+
+// ---- Ownership & permissions ---------------------------------------------
+// exFAT itself has no per-file ACL fields, so ownership/mode/flags live in the
+// kernel's in-memory inode cache for the lifetime of the mount. Items under the
+// C: system tree start out SYSTEM-owned and protected; folders on the personal
+// D: volume grant other-account write so each user can create their own files.
+static int under_system(VolumeState *v,u32 node){
+    u32 first=0,p=node;
+    for(int guard=0;p && p<MAX_INODES && guard<32;guard++){
+        if(p==0)break;
+        first=p;p=v->inode[p].parent;
+    }
+    return first>0 && v->inode[first].type==TYPE_DIR && streq(v->inode[first].name,"System");
+}
+static void migrate_attrs(VolumeState *v,int vol){
+    for(u32 i=0;i<MAX_INODES;i++){
+        InodeC *n=&v->inode[i];
+        if(!n->present)continue;
+        if(n->mode==0){
+            n->owner=0;
+            n->mode=(u8)FM_DEFAULT;
+            n->flags=0;
+            if(vol==0 && i!=0 && under_system(v,i))n->flags=IF_PROTECTED;
+            if(vol==1 && n->type==TYPE_DIR)n->mode|=(FM_WRITE<<4);
+        }
+    }
+    InodeC *root=&v->inode[0];
+    if(vol==1 && root->type==TYPE_DIR)root->mode|=(FM_WRITE<<4);
 }
 
 static int fs_mount_vol(int vol){
@@ -340,6 +398,7 @@ static int fs_mount_vol(int vol){
             }
         }
         if(!ok)continue;
+        migrate_attrs(v,vol);
         v->present=1;v->dirty=0;
         return 1;
     }
@@ -609,7 +668,7 @@ static int erase_entry(int vol,InodeC *n){
     for(unsigned j=0;j<slots;j++)set[j*32]&=127;
     return dir_io(vol,dir,n->entry,set,slots,1);
 }
-int fs_create(int vol,u32 parent,const char *name,u8 type){
+int fs_create(int vol,u32 parent,const char *name,u8 type,unsigned uid){
     if((unsigned)vol>=IDE_SLOTS || parent>=MAX_INODES || !vols[vol].present ||
        (type!=TYPE_FILE && type!=TYPE_DIR) || !*name || slen(name)>MAX_NAME)return -1;
     VolumeState *v=&vols[vol];u32 existing;
@@ -618,6 +677,8 @@ int fs_create(int vol,u32 parent,const char *name,u8 type){
     if(blocks && !first)return -1;
     int id=alloc_inode(v,parent,name,type,first,blocks*512);
     if(id<0)goto fail;
+    if(id){v->inode[id].owner=(u8)uid;v->inode[id].mode=(u8)FM_DEFAULT;
+           v->inode[id].flags=(uid==0)?(u8)IF_PROTECTED:0;}
     zero(secbuf,512);
     if(blocks){
         static u8 empty[4*512];
@@ -685,6 +746,84 @@ int fs_move(int vol,u32 inode,u32 parent,const char *name){
     if(!save_entry(vol,&next,1))return -1;
     if(!erase_entry(vol,n)){erase_entry(vol,&next);return -1;}
     copyb(n,&next,sizeof next);
+    return 0;
+}
+// Effective access check for a file/directory. SYSTEM (特殊权限) bypasses
+// everything; protected files reject even administrators until they take
+// ownership; otherwise the owner ACL wins, administrators manage any
+// unprotected entry, and other users only get what the "other" nibble grants
+// (folders on D: grant write so users can create their own entries).
+int fs_perm(int vol,u32 inode,unsigned uid,unsigned role,unsigned op){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=MAX_INODES)return 0;
+    InodeC *n=&vols[vol].inode[inode];
+    if(!n->present)return 0;
+    if(role==ROLE_SYSTEM)return 1;
+    unsigned mode=n->mode,flags=n->flags;
+    int owner=(uid!=0 && uid==n->owner);
+    if(op==FM_READ){
+        if(owner && (mode&FM_READ))return 1;
+        if(mode&(FM_READ<<4))return 1;
+        if(role==ROLE_ADMIN && !(flags&IF_PROTECTED))return 1;
+        return 0;
+    }
+    if(flags&IF_PROTECTED)return 0;
+    if(op==FM_EXEC){
+        if(owner)return (mode&FM_EXEC)!=0;
+        if(mode&(FM_EXEC<<4))return 1;
+        return role==ROLE_ADMIN;
+    }
+    if(op==FM_WRITE){
+        if(owner)return (mode&FM_WRITE)!=0;
+        if(role==ROLE_ADMIN)return 1;
+        if(role<ROLE_USER)return 0;
+        return (mode&(FM_WRITE<<4))!=0;
+    }
+    if(op==FM_DELETE){
+        if(owner)return (mode&FM_DELETE)!=0;
+        if(role==ROLE_ADMIN)return 1;
+        if(role<ROLE_USER)return 0;
+        return n->type==TYPE_FILE && (mode&(FM_DELETE<<4))!=0;
+    }
+    return 0;
+}
+int fs_attr(int vol,u32 inode,FsReq *r){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=MAX_INODES)return -1;
+    VolumeState *v=&vols[vol];
+    InodeC *n=&v->inode[inode];
+    if(!n->present)return -1;
+    copyb(r->name,n->name,28);r->name[27]=0;
+    r->size=n->size;r->first=n->first;r->blocks=n->blocks;
+    r->parent=n->parent;r->type=n->type;
+    r->ownerUid=n->owner;r->mode=n->mode;r->flags=n->flags;
+    char base[64];base[0]=0;
+    if(inode==0){base[0]='/';base[1]=0;}
+    else dir_path(v,n->parent,base,sizeof base);
+    int bl=slen(base),nl=slen(n->name),o=0;
+    for(int i=0;i<bl && o<63;i++)r->path[o++]=base[i];
+    if(o==0){r->path[o++]='/';}
+    if(inode!=0){
+        if(o==0 || r->path[o-1]!='/'){if(o<63)r->path[o++]='/';}
+        for(int i=0;i<nl && o<63;i++)r->path[o++]=n->name[i];
+    }
+    r->path[o]=0;
+    return 0;
+}
+// ACLs live only in the kernel's mounted inode cache (exFAT has no ACL field).
+int fs_chmod(int vol,u32 inode,unsigned mode){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=MAX_INODES)return -1;
+    InodeC *n=&vols[vol].inode[inode];
+    if(!n->present)return -1;
+    // ACL nibbles (owner 0..2, other 4..6); execute bits are kept as-is.
+    n->mode=(u8)((n->mode&0x88u)|(mode&0x77u));
+    return 0;
+}
+int fs_takeover(int vol,u32 inode,unsigned uid){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode==0||inode>=MAX_INODES)return -1;
+    InodeC *n=&vols[vol].inode[inode];
+    if(!n->present)return -1;
+    n->owner=(u8)uid;
+    n->flags=(uid==0)?(u8)IF_PROTECTED:0;
+    n->mode=(u8)((n->mode&0xF0u)|0x0Fu); // new owner gets full control
     return 0;
 }
 static u32 dir_bytes(VolumeState *v,u32 node,int depth){
@@ -801,7 +940,7 @@ int temp_io(unsigned i,unsigned op,FsReq *r){
         for(int k=0;k<nvol && n<=0;k++){
             int v=order[k];
             if(!vols[v].present)continue;
-            int ino=fs_create(v,0,name,FS_FILE);
+            int ino=fs_create(v,0,name,FS_FILE,0);
             if(ino<=0)continue;
             if(size && fs_write(v,ino,0,size)<0){fs_delete(v,ino);continue;}
             n=ino;useVol=v;

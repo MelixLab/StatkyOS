@@ -67,7 +67,7 @@ try {
 # 校验 stage：内核、内核后零缝隙、载荷超级块
 $chkStage = [IO.File]::ReadAllBytes($stageImg)
 if ($chkStage.Length -ne $imgSize) { throw 'BOOT.IMG size mismatch after patch' }
-if ([Text.Encoding]::ASCII.GetString($chkStage, $PayloadOffset + 0x80000, 8) -ne 'STATFS01') { throw 'stage payload missing' }
+if ([Text.Encoding]::ASCII.GetString($chkStage, $PayloadOffset + 0x80000 + 3, 8) -ne 'EXFAT   ') { throw 'stage payload missing' }
 for ($i = 2048 + $kernel.Length; $i -lt $PayloadOffset; $i++) { if ($chkStage[$i] -ne 0) { throw "stage pad not zero at $i" } }
 
 # 4) mkisofs
@@ -112,8 +112,8 @@ try { $fw.Position = $lbaPos; $fw.Write($iso, $lbaPos, 4) } finally { $fw.Close(
 $chk = [IO.File]::ReadAllBytes($Out)
 $got = [BitConverter]::ToUInt32($chk, $lbaPos)
 if ($got -ne $extent) { throw "img_lba backfill mismatch: $got vs $extent" }
-$sig = [Text.Encoding]::ASCII.GetString($chk, [int]($extent * 2048 + $PayloadOffset + 0x80000), 8)
-if ($sig -ne 'STATFS01') { throw "ISO payload check failed: '$sig'" }
+$sig = [Text.Encoding]::ASCII.GetString($chk, [int]($extent * 2048 + $PayloadOffset + 0x80000 + 3), 8)
+if ($sig -ne 'EXFAT   ') { throw "ISO payload check failed: '$sig'" }
 $desc = [Text.Encoding]::ASCII.GetString($chk, 17 * 2048 + 7, 23)
 $catLba = [BitConverter]::ToUInt32($chk, 17 * 2048 + 71)
 $defOff = [int]($catLba * 2048 + 32)

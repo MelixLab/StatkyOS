@@ -1092,7 +1092,10 @@ static void sync_apps(void){
                 w->x=clamp((sw-win_w(w))/2+20*((i-APP_FIRST)%6),0,sw-win_w(w));
                 w->y=clamp((sh-54-win_h(w))/2+20*((i-APP_FIRST)%6),0,sh-54-win_h(w));
                 w->visible=0;frameOwner=-1;
-                open_window(i);
+                // The WebDeck browser host starts with the desktop but does not
+                // open a window on its own; the dock (or opening a .html file)
+                // brings it up when the user asks for it.
+                if(i!=BROWSER_SLOT)open_window(i);
             }
         }
         int have=0;
@@ -1143,12 +1146,13 @@ static void click(void){
             else if(x>=p->w-92)minimize_window(i);
             else{drag=i;dx=mx-p->x;dy=my-p->y;}
         }else if(browser_win(p) && y<36){
-            // Edge-style immersive tab strip: controls live at the right end;
-            // tabs and the new-tab button receive clicks themselves, while the
-            // empty strip right of the tabs (x >= 676) drags the window.
+            // Edge-style immersive tab strip: the app draws the tabs and its
+            // controls itself and reports where the empty strip begins
+            // (styleDrag). Everything right of the last tab drags the window.
+            unsigned dragFrom=st.styleDrag[i];
             if(x>=p->w-50)close_window(i);
             else if(x>=p->w-92)minimize_window(i);
-            else if(x>=676){drag=i;dx=mx-p->x;dy=my-p->y;}
+            else if(x>=(int)dragFrom && dragFrom>0){drag=i;dx=mx-p->x;dy=my-p->y;}
             else post_event(i,(rclick?RIGHT:0)|CLICK|x|(y<<12));
         }else if(y<ch){
             if(x>=p->w-50)close_window(i);

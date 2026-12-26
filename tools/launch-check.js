@@ -112,7 +112,7 @@ async function persistenceCheck(){
    'build/system/ClickLab.stx=/ClickLab.stx','build/probe.elf=/probe.elf','build/linux-tools.elf=/statbox.elf']);
  const command=async str=>{await type([...str].map(c=>c==='.'?'dot':c===' '?'spc':c==='/'?'slash':c).concat('ret'));await sleep(500)};
  const log=()=>fs.readFileSync('build/launch.log','utf8');
- await boot(disk);await click(676,692);await sleep(600);
+ await boot(disk);await click(650,692);await sleep(600);
  await command('mkdir saved');
  await command('cd /home');await command('mkdir saved');
  for(const dir of ['one','two','three','four']){
@@ -128,7 +128,7 @@ async function persistenceCheck(){
  await boot(disk);
  assert(log().includes('Disk1 mounted') && log().includes('Pulse.stx') && log().includes('Atlas.stx') && !log().includes('Bad module image'),log());
  await click(475,690);await sleep(800);await shot('RebootPulse');
- await click(676,692);await sleep(650);
+ await click(650,692);await sleep(650);
  await command('linux /home/probe.elf');await command('linux /home/statbox.elf seq 3');
  await shot('RebootLinux');await command('run /home/clicklab.stx');
  await sleep(600);await click(480,435);await sleep(450);await shot('RebootLab');
@@ -147,9 +147,46 @@ async function test(){
  if(process.argv.includes('--drag'))return dragCheck(snap);
  if(gpu)return gpuCheck(snap);
  const command=async str=>type([...str].map(c=>c==='.'?'dot':c===' '?'spc':c==='/'?'slash':c==='-'?'minus':c).concat('ret'));
+ if(process.argv.includes('--orbit')){
+  await click(650,692);await sleep(650);await command('linux orbit.elf');
+  await sleep(1600);await move(70,50);await snap('Orbit');
+  const read=name=>fs.readFileSync('build/'+name+'.ppm').subarray(-1152*720*3);
+  const initial=read('Orbit');
+  const offset=initial.indexOf(Buffer.from([247,249,254,247,249,254,247,249,254]));
+  let origin=-1;
+  for(let i=Math.max(0,offset-offset%3);i<initial.length-1152*400*3;i+=3){
+   if(initial.readUIntBE(i,3)===0xf7f9fe && i>=552*3 && initial.readUIntBE(i+230*3,3)===0xf7f9fe &&
+      initial.readUIntBE(i+1152*400*3,3)===0xf7f9fe && initial.readUIntBE(i-3,3)!==0xf7f9fe){origin=i/3;break;}
+  }
+  assert(origin>=0,'Orbit panel missing');
+  const x=origin%1152-552,y=Math.floor(origin/1152);
+  console.log('Orbit client',x,y);
+  await click(x+310,y+220);await sleep(800);await snap('OrbitZoom');
+  await click(x+670,y+255);await snap('OrbitColor');
+  await click(x+731,y+165);await sleep(800);await snap('OrbitJulia');
+  function changed(a,b){
+   let n=0;
+   for(let j=y;j<y+464;j+=4)for(let i=x;i<x+552;i+=4){
+    const off=(j*1152+i)*3;
+    if(a.readUIntBE(off,3)!==b.readUIntBE(off,3))n++;
+   }
+   return n;
+  }
+  const zoom=read('OrbitZoom'),color=read('OrbitColor'),julia=read('OrbitJulia');
+  assert(changed(initial,zoom)>500 && changed(zoom,color)>500 && changed(color,julia)>500,'canvas failed to respond');
+  await click(x+777,y-23);await sleep(600);
+  await click(340,138);await sleep(350);await command('linux orbit.elf');
+  await sleep(1600);await move(70,50);await snap('OrbitReopened');
+  assert(changed(initial,read('OrbitReopened'))<25,'initial canvas did not return');
+  await click(x+777,y-23);await sleep(450);
+  await quit();
+  const log=fs.readFileSync('build/launch.log','utf8');
+  assert(log.split('/Linux/bin/orbit.elf').length===3 && log.split('Application stopped').length>=3 && !/Fault |User exception|STATKY STOP/.test(log),log);
+  console.log('PASS Linux framebuffer');return;
+ }
  if(third){
   await click(416,357);await snap('ThirdDisk');
-  await click(676,692);await sleep(620);await command('cd /disk2');await command('ls');
+  await click(650,692);await sleep(620);await command('cd /disk2');await command('ls');
   await snap('ThirdList');await command('run demo.stx');await sleep(800);await quit();
   const log=fs.readFileSync('build/launch.log','utf8');
   assert(log.includes('Disk2 mounted') && log.includes('/Demo.stx') && !log.includes('User exception'),log);
@@ -157,7 +194,7 @@ async function test(){
  }
  if(storage){
   await snap(sata?'Sata':'Disks');
-  await click(676,692);await sleep(600);await command('disks');await snap(sata?'SataList':'DiskList');
+  await click(650,692);await sleep(600);await command('disks');await snap(sata?'SataList':'DiskList');
   await quit();
   const log=fs.readFileSync('build/launch.log','utf8');
   assert(log.includes('Desktop frame') && !/Fault |User exception|STATKY STOP/.test(log),log);
@@ -166,13 +203,14 @@ async function test(){
   console.log('PASS storage inventory');return;
  }
  if(process.argv.includes('--linux')){
-  await click(676,692);await sleep(650);
+  await click(650,692);await sleep(650);
   const commands=['linux uname -a','linux ls /','linux cat /welcome.txt','linux wc /welcome.txt','linux seq 3','linux id'];
   if(process.argv.includes('--all'))commands.push(...['arch','basename /welcome.txt','dirname /bin/a','echo statky','grep inux /welcome.txt','head /welcome.txt','hostname','nl /welcome.txt','pwd','rev /welcome.txt','stat /welcome.txt','true','uptime','false'].map(c=>'linux '+c));
-  commands.push('linux /home/probe ok','linux /linux/bin/dynmain.elf');
+  commands.push('linux /home/probe ok','linux /linux/bin/dynmain.elf','linux large.elf','linux large.elf');
   for(const cmd of commands){await command(cmd);await sleep(450);}
   await snap('Linux');await quit();
   const log=fs.readFileSync('build/launch.log','utf8');
+  assert.equal((log.match(/large[.]elf/g)||[]).length,2,log);
   assert(log.includes('/probe') && log.includes('/Linux/bin/dynmain.elf') && log.includes('/System/Apps/Prism.stx'),log);
   assert.equal((log.match(/ELF exit 0/g)||[]).length,commands.length-(commands.includes("linux false")?1:0),log);
   if(commands.includes("linux false"))assert.equal((log.match(/ELF exit nonzero/g)||[]).length,1,log);
@@ -182,7 +220,7 @@ async function test(){
  await click(420,483);await snap('AppsList');
  await click(930,360);await snap('BenchOpen');
  await click(940,116);await sleep(500);
- await click(676,692);await sleep(550);
+ await click(650,692);await sleep(550);
  await command('cd /home');
  await command('run other/test.stx');await snap('TermTest');
  await type(['esc']);await sleep(550);

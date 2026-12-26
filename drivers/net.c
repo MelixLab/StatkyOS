@@ -13,6 +13,9 @@ static int card; // 0 = RTL8139, 1 = e1000
 
 // ---- Intel 82540EM (VMware e1000) ---------------------------------------
 static void tx_frame(const u8 *frame, unsigned len);
+static void send_arp(void);
+static void send_udp(const u8 dip[4], u16 sport, u16 dport, const u8 *data, unsigned dlen);
+static int poll_rx(const u8 *want_ip, unsigned *epoch);
 // Legacy 100/1000 Mb controller. 16-entry TX/RX rings of 16-byte descriptors
 // are read by the card via DMA; TDH/RDH advance in hardware, TDT/RDT are ours.
 struct rx_desc { u64 addr; u16 len; u16 chk; u8 st, err; u16 special; } __attribute__((packed));
@@ -75,6 +78,109 @@ static int frame_ntp(const u8 *pkt, unsigned len, const u8 *want_ip, unsigned *e
     return 0;
 }
 
+// ---- DNS: resolve an A record through the NAT gateway's resolver --------
+// Only one lookup is outstanding at a time (the kernel serialises NETREQ), so
+// a single static answer slot is enough. The UDP source port is fixed and the
+// transaction id is echoed in the reply, which is what frame_dns matches on.
+static const u8 dns_server[4] = { 10, 0, 2, 3 };
+static u16 dns_sport = 53053;
+static unsigned dns_txid, dns_answer;
+static unsigned dns_skip_name(const u8 *b, unsigned len, unsigned pos) {
+    for (unsigned g = 0; g < 64; g++) {
+        if (pos >= len) return len;
+        unsigned c = b[pos];
+        if (!c) return pos + 1;
+        if ((c & 0xc0u) == 0xc0u) return pos + 2;
+        pos += 1 + c;
+    }
+    return len;
+}
+static int frame_dns(const u8 *pkt, unsigned len) {
+    if (len < 42) return 0;
+    unsigned et = ((unsigned)pkt[12] << 8) | pkt[13];
+    if (et != 0x0800) return 0;
+    const u8 *ip = pkt + 14;
+    unsigned ihl = (unsigned)(ip[0] & 15u) * 4u;
+    if (ihl < 20 || ip[9] != 17) return 0;
+    unsigned base = 14 + ihl + 8;
+    if (len < base + 12) return 0;
+    const u8 *udp = ip + ihl;
+    unsigned sp = ((unsigned)udp[0] << 8) | udp[1];
+    unsigned dp = ((unsigned)udp[2] << 8) | udp[3];
+    if (sp != 53 || dp != dns_sport) return 0;
+    const u8 *d = udp + 8;
+    unsigned dlen = len - base;
+    unsigned id = ((unsigned)d[0] << 8) | d[1];
+    if (id != (dns_txid & 0xffffu)) return 0;
+    unsigned qd = ((unsigned)d[4] << 8) | d[5];
+    unsigned an = ((unsigned)d[6] << 8) | d[7];
+    unsigned pos = 12;
+    for (unsigned i = 0; i < qd && pos < dlen; i++) {
+        pos = dns_skip_name(d, dlen, pos);
+        pos += 4;
+    }
+    for (unsigned i = 0; i < an && pos + 10 <= dlen; i++) {
+        pos = dns_skip_name(d, dlen, pos);
+        if (pos + 10 > dlen) break;
+        unsigned type = ((unsigned)d[pos] << 8) | d[pos + 1];
+        unsigned cls = ((unsigned)d[pos + 2] << 8) | d[pos + 3];
+        unsigned rdlen = ((unsigned)d[pos + 8] << 8) | d[pos + 9];
+        pos += 10;
+        if (pos + rdlen > dlen) break;
+        if (type == 1 && cls == 1 && rdlen == 4) {
+            dns_answer = ((unsigned)d[pos] << 24) | ((unsigned)d[pos + 1] << 16) |
+                         ((unsigned)d[pos + 2] << 8) | d[pos + 3];
+            return 1;
+        }
+        pos += rdlen;
+    }
+    return 0;
+}
+static int SYSV net_dns(const char *name, unsigned *ip) {
+    unsigned n = 0;
+    while (name[n] && n < 60) n++;
+    if (!n) return 0;
+    int gw = 0;
+    for (unsigned t = 0; t < 60 && !gw; t++) {
+        if ((t % 15) == 0) send_arp();
+        poll_rx(0, 0);
+        gw = gwmac[0] | gwmac[1] | gwmac[2] | gwmac[3] | gwmac[4] | gwmac[5];
+        if (!gw) tick();
+    }
+    if (!gw) return 0;
+    u8 q[64];
+    zero_bytes(q, sizeof q);
+    static unsigned seq;
+    unsigned txid = ++seq;
+    q[0] = (u8)(txid >> 8); q[1] = (u8)txid;
+    q[2] = 0x01; q[3] = 0x00;              // standard query, recursion desired
+    q[4] = 0; q[5] = 1;                    // one question
+    unsigned pos = 12, i = 0;
+    while (i < n) {
+        unsigned start = i;
+        while (i < n && name[i] != '.') i++;
+        unsigned lab = i - start;
+        if (!lab || lab > 50 || pos + lab + 1 >= 60) return 0;
+        q[pos++] = (u8)lab;
+        for (unsigned k = 0; k < lab; k++) q[pos++] = (u8)name[start + k];
+        if (i < n) i++;
+    }
+    q[pos++] = 0;
+    q[pos++] = 0; q[pos++] = 1;            // QTYPE A
+    q[pos++] = 0; q[pos++] = 1;            // QCLASS IN
+    dns_txid = txid; dns_answer = 0;
+    for (unsigned t = 0; t < 120 && !dns_answer; t++) {
+        if ((t % 20) == 0) send_udp(dns_server, dns_sport, 53, q, pos);
+        for (int k = 0; k < 16 && !dns_answer; k++) {
+            poll_rx(0, 0);
+            if (!dns_answer) tick();
+        }
+    }
+    if (!dns_answer) return 0;
+    *ip = dns_answer;
+    return 1;
+}
+
 // ---- RTL8139 ring --------------------------------------------------------
 // The chip round-robins its four TX descriptors; the driver must too.
 static void rtl_tx(const u8 *frame, unsigned len) {
@@ -105,6 +211,7 @@ static int rtl_poll(const u8 *want_ip, unsigned *epoch) {
         rx_off &= 8191u;
         outw((u16)(iobase + 0x38), (u16)((rx_off - 16) & 8191u));  // CAPR off by 16
         if (frame_ntp(pkt, len, want_ip, epoch)) got = 1;
+        frame_dns(pkt, len);
     }
     return got;
 }
@@ -138,6 +245,7 @@ static int e1000_poll(const u8 *want_ip, unsigned *epoch) {
                 unsigned len = d->len;
                 if (len >= 14 && len <= 1520 &&
                     frame_ntp(rxframe[rx_rdt], len, want_ip, epoch)) got = 1;
+                if (len >= 14 && len <= 1520) frame_dns(rxframe[rx_rdt], len);
                 d->st = 0;
             }
             rx_rdt = (rx_rdt + 1u) & 15u;
@@ -270,6 +378,7 @@ static int rtl8139_init(unsigned dev, unsigned fn, Net *n) {
     for (; i + 1 < sizeof n->name && nm[i]; i++) n->name[i] = nm[i];
     for (; i < sizeof n->name; i++) n->name[i] = 0;
     n->ntp = net_ntp;
+    n->dns = net_dns;
     return 1;
 }
 
@@ -326,12 +435,14 @@ static int e1000_init(unsigned dev, unsigned fn, Net *n) {
     for (; i + 1 < sizeof n->name && nm[i]; i++) n->name[i] = nm[i];
     for (; i < sizeof n->name; i++) n->name[i] = 0;
     n->ntp = net_ntp;
+    n->dns = net_dns;
     return 1;
 }
 
 int SYSV DriverEntry(Net *n) {
     n->present = 0;
     n->ntp = 0;
+    n->dns = 0;
     rx_off = 0;
     tx_desc = 0;
     for (unsigned dev = 0; dev < 32; dev++) {

@@ -23,7 +23,7 @@ Statky 使用自己的 x86-64 内核、exFAT 驱动、Prism 合成器和应用 A
 
 ## Linux x86-64 兼容层
 
-内核使用单独的 64 位用户代码段和 SYSCALL 入口运行 x86-64 ELF。当前 PT_LOAD 要求在 0x400000 到 0x7e0000 之间，最高地址不含，按页分隔且不能同时可写和可执行。运行外部文件可使用 `linux /home/tool.elf 参数` 或 `linux /home/tool 参数`。文件管理器识别 .elf。Linux 进程的文件视图只读，根目录对应 Statky 的 `/Linux`，没有个人卷读写权限。标准输入返回 EOF，标准输出和错误输出送到终端。未实现的系统调用返回 ENOSYS。
+内核使用单独的 64 位用户代码段和 SYSCALL 入口运行 x86-64 ELF。当前 PT_LOAD 要求在 0x400000 到 0x1000000（固定地址 ELF）或重定位后的 0x40000000 到 0x42000000（PIE） 之间，最高地址不含，按页分隔且不能同时可写和可执行。运行外部文件可使用 `linux /home/tool.elf 参数` 或 `linux /home/tool 参数`。文件管理器识别 .elf。Linux 进程的文件视图只读，根目录对应 Statky 的 `/Linux`，没有个人卷读写权限。标准输入返回 EOF，标准输出和错误输出送到终端。未实现的系统调用返回 ENOSYS。
 
 `linux/tools.c` 是本项目编写的多命令工具，使用独立的 Linux 启动代码和系统调用编号，不引用 Statky 头文件。构建为单个 `/Linux/bin/statbox.elf`，输入 `linux` 列出命令。也可以在 Linux 下用 `cc -nostdlib -static -no-pie -ffreestanding -fno-stack-protector -Os linux/start.S linux/tools.c -o statbox` 构建。
 
@@ -34,9 +34,16 @@ linux cat /welcome.txt
 linux wc /welcome.txt
 linux grep Linux /welcome.txt
 linux dynmain.elf
+linux large.elf
 ```
 
-包含 arch、basename、cat、dirname、echo、false、grep、head、hostname、id、ls、nl、pwd、rev、seq、stat、true、uname、uptime、wc 的基础功能。参数支持限于源码中实现的子集。内核中的简化动态链接器能从 `/Linux/lib` 加载直接依赖并解析部分 x86-64 重定位。`dynmain.elf` 验证共享库计算结果 49、文件私有映射和解除映射。映射使用预读，当前只支持无指定地址、可读或可读写、按逆序释放。当前没有通用动态链接环境、完整 libc 支持、线程、进程派生、网络套接字或 Linux 图形栈，不能运行 Chrome。
+### Orbit 图形测试
+
+运行 `linux orbit.elf`，或打开系统盘上的 `/Linux/bin/orbit.elf`。点击画布以鼠标位置为中心放大，右侧可以切换 Mandelbrot 和 Julia、配色、缩小和复位。窗口空闲时进程阻塞等待点击。
+
+`linux/orbit.c` 使用 Linux x86-64 系统调用。每个进程的 `/dev/fb0` 对应自己的 800 × 464 XRGB8888 窗口，支持查询屏幕参数、定位和写入。通过 `/dev/input/event0` 读取本窗口的绝对坐标和左键点击。这里只实现了测试所需的 fbdev 和 evdev 子集，未提供 framebuffer mmap、X11 或 Wayland。可用 `node tools/launch-check.js --orbit` 在 QEMU 中检查绘图、交互和重新打开。
+
+包含 arch、basename、cat、dirname、echo、false、grep、head、hostname、id、ls、nl、pwd、rev、seq、stat、true、uname、uptime、wc 的基础功能。参数支持限于源码中实现的子集。内核中的简化动态链接器能从 `/Linux/lib` 递归加载依赖（主程序和依赖合计最多 12 个对象）并解析部分 x86-64 重定位。`dynmain.elf` 验证共享库计算结果 49、文件私有映射和解除映射。ELF 映像与 brk 堆按段和页分配，共用上述地址范围，栈独立。运行 large.elf 会检查两层共享库、12 MiB BSS、6 MiB 堆收缩再分配、openat 和文件属性查询，成功输出 openat/stat OK。每个 Linux 进程另有 64 MiB 的私有映射地址区，使用 E820 标为可用的 256 到 512 MiB 物理内存，跳过 ISO 占用部分。建议分配至少 512 MiB 内存。支持 4 KiB 页、匿名或文件私有映射、按页 mprotect（无访问、只读、读写）和局部 munmap。映射会立即分配物理页，不支持共享映射、固定地址或可执行映射。运行测试应出现 `8 MiB VM OK`。当前没有通用动态链接环境、完整 libc 支持、线程、进程派生、网络套接字或 Linux 图形栈，不能运行 Chrome。
 
 ## 回归测试
 

@@ -540,7 +540,7 @@ static void go(int n,int p){
     nav=n;page=p;
     switchAt=1;animStart=st.uptime;
 }
-static WinStyle style={STYLE_FUSED,CHROME};
+    static WinStyle style={STYLE_FUSED,CHROME,0};
 void app(void){
     target(surface,SW,SH);
     call(STYLE,(u32)&style);
