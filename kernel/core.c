@@ -388,6 +388,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;
             stats.proc[i]=(Process){0,0,0,0,0,0,++instance,0};
             logline("Bad module image");
+            logline(path);
+            logline(load_error==1?"Module path not found":load_error==3?"Invalid ELF":"Invalid module or read failure");
             return;
         }
         if(i<4 || i>=5)head[i]=tail[i]=0;

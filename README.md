@@ -1,6 +1,6 @@
 # Statky OS
 
-Statky 使用自己的 x86-64 内核、StatFS、Prism 合成器和应用 ABI。系统卷挂载在 `/`，个人卷挂载在 `/home`。使用 `cd /home`、`ls`、`cat`、`ps` 和 `dialog Hello` 操作终端。
+Statky 使用自己的 x86-64 内核、exFAT 驱动、Prism 合成器和应用 ABI。系统卷挂载在 `/`，个人卷挂载在 `/home`。使用 `cd /home`、`ls`、`cat`、`ps` 和 `dialog Hello` 操作终端。
 
 ## 构建和启动
 
@@ -11,7 +11,9 @@ Statky 使用自己的 x86-64 内核、StatFS、Prism 合成器和应用 ABI。�
 ./run.ps1
 ```
 
-默认使用 BIOS、512 MiB 内存、IDE 系统盘、SVGA 显示和单核 x86-64。将 `build/Statky.img` 作为硬盘镜像启动。启动扇区加载内核，StatFS 分区从 LBA 1024 开始。默认使用系统盘快照，个人卷保存在 `Documents.img`。先关闭虚拟机再替换硬盘文件。使用 `./tools/vmware.ps1 -Name Statky-Native` 可从本次构建导出独立的 VMware 系统盘与配置。不会覆盖旧虚拟机或附加个人卷。
+默认使用 BIOS、512 MiB 内存、IDE 系统盘、SVGA 显示和单核 x86-64。将 `build/Statky.img` 作为硬盘镜像启动。启动扇区加载内核，exFAT 分区从 LBA 1024 开始。默认使用系统盘快照，个人卷保存在 `Documents-exFAT.img`。先关闭虚拟机再替换硬盘文件。使用 `./tools/vmware.ps1 -Name Statky-Native` 可从本次构建导出独立的 VMware 系统盘与配置。不会覆盖旧虚拟机或附加个人卷。
+
+首次启动单独创建 exFAT 个人卷，旧版 StatFS 的 `Documents.img` 保留在原处，不会自动转换。请使用同一版本的系统镜像与内核。当前驱动支持项目生成的 MBR 0x07 分区、每簇一个 512 字节扇区、连续文件和目录，最多 512 个缓存节点，分配位图最多覆盖 256 MiB 数据。目录空间预分配，用尽后创建返回失败。不能把任意外部 exFAT 盘当作已支持的可写盘。
 
 ## 原生模块
 
@@ -21,7 +23,7 @@ Statky 使用自己的 x86-64 内核、StatFS、Prism 合成器和应用 ABI。�
 
 ## Linux x86-64 兼容层
 
-内核使用单独的 64 位用户代码段和 SYSCALL 入口运行静态、非 PIE 的 x86-64 ELF。当前 PT_LOAD 要求在 0x400000 到 0x7e0000 之间，最高地址不含，按页分隔且不能同时可写和可执行。运行外部文件可使用 `linux /home/tool.elf 参数` 或 `linux /home/tool 参数`。文件管理器识别 .elf。Linux 进程的文件视图只读，根目录对应 Statky 的 `/Linux`，没有个人卷读写权限。标准输入返回 EOF，标准输出和错误输出送到终端。未实现的系统调用返回 ENOSYS。
+内核使用单独的 64 位用户代码段和 SYSCALL 入口运行 x86-64 ELF。当前 PT_LOAD 要求在 0x400000 到 0x7e0000 之间，最高地址不含，按页分隔且不能同时可写和可执行。运行外部文件可使用 `linux /home/tool.elf 参数` 或 `linux /home/tool 参数`。文件管理器识别 .elf。Linux 进程的文件视图只读，根目录对应 Statky 的 `/Linux`，没有个人卷读写权限。标准输入返回 EOF，标准输出和错误输出送到终端。未实现的系统调用返回 ENOSYS。
 
 `linux/tools.c` 是本项目编写的多命令工具，使用独立的 Linux 启动代码和系统调用编号，不引用 Statky 头文件。构建为单个 `/Linux/bin/statbox.elf`，输入 `linux` 列出命令。也可以在 Linux 下用 `cc -nostdlib -static -no-pie -ffreestanding -fno-stack-protector -Os linux/start.S linux/tools.c -o statbox` 构建。
 
@@ -31,15 +33,18 @@ linux ls /
 linux cat /welcome.txt
 linux wc /welcome.txt
 linux grep Linux /welcome.txt
+linux dynmain.elf
 ```
 
-包含 arch、basename、cat、dirname、echo、false、grep、head、hostname、id、ls、nl、pwd、rev、seq、stat、true、uname、uptime、wc 的基础功能。参数支持限于源码中实现的子集。当前没有动态链接器、完整 libc 支持、线程、进程派生、网络套接字或 Linux 图形栈，不能运行 Chrome。
+包含 arch、basename、cat、dirname、echo、false、grep、head、hostname、id、ls、nl、pwd、rev、seq、stat、true、uname、uptime、wc 的基础功能。参数支持限于源码中实现的子集。内核中的简化动态链接器能从 `/Linux/lib` 加载直接依赖并解析部分 x86-64 重定位。`dynmain.elf` 验证共享库计算结果 49、文件私有映射和解除映射。映射使用预读，当前只支持无指定地址、可读或可读写、按逆序释放。当前没有通用动态链接环境、完整 libc 支持、线程、进程派生、网络套接字或 Linux 图形栈，不能运行 Chrome。
 
 ## 回归测试
 
 ```powershell
 node tools/launch-check.js
 node tools/launch-check.js --linux --all
+python tools/exfat_validate.py build/Statky.img
+node tools/launch-check.js --persist
 ```
 
 测试使用系统盘快照和独立临时卷。第一项检查跨卷启动、并发实例、错误文件和槽位复用，第二项检查 20 个工具的退出结果，并运行独立测试卷上无扩展名的 ELF 探针，验证参数、TLS 和 SSE2。测试截屏保存在 build 目录中。

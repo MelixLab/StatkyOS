@@ -1,6 +1,6 @@
 #include "drivers.h"
 #include "../drivers/io.h"
-// STX / SKD, Linux ELF and older Statky client images from StatFS.
+// STX / SKD, Linux ELF and older Statky client images from exFAT.
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
 unsigned loaded_pe32; // 1 when the last loaded module is a 32-bit PE32 image
 unsigned sectors;
@@ -128,7 +128,7 @@ static int load_segments(unsigned vol,unsigned inode,u32 size,const ElfHeader *e
         Segment *p=seg+i;
         if(p->type!=1||!p->mem)continue;
         u64 rv=p->va+bias;
-        if(rv<0x400000||rv+p->mem>0x7e0000||p->offset>size||p->file>size-p->offset||
+        if(p->va>0xffffffffULL || rv<0x400000 || rv>=0x7e0000 || p->mem>0x7e0000-rv||p->offset>size||p->file>size-p->offset||
            p->file>p->mem||((p->va^p->offset)&4095)||(p->flags&3)==3)return 0;
         unsigned off=(u32)(rv-0x400000);
         if(off+p->mem>end)end=off+(u32)p->mem;
@@ -146,6 +146,7 @@ static int load_segments(unsigned vol,unsigned inode,u32 size,const ElfHeader *e
     return 1;
 }
 static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 dst,u64 *pt){
+    linux_phdr=linux_phnum=0;
     DynLib main; u32 end=0;
     if(!load_segments(vol,inode,size,e,dst,pt,0x400000,&main,&end))return 0;
     // Entry must lie in an executable LOAD segment.
@@ -158,7 +159,7 @@ static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 
                 Segment *p=seg+i;
                 if(p->type!=1||!p->mem)continue;
                 u64 rv=p->va+bias;
-                if(rv<=e->phoff && e->phoff+56u*e->count<=rv+p->file)linux_phdr=(u32)(rv+e->phoff-p->offset),linux_phnum=e->count;
+                if(p->offset<=e->phoff && e->phoff+56u*e->count<=p->offset+p->file)linux_phdr=(u32)(rv+e->phoff-p->offset),linux_phnum=e->count;
                 if((p->flags&1)&&e->entry+bias>=rv&&e->entry+bias-rv<p->file)exec=1;
             }
         }
@@ -193,7 +194,7 @@ static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 
         ElfHeader *le=(ElfHeader*)lhdr;
         DynLib *lib=dynlib+ndynlib;
         u32 lend=0;
-        if(!load_segments(0,li,lsz,le,dst,0,cursor,lib,&lend))return 0;
+        if(!load_segments(0,li,lsz,le,dst,pt,cursor,lib,&lend))return 0;
         lib->nsym=dynsym_count(0,li,lsz,le);
         // The library's own dynamic table.
         Segment seg[24]; u32 ldynp=0;
@@ -203,6 +204,7 @@ static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 
         if(ldynp)parse_dyn(lib,ldynp,&ldi,lneed,&nn2);
         ndynlib++;
         if(ldynp && !do_relocs(lib,ldi.rela,ldi.relasz))return 0;
+        if(lend>end)end=lend; // brk must start after every mapped library
         cursor=0x400000+((lend+0xffff)&~0xffffu);
     }
     main.nsym=dynsym_count(vol,inode,size,e);

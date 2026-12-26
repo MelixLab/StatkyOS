@@ -173,17 +173,40 @@ static s64 linux_call(Frame *f){
         return done;
     }
     case 12:if(a>=l->heap && a<=l->map)l->brk=a;return l->brk;
-    case 9:{
-        if(a || !b || b>SIZE || (f->r10&0x32)!=0x22 || c!=3)return -22;
+    case 9:{ // private anonymous or file-backed mapping, eagerly populated
+        if(a || !b || b>SIZE || (c!=1 && c!=3) || (f->r10!=2 && f->r10!=34))return -22;
         unsigned n=(b+4095)&~4095ull;
         if(n>l->map-l->brk)return -12;
-        l->map-=n;
-        for(unsigned j=0;j<n;j++)*(u8*)(u64)(l->map+j)=0;
-        return l->map;
+        unsigned start=l->map-n;
+        if(!linux_range(start,n,1))return -12;
+        unsigned bytes=0;
+        if(f->r10==2){
+            if(f->r8<3 || f->r8>=11)return -9;
+            LinuxFile *file=&l->files[f->r8-3];
+            if(!file->open)return -9;
+            if(file->dir)return -19;
+            u32 length=fs_size(0,file->inode);
+            if((f->r9&4095) || f->r9>=length || n-4096>=length-f->r9)return -22;
+            bytes=length-f->r9;
+            if(bytes>n)bytes=n;
+            if(fs_read_at(0,file->inode,f->r9,(u8*)(u64)start,bytes)<0)return -5;
+        }
+        for(unsigned j=bytes;j<n;j++)*(u8*)(u64)(start+j)=0;
+        if(c==1)for(unsigned p=start;p<l->map;p+=4096){
+            tasks[current].pt[(p-0x400000)>>12]&=~2ULL;
+            asm volatile("invlpg (%0)"::"r"((u64)p):"memory");
+        }
+        return l->map=start;
     }
-    case 11:
+    case 11:{
         if(a!=l->map || !b || b>0x7e0000-a)return -22;
-        l->map+=(b+4095)&~4095ull;return 0;
+        unsigned end=a+((b+4095)&~4095ull);
+        for(unsigned p=l->map;p<end;p+=4096){
+            tasks[current].pt[(p-0x400000)>>12]|=2;
+            asm volatile("invlpg (%0)"::"r"((u64)p):"memory");
+        }
+        l->map=end;return 0;
+    }
     case 158: // arch_prctl, FS-based thread-local storage
         if(a==0x1002){
             if(b && !linux_range(b,1,0))return -14;

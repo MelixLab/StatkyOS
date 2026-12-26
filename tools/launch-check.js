@@ -12,6 +12,8 @@ function send(execute,args={}){
 const third=process.argv.includes('--third');
 const sata=process.argv.includes('--sata');
 const storage=sata||process.argv.includes('--disks');
+if(storage||third)require('child_process').execFileSync(process.execPath,
+ ['tools/mkfs.js','build/launch-home.img','15','--mbr=2048']);
 const extra=sata?['-device','ich9-ahci,id=ahci']:[];
 if(third)extra.push('-drive','file=build/launch-scratch.img,format=raw,if=ide,index=2,snapshot=on');
 if(storage)for(const i of [0,1]){
@@ -23,7 +25,7 @@ if(storage)for(const i of [0,1]){
 const persist=process.argv.includes('--persist');
 async function boot(image='build/Statky.img'){
  fs.writeFileSync('build/launch.log','');
- vm=spawn('qemu/qemu-system-x86_64.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu64','-m','512','-vga','vmware','-net','none',...(gpu?['-device','virtio-gpu-gl-pci','-display','egl-headless']:['-display','none']),'-qmp','stdio','-serial','file:build/launch.log','-drive','file='+image+',format=raw,if=ide'+(persist?'':',snapshot=on'),'-drive',(storage||third)?'file=build/Statky-Storage/Home.vmdk,format=vmdk,if=ide,index=1,snapshot=on':'file=build/launch-scratch.img,format=raw,if=ide,index=1',...extra],{windowsHide:true});
+ vm=spawn('qemu/qemu-system-x86_64.exe',['-L','qemu/share','-machine','pc,vmport=on','-cpu','qemu64','-m','512','-vga','vmware','-net','none',...(gpu?['-device','virtio-gpu-gl-pci','-display','egl-headless']:['-display','none']),'-qmp','stdio','-serial','file:build/launch.log','-drive','file='+image+',format=raw,if=ide'+(persist?'':',snapshot=on'),'-drive',(storage||third)?'file=build/launch-home.img,format=raw,if=ide,index=1,snapshot=on':'file=build/launch-scratch.img,format=raw,if=ide,index=1',...extra],{windowsHide:true});
  vm.stderr.pipe(process.stderr);
  vm.on('close',code=>{
   if(pending.size){console.error('QEMU exited during QMP request',code);process.exitCode=1;}
@@ -41,7 +43,7 @@ async function boot(image='build/Statky.img'){
 const move=(x,y)=>send('input-send-event',{events:[{type:'abs',data:{axis:'x',value:Math.round(x*32767/1151)}},{type:'abs',data:{axis:'y',value:Math.round(y*32767/719)}}]});
 const btn=down=>send('input-send-event',{events:[{type:'btn',data:{button:'left',down}}]});
 async function click(x,y){await move(x,y);await sleep(60);await btn(true);await sleep(60);await btn(false);await sleep(220);}
-async function type(keys){for(const data of keys){await send('send-key',{keys:[{type:'qcode',data}],'hold-time':30});await sleep(85)}}
+async function type(keys){for(const data of keys){await send('send-key',{keys:[{type:'qcode',data}],'hold-time':30});await sleep(persist?125:85)}}
 async function shot(name){await send('screendump',{filename:'build/'+name+'.ppm'});}
 async function quit(){const p=new Promise(r=>vm.once('close',r));await send('quit');await p;}
 // Sample the plotted lines above their idle baselines at the default 1152x720.
@@ -103,26 +105,25 @@ async function dragCheck(snap){
  console.log('PASS drag, Copy history, clean minimize and restore');
 }
 async function persistenceCheck(){
- const src='build/Statky-Lab/',disk='build/launch-system.img';
- fs.copyFileSync(src+'Statky-flat.vmdk',disk);
- fs.copyFileSync(src+'Home-flat.vmdk','build/launch-scratch.img');
+ const disk='build/launch-system.img';
+ fs.copyFileSync('build/Statky.img',disk);
+ const exec=require('child_process').execFileSync;
+ exec(process.execPath,['tools/mkfs.js','build/launch-scratch.img','15','--mbr=2048',
+   'build/system/ClickLab.stx=/ClickLab.stx','build/probe.elf=/probe.elf','build/linux-tools.elf=/statbox.elf']);
  const command=async str=>{await type([...str].map(c=>c==='.'?'dot':c===' '?'spc':c==='/'?'slash':c).concat('ret'));await sleep(500)};
  const log=()=>fs.readFileSync('build/launch.log','utf8');
  await boot(disk);await click(676,692);await sleep(600);
  await command('mkdir saved');
  await command('cd /home');await command('mkdir saved');
+ for(const dir of ['one','two','three','four']){
+  await command('mkdir '+dir);await command('rm '+dir);
+ }
+ await command('ls');await sleep(1000);await shot('ExfatSaved');
+ assert(!/timeout|write failed/.test(log()),log());
  await quit();
  for(const file of [disk,'build/launch-scratch.img']){
-  const img=fs.readFileSync(file),base=512*img.readUInt32LE(454);
-  const start=base+512*img.readUInt32LE(base+16);
-  let saved=false;
-  for(let i=0;i<256;i++){
-   const off=start+Math.floor(i/10)*512+i%10*48;
-   if(!img[off+44])continue;
-   assert.equal(img.readUInt16LE(off+42),0x494e,'invalid inode '+i);
-   if(img.toString('ascii',off,off+6)==='saved\0')saved=true;
-  }
-  assert(saved,'mkdir did not persist on '+file);
+  const report=exec('python',['tools/exfat_validate.py',file],{encoding:'utf8'});
+  assert(report.includes("dir 'saved'"),'mkdir did not persist on '+file);
  }
  await boot(disk);
  assert(log().includes('Disk1 mounted') && log().includes('Pulse.stx') && log().includes('Atlas.stx') && !log().includes('Bad module image'),log());
@@ -134,7 +135,7 @@ async function persistenceCheck(){
  await quit();
  assert.equal((log().match(/ELF exit 0/g)||[]).length,2,log());
  assert(log().includes('/ClickLab.stx') && !/Fault |User exception|Bad module/.test(log()),log());
- console.log('PASS persistent StatFS, two writable disks, reboot, Pulse and three samples');
+ console.log('PASS persistent exFAT, two writable disks, reboot, Pulse and three samples');
 }
 async function test(){
  if(persist)return persistenceCheck();
@@ -168,11 +169,11 @@ async function test(){
   await click(676,692);await sleep(650);
   const commands=['linux uname -a','linux ls /','linux cat /welcome.txt','linux wc /welcome.txt','linux seq 3','linux id'];
   if(process.argv.includes('--all'))commands.push(...['arch','basename /welcome.txt','dirname /bin/a','echo statky','grep inux /welcome.txt','head /welcome.txt','hostname','nl /welcome.txt','pwd','rev /welcome.txt','stat /welcome.txt','true','uptime','false'].map(c=>'linux '+c));
-  commands.push('linux /home/probe ok');
+  commands.push('linux /home/probe ok','linux /linux/bin/dynmain.elf');
   for(const cmd of commands){await command(cmd);await sleep(450);}
   await snap('Linux');await quit();
   const log=fs.readFileSync('build/launch.log','utf8');
-  assert(log.includes('/probe') && log.includes('/System/Apps/Prism.stx'),log);
+  assert(log.includes('/probe') && log.includes('/Linux/bin/dynmain.elf') && log.includes('/System/Apps/Prism.stx'),log);
   assert.equal((log.match(/ELF exit 0/g)||[]).length,commands.length-(commands.includes("linux false")?1:0),log);
   if(commands.includes("linux false"))assert.equal((log.match(/ELF exit nonzero/g)||[]).length,1,log);
   assert(!/Fault |User exception|STATKY STOP/.test(log),log);

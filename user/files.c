@@ -1,6 +1,6 @@
 static int text_w(const char *,int,int);
 #include "ui.h"
-// Atlas 0.5: file manager over the StatFS volumes (real MBR partitions).
+// Atlas 0.5: file manager over the exFAT volumes (real MBR partitions).
 enum { HOME=0,ROWS=7,LIST_Y=140,ROW_H=39 };
 static FsReq req;
 static u32 surface[FW*FH];
@@ -854,7 +854,7 @@ static void click(int x,int y){
             if(!hit(x,y,201+310*(j%2),154+74*(j/2),302,69))continue;
             DiskEntry *d=&disks.entries[diskPage+j];
             if(d->mounted)navigate(d->slot,0,1);
-            else dialog(d->model,d->slot>=128?"BIOS 已识别磁盘，当前缺少可读写的控制器驱动。":"未找到可挂载的 StatFS 分区。磁盘内容未修改。",MSG_INFO);
+            else dialog(d->model,d->slot>=128?"BIOS 已识别磁盘，当前缺少可读写的控制器驱动。":"未找到可挂载的 exFAT 分区。磁盘内容未修改。",MSG_INFO);
             return;
         }
         if(hit(x,y,201,329,187,68)){int inode;if(resolve(0,"/System/Apps",&inode)>=0)navigate(0,inode,1);}

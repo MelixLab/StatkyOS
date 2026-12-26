@@ -23,17 +23,14 @@ $firmware=Join-Path (Split-Path -Parent $Qemu) "share"
 if (Test-Path "$firmware\bios-256k.bin") { $opts+=@("-L",$firmware) }
 if ($Rom) { $opts+=@('-bios','build/test.rom') }
 $opts+=@('-drive','file=build/Statky.img,format=raw,if=ide,snapshot=on','-boot','c')
-if($Test) { $disk='build/test-data.img' } else { $disk='Documents.img' }
+if($Test) { $disk='build/test-data.img' } else { $disk='Documents-exFAT.img' }
 # 测试包：放进个人盘（D:），供包管理中心的文件选择器选选并安装。
 $pkgs=@()
 foreach ($p in 'demo','notes') {
     if (Test-Path "$PWD\build\$p.pkg") { $pkgs += ,@("$PWD\build\$p.pkg", "/$p.pkg") }
 }
-if ($Test) {
-    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048 @($pkgs | ForEach-Object { "$($_[0])=$($_[1])" })
-    if ($LASTEXITCODE) { throw 'mkfs failed' }
-} elseif (!(Test-Path $disk)) {
-    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048 @($pkgs | ForEach-Object { "$($_[0])=$($_[1])" })
+if ($Test -or !(Test-Path -LiteralPath $disk)) {
+    & node tools/mkfs.js "$PWD\$disk" 15 --mbr=2048 @($pkgs | ForEach-Object { "$($_[0])=$($_[1])" })
     if ($LASTEXITCODE) { throw 'mkfs failed' }
 }
 # Existing personal disks must never be reformatted when launching the VM.

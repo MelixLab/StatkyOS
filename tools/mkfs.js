@@ -15,7 +15,7 @@ if(flag>=0){partStart=Number(args[flag].slice(6));args.splice(flag,1);}
 const files=args.map(s=>{const i=s.indexOf('=');if(i<0)throw Error('bad mapping '+s);return {src:s.slice(0,i),dest:s.slice(i+1)};});
 
 const BPS=512, SPB=9, SPC_SHIFT=0, SPC=1;   // 512-byte sector, 1 sector per cluster
-const FAT_OFF=24, NUM_FATS=1;
+const FAT_OFF=24;
 const DENTRY=32, NAME_PER=15, UP_BYTES=upcase.length*2;
 
 // ---------- checksums ----------
@@ -61,12 +61,12 @@ function makeFileSet(name,attr,startClu,size){
     const file=Buffer.alloc(DENTRY);
     file[0]=0x85;file[1]=1+nblocks;
     file.writeUInt16LE(attr,4);
-    const t=0x21; // 2026-01-01
-    file.writeUInt16LE(t,8);file.writeUInt16LE(t,10);
-    file.writeUInt16LE(t,12);file.writeUInt16LE(t,14);
-    file.writeUInt16LE(t,16);file.writeUInt16LE(t,18);
+    const t=0x5c21; // 2026-01-01
+    file.writeUInt16LE(t,10);
+    file.writeUInt16LE(t,14);
+    file.writeUInt16LE(t,18);
     const stream=Buffer.alloc(DENTRY);
-    stream[0]=0xc0;stream[1]=0x03;             // AllocPossible|NoFatChain
+    stream[0]=0xc0;stream[1]=size?0x03:0x01;             // AllocPossible|NoFatChain
     stream[3]=nlen;stream.writeUInt16LE(nameHash(name),4);
     stream.writeBigUInt64LE(BigInt(size),8);
     stream.writeUInt32LE(startClu,20);
@@ -80,9 +80,7 @@ function makeFileSet(name,attr,startClu,size){
         names.push(nb);off+=take;
     }
     // set checksum: file(byte2,3 skipped) + stream + names, then store in file[2:2]
-    let c=0;const tmp=Buffer.from(file);tmp.writeUInt16LE(0,2);c=chk16(tmp,true);
-    for(const b of [stream,...names])c=chk16(b,false);
-    file.writeUInt16LE(c,2);
+    file.writeUInt16LE(chk16(Buffer.concat([file,stream,...names]),true),2);
     return [file,stream,...names];
 }
 const makeBitmapEntry=(clu,bytes)=>{const e=Buffer.alloc(DENTRY);e[0]=0x81;e.writeUInt32LE(clu,20);e.writeBigUInt64LE(BigInt(bytes),24);return e;};
@@ -97,17 +95,12 @@ function makeVolumeLabelEntry(name){
 
 // ---------- geometry ----------
 const volumeSectors=sizeMB*2048;
-if(volumeSectors<2098)throw Error('volume too small for exFAT');
-function layout(heapSectors){
-    const cluCount=Math.floor((volumeSectors-heapSectors)/SPC);
-    const fatSectors=Math.ceil((cluCount+2)*4/BPS);
-    const heapOffset=FAT_OFF+fatSectors*NUM_FATS;
-    return {cluCount,fatSectors,heapOffset};
-}
-let geo=layout(2048);                       // provisional
+// The bitmap and upcase table are part of the heap, not extra reserved space.
+const fatSectors=Math.ceil((volumeSectors-FAT_OFF+2)/(BPS/4+1));
+const heapOffset=FAT_OFF+fatSectors;
+const geo={fatSectors,heapOffset,cluCount:volumeSectors-heapOffset};
+if(geo.cluCount<16)throw Error('volume too small for exFAT');
 let bitmapBytes=Math.ceil(geo.cluCount/8);
-geo=layout(bitmapBytes+UP_BYTES+SPC);       // final with exact bitmap size
-bitmapBytes=Math.ceil(geo.cluCount/8);
 
 // allocation plan: build a directory tree, then assign clusters.
 // Node: {name,parent,dir:bool,data,clu,need,children}
@@ -124,20 +117,31 @@ for(const f of files){
     const dest=f.dest.split('/').filter(Boolean);
     const name=dest.pop()||f.dest;
     const parent=ensureDir(root,dest,0);
-    parent.children.push({name,parent,dir:false,data,clu:0,need:Math.ceil(data.length/SPC)||1});
+    parent.children.push({name,parent,dir:false,data,clu:0,need:Math.ceil(data.length/(SPC*BPS))});
 }
 // Walk tree allocating clusters in order (root dir gets its cluster first).
 const dirs=[];
+function entryCount(node){
+    let n=node===root?3:0;
+    for(const ch of node.children){
+        const nblocks=Math.max(1,Math.ceil(ch.name.length/NAME_PER));
+        n+=2+nblocks;
+    }
+    return n;
+}
 function allocTree(node){
-    if(node.dir){dirs.push(node);node.clu=cursor;node.need=1;cursor+=1;}
+    if(node.dir){
+        const entries=entryCount(node);
+        node.need=Math.max(1,Math.ceil((entries*DENTRY+512)/(SPC*BPS)));
+        dirs.push(node);node.clu=cursor;cursor+=node.need;}
     for(const ch of node.children){
         if(ch.dir){allocTree(ch);}
-        else{ch.clu=cursor;cursor+=ch.need;}
+        else{ch.clu=ch.need?cursor:0;cursor+=ch.need;}
     }
 }
-const bitmapClusters=Math.ceil(bitmapBytes/SPC);
-const upClusters=Math.ceil(UP_BYTES/SPC);
-cursor=2;
+const bitmapClusters=Math.ceil(bitmapBytes/(SPC*BPS));
+const upClusters=Math.ceil(UP_BYTES/(SPC*BPS));
+let cursor=2;
 const bitmapClu=cursor;cursor+=bitmapClusters;
 const upClu=cursor;cursor+=upClusters;
 allocTree(root);
@@ -148,6 +152,7 @@ const fat=Buffer.alloc(geo.fatSectors*BPS);
 const setFAT=(clu,val)=>fat.writeUInt32LE(val>>>0,clu*4);
 setFAT(0,0xfffffff8);setFAT(1,0xffffffff);
 function chain(start,need){
+    if(!need)return;
     if(need===1){setFAT(start,0xffffffff);return;}
     for(let i=0;i<need-1;i++)setFAT(start+i,start+i+1);
     setFAT(start+need-1,0xffffffff);
@@ -182,9 +187,9 @@ boot.writeUInt32LE(geo.heapOffset,88);
 boot.writeUInt32LE(geo.cluCount,92);
 boot.writeUInt32LE(root.clu,96);
 boot.writeUInt32LE((0x53544154+Math.floor(Date.now()/1000))>>>0,100);
-boot[104]=1;boot[105]=0;   // revision 1.00
+boot[104]=0;boot[105]=1;   // revision 1.00
 boot[106]=0;boot[107]=0;   // volume flags
-boot[108]=SPB;boot[109]=SPC_SHIFT;boot[110]=1;boot[111]=0x80;boot[112]=0;
+boot[108]=SPB;boot[109]=SPC_SHIFT;boot[110]=1;boot[111]=0x80;boot[112]=0xff;
 boot[120]=0xf4;            // boot code: halt
 boot.writeUInt16LE(0xaa55,510);
 const ext=Buffer.alloc(BPS);ext.writeUInt32LE(0xaa550000,BPS-4);
@@ -225,7 +230,7 @@ function buildDir(node){
     }
     for(const ch of node.children){
         if(ch.dir){
-            const set=makeFileSet(ch.name,0x0010,ch.clu,0); // dir attr, size 0
+            const set=makeFileSet(ch.name,0x0010,ch.clu,ch.need*SPC*BPS);
             for(const e of set)entries.push(e);
         }else{
             const set=makeFileSet(ch.name,0x0020,ch.clu,ch.data.length);
@@ -238,7 +243,7 @@ function buildDir(node){
     if(cluCount>node.need){ // grow chain for large dirs
         // reallocate: not supported simply; assume dirs fit one cluster here.
     }
-    const dirBuf=Buffer.alloc(cluCount*SPC*BPS);
+    const dirBuf=Buffer.alloc(node.need*SPC*BPS);
     let o=0;for(const e of entries){e.copy(dirBuf,o);o+=DENTRY;}
     dirBuf[o]=0x00; // end-of-directory
     dirBuf.copy(img,cluAddr(node.clu));

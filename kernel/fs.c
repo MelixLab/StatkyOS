@@ -1,63 +1,76 @@
 #include "drivers.h"
 #include "../drivers/io.h"
-// StatFS: MBR partition table + block-based filesystem on both IDE channels.
-// Layout inside a partition: superblock, inode table, block bitmap, data blocks.
-// Files are stored as a contiguous block extent recorded in the inode.
+// exFAT filesystem driver. On-disk format is standard exFAT (host-readable by
+// Windows/macOS/Linux); the kernel keeps an in-memory inode cache loaded by
+// scanning the volume at mount time. Upper layers see inodes as small integers
+// (0 = root, slots reused after delete). Files are stored as contiguous
+// (NoFatChain) cluster chains with 1 sector/cluster, so byte-offset reads and
+// temp-file writes map directly to sectors: sector_of(cluster c) = heapOff+(c-2).
 
-#define INODES 256
-#define INODE_BLOCKS 26
-#define MAX_BMAP 64
-#define FS_MAGIC "STATFS01"
-#define PART_TYPE 0x7a
+#define PART_TYPE 0x07
+#define MAX_INODES 512
+#define MAX_NAME 255
+#define NAME_PER 15
+#define EOC 0xffffffffu
+#define BAD 0xfffffff7u
+
 #define TYPE_FREE 0
 #define TYPE_FILE 1
 #define TYPE_DIR 2
 
 typedef struct {
-    u32 magic[2],version,blocks,inodeStart,inodeBlocks,bitmapStart,bitmapBlocks,dataStart,inodeCount;
-} Super;
+    u8 present, type;          // FS_FILE / FS_DIR
+    char name[MAX_NAME+1];
+    u32 size;                  // file size in bytes
+    u32 first;                 // sector index (partition-relative) of first cluster
+    u32 blocks;                // number of clusters in the chain
+    u32 startClu;              // first cluster number
+    u32 entry; // entry index in the parent directory
+    u32 parent;                // inode index of the parent directory
+} InodeC;
 
 typedef struct {
     u8 present;
     DiskInfo info;
-    u32 start,sectors;
-    Super sb;
-    Inode inode[INODES];
-    u8 bitmap[MAX_BMAP*512];
-    u8 dirtyBmap;
+    u32 start, sectors;        // partition start sector, length in sectors
+    u32 fatOff, fatLen, heapOff, cluCount, rootClu;
+    u32 spc, spcShift, bps, bpsShift, volLen;
+    InodeC inode[MAX_INODES];
+    u8 bmp[65536];             // allocation bitmap (up to 524288 clusters)
+    u32 bmpBytes;
+    u16 upcase[2918];          // loaded upcase table for name hashing
+    u32 bmpClu, upClu, upBytes;
+    u8 dirty;
 } VolumeState;
+static int alloc_inode(VolumeState *v,u32 parent,const char *name,u8 type,u32 clu,u32 size);
+static int free_inode(int vol,int idx);
 
 static VolumeState vols[IDE_SLOTS];
 static DiskList disks;
 static unsigned long long capacity[IDE_SLOTS];
-
 static u8 secbuf[512];
 
 static void zero(void *d,unsigned n){for(unsigned i=0;i<n;i++)((u8*)d)[i]=0;}
 static void copyb(void *d,const void *s,unsigned n){
     asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
 }
-static int streq(const char *a,const char *b){
-    while(*a && *a==*b){a++;b++;}
-    return *a==*b;
-}
+static int streq(const char *a,const char *b){while(*a && *a==*b){a++;b++;}return *a==*b;}
 static int slen(const char *s){int n=0;while(s[n])n++;return n;}
 
 // ---- ATA PIO ----
 static int ata_wait(u16 port,int drq){
-    for(int n=0;n<200000;n++){
+    // Host-backed IDE cache flushes can take much longer than a DRQ handshake.
+    for(int n=0;n<10000000;n++){
         u8 s=inb(port+7);
         if(!s || s==255)return 0;
         if(s&128)continue;
         if(s&33)return 0;
-        if(!drq || (s&8))return 1;
+        if(drq?!!(s&8):!(s&8))return 1;
     }
+    logline(drq?"ATA data timeout":"ATA completion timeout");
     return 0;
 }
 static u8 device(int vol){return (vol&1)?0xf0:0xe0;}
-// One ATA command transfers up to 255 sectors back to back: a multi-sector
-// READ/WRITE then costs one command instead of one per 512 bytes. Without this
-// a sequential transfer is limited by per-command overhead, not by the drive.
 static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
     if((unsigned)vol>=IDE_SLOTS || lba>=0x10000000u || count>0x10000000u-lba)return 0;
     u16 port=vol<2?0x1f0:0x170;
@@ -70,8 +83,6 @@ static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
         if(!ata_wait(port,1))return 0;
         for(unsigned s=0;s<n;s++){
             unsigned w=256;
-            // Each sector in a multi-sector PIO transfer needs its own DRQ
-            // handshake; reading/writing before it is ready yields garbage.
             if(s && !ata_wait(port,1))return 0;
             if(write){
                 asm volatile("rep outsw":"+S"(buf),"+c"(w):"d"(port):"memory");
@@ -79,25 +90,21 @@ static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
                 asm volatile("rep insw":"+D"(buf),"+c"(w):"d"(port):"memory");
                 sectors++;
             }
-            // The read/write operand of REP INSW/OUTSW has already advanced by 512.
         }
+        if(write && !ata_wait(port,0))return 0;
         lba+=n;count-=n;
     }
-    if(write && !ata_wait(port,0))return 0;
     if(write){outb(port+7,0xe7);if(!ata_wait(port,0))return 0;}
     return 1;
 }
 static int vol_read(int vol,u32 block,void *buf){return ata_sector(vol,vols[vol].start+block,buf,0,1);}
 static int vol_write(int vol,u32 block,const void *buf){return ata_sector(vol,vols[vol].start+block,(void*)buf,1,1);}
-// Extent-level transfer for the temp file path: contiguous sectors in one batch.
 int vol_read_many(int vol,u32 block,void *buf,u32 sectors_n){
     return ata_sector(vol,vols[vol].start+block,buf,0,sectors_n);
 }
 int vol_write_many(int vol,u32 block,const void *buf,u32 sectors_n){
     return ata_sector(vol,vols[vol].start+block,(void*)buf,1,sectors_n);
 }
-
-// Read the IDENTIFY block. Master = 0xe0, slave = 0xf0.
 int ata_identify(int vol,DiskInfo *out){
     if((unsigned)vol>=IDE_SLOTS)return 0;
     u16 port=vol<2?0x1f0:0x170;
@@ -134,7 +141,157 @@ int ata_identify(int vol,DiskInfo *out){
     return size!=0;
 }
 
-// ---- Mount ----
+// ---- exFAT checksums (16-bit: dir-entry sets and name hash) ----
+static unsigned chk16(const u8 *d,int len,int skip2){
+    unsigned c=0;
+    for(int i=0;i<len;i++){
+        if(skip2 && (i==2||i==3))continue;
+        c=(((c<<15)|(c>>1))+d[i])&0xffff;
+    }
+    return c;
+}
+// ---- upcase a UTF-16 code unit using the compressed on-disk table ----
+static __attribute__((unused)) unsigned upcase_char(const u16 *tbl,u16 u){
+    unsigned index=0;
+    for(unsigned i=0;i<2918;i++){
+        u16 uni=tbl[i];
+        if(uni==index){index++;continue;}
+        if(uni==0xffff){if(i+1>=2918)break;index+=tbl[++i];continue;}
+        if(index==u)return uni;
+        index++;
+    }
+    return u;
+}
+// ---- helpers: cluster -> partition sector ----
+static u32 clu_sector(const VolumeState *v,u32 clu){return v->heapOff+(clu-2)*v->spc;}
+// FAT lookup: read the 4-byte entry for a cluster (returns next cluster or EOC).
+static u32 fat_next(const VolumeState *v,int vol,u32 clu){
+    u32 byteOff=(u32)clu*4;
+    u32 sec=v->fatOff+byteOff/v->bps,off=byteOff%v->bps;
+    if(!vol_read(vol,sec,secbuf))return 0;
+    return *(u32*)(secbuf+off);
+}
+// ---- bitmap ----
+static int bit_get(const u8 *m,u32 b){return (m[b>>3]>>(b&7))&1;}
+static void bit_set(u8 *m,u32 b,int on){if(on)m[b>>3]|=1<<(b&7);else m[b>>3]&=~(1<<(b&7));}
+static int flush_bmp(int vol){
+    VolumeState *v=&vols[vol];
+    if(!v->present||!v->dirty)return 1;
+    // metadata() checked the complete bitmap chain is contiguous at mount.
+    if(!vol_write_many(vol,clu_sector(v,v->bmpClu),v->bmp,(v->bmpBytes+511)/512))return 0;
+    v->dirty=0;
+    return 1;
+}
+
+// This driver handles 512-byte contiguous extents. Reject unsupported
+// layouts before exposing a writable volume.
+static int extent(VolumeState *v,u32 first,u32 count){
+    return first>=2 && count && count<=v->cluCount && first-2<=v->cluCount-count;
+}
+static int metadata(int vol,VolumeState *v){
+    u32 sec=clu_sector(v,v->rootClu);
+    if(!vol_read(vol,sec,secbuf))return 0;
+    for(int i=0;i<512;i+=32){
+        u8 *d=secbuf+i;
+        if(*d==0x81){
+            if(*(u64*)(d+24)!=v->bmpBytes)return 0;
+            v->bmpClu=*(u32*)(d+20);
+        }else if(*d==0x82){
+            if(*(u64*)(d+24)!=sizeof v->upcase)return 0;
+            v->upClu=*(u32*)(d+20);
+        }
+    }
+    u32 nb=(v->bmpBytes+511)/512,nu=(sizeof v->upcase+511)/512;
+    if(!extent(v,v->bmpClu,nb)||!extent(v,v->upClu,nu))return 0;
+    for(int k=0;k<2;k++){
+        u32 first=k?v->upClu:v->bmpClu,len=k?nu:nb;
+        for(u32 j=0;j<len;j++){
+            if(fat_next(v,vol,first+j)!=(j+1==len?EOC:first+j+1))return 0;
+            if(!vol_read(vol,clu_sector(v,first+j),secbuf))return 0;
+            u32 left=k?sizeof v->upcase-j*512:v->bmpBytes-j*512;
+            copyb((k?(u8*)v->upcase:v->bmp)+j*512,secbuf,left>512?512:left);
+        }
+    }
+    for(u32 i=0;i<nb;i++)if(!bit_get(v->bmp,v->bmpClu+i-2))return 0;
+    for(u32 i=0;i<nu;i++)if(!bit_get(v->bmp,v->upClu+i-2))return 0;
+    if(v->bmpClu<v->upClu+nu && v->upClu<v->bmpClu+nb)return 0;
+    u32 count=1;
+    for(;;){
+        u32 next=fat_next(v,vol,v->rootClu+count-1);
+        if(next==EOC)break;
+        if(next!=v->rootClu+count || !extent(v,v->rootClu,++count))return 0;
+    }
+    InodeC *root=v->inode;
+    root->present=1;root->type=TYPE_DIR;root->startClu=v->rootClu;
+    root->first=sec;root->blocks=count;root->size=count*512;
+    return 1;
+}
+// A primary file entry, stream extension and name slots can straddle sectors.
+static int dir_io(int vol,InodeC *dir,u32 pos,u8 *buf,u32 slots,int write){
+    if(pos>dir->blocks*16 || slots>dir->blocks*16-pos)return 0;
+    while(slots){
+        u32 offset=pos%16,n=16-offset,sector=dir->first+pos/16;
+        if(n>slots)n=slots;
+        if(!vol_read(vol,sector,secbuf))return 0;
+        if(write){
+            copyb(secbuf+offset*32,buf,n*32);
+            if(!vol_write(vol,sector,secbuf))return 0;
+        }else copyb(buf,secbuf+offset*32,n*32);
+        slots-=n;pos+=n;buf+=n*32;
+    }
+    return 1;
+}
+static int scan_dir(int vol,VolumeState *v,u32 parent){
+    InodeC *dir=&v->inode[parent];
+    for(u32 pos=0;pos<dir->blocks*16;){
+        u8 set[19*32];
+        if(!dir_io(vol,dir,pos,set,1,0))return 0;
+        if(!*set)break;
+        if(*set!=0x85){pos++;continue;}
+        unsigned slots=set[1]+1;
+        if(slots<3 || slots>19 || !dir_io(vol,dir,pos+1,set+32,slots-1,0) ||
+           chk16(set,slots*32,1)!=*(u16*)(set+2))return 0;
+        u8 *st=set+32;unsigned len=st[3];
+        u64 size=*(u64*)(st+24);u32 first=*(u32*)(st+20);
+        int kind=(set[4]&16)?TYPE_DIR:TYPE_FILE;
+        if(st[0]!=0xc0 || !len || slots!=2+(len+14)/15 || size>v->cluCount*512 ||
+           *(u64*)(st+8)!=size || (kind==TYPE_DIR && (!size || size%512)))return 0;
+        if(size && (!(st[1]&2) || !extent(v,first,(size+511)/512)))return 0;
+        if(!size && first)return 0;
+        char name[MAX_NAME+1];unsigned bytes=0;
+        for(unsigned j=0;j<len;j++){
+            u8 *part=set+64+(j/15)*32;
+            u16 c=*(u16*)(part+2+2*(j%15));
+            if(*part!=0xc1 || !c || c=='/' || (c>=0xd800 && c<=0xdfff))return 0;
+            if(bytes+(c<128?1:c<2048?2:3)>MAX_NAME)return 0;
+            if(c<128)name[bytes++]=c;
+            else{
+                if(c>=2048){name[bytes++]=224|(c>>12);name[bytes++]=128|((c>>6)&63);}
+                else name[bytes++]=192|(c>>6);
+                name[bytes++]=128|(c&63);
+            }
+        }
+        name[bytes]=0;
+        int id=alloc_inode(v,parent,name,kind,first,size);
+        if(id<0)return 0;
+        v->inode[id].entry=pos;pos+=slots;
+    }
+    return 1;
+}
+static int alloc_inode(VolumeState *v,u32 parent,const char *name,u8 type,u32 clu,u32 size){
+    unsigned slot;
+    for(slot=1;slot<MAX_INODES;slot++)if(!v->inode[slot].present)break;
+    if(slot>=MAX_INODES)return -1;
+    InodeC *n=&v->inode[slot];
+    zero(n,sizeof *n);
+    n->present=1;n->type=type;n->size=size;n->startClu=clu;
+    n->first=clu?clu_sector(v,clu):0;n->blocks=size?((size+v->bps-1)/v->bps):0;
+    n->parent=parent;
+    int l=slen(name);if(l>MAX_NAME)l=MAX_NAME;
+    copyb(n->name,name,l+1);
+    return (int)slot;
+}
+
 static int fs_mount_vol(int vol){
     VolumeState *v=&vols[vol];
     v->present=0;
@@ -148,22 +305,42 @@ static int fs_mount_vol(int vol){
         v->start=*(u32*)(e+8);v->sectors=*(u32*)(e+12);
         if(!v->start || !v->sectors || v->start>=v->info.sectors || v->sectors>v->info.sectors-v->start)continue;
         if(!vol_read(vol,0,secbuf))continue;
-        copyb(&v->sb,secbuf,sizeof v->sb);
-        static const char magic[8]=FS_MAGIC;
-        int ok=1;for(int i=0;i<8;i++)if(((u8*)&v->sb.magic)[i]!=magic[i])ok=0;
-        if(!ok || v->sb.version!=1 || v->sb.inodeCount!=INODES || v->sb.inodeBlocks!=INODE_BLOCKS)continue;
-        if(v->sb.bitmapBlocks>MAX_BMAP || v->sb.blocks>v->sectors ||
-           v->sb.blocks>4096*v->sb.bitmapBlocks || v->sb.dataStart>=v->sb.blocks ||
-           v->sb.inodeStart!=1 || v->sb.bitmapStart!=1+INODE_BLOCKS ||
-           v->sb.dataStart<v->sb.bitmapStart+v->sb.bitmapBlocks)continue;
-        for(u32 b=0;b<INODE_BLOCKS;b++){
-            if(!vol_read(vol,v->sb.inodeStart+b,secbuf))return 0;
-            for(u32 k=0;k<10 && b*10+k<INODES;k++)
-                copyb(&v->inode[b*10+k],secbuf+k*sizeof(Inode),sizeof(Inode));
+        if(secbuf[3]!='E'||secbuf[4]!='X'||secbuf[5]!='F'||secbuf[6]!='A'||secbuf[7]!='T')continue;
+        if(secbuf[108]!=9 || secbuf[109]!=0 || secbuf[110]!=1 || *(u64*)(secbuf+72)>v->sectors)continue;
+        v->bpsShift=secbuf[108];v->bps=1u<<v->bpsShift;
+        v->spcShift=secbuf[109];v->spc=1u<<v->spcShift;
+        v->volLen=(u32)(*(u64*)(secbuf+72));
+        v->fatOff=*(u32*)(secbuf+80);
+        v->fatLen=*(u32*)(secbuf+84);
+        v->heapOff=*(u32*)(secbuf+88);
+        v->cluCount=*(u32*)(secbuf+92);
+        v->rootClu=*(u32*)(secbuf+96);
+        if(!v->cluCount || v->cluCount>sizeof v->bmp*8 || !extent(v,v->rootClu,1) ||
+           v->fatOff<24 || v->fatOff>=v->heapOff || v->fatLen>v->heapOff-v->fatOff ||
+           v->fatLen<(v->cluCount+129)/128 || v->heapOff>=v->volLen ||
+           v->cluCount>v->volLen-v->heapOff)continue;
+        v->bmpBytes=(v->cluCount+7)/8;
+        v->bmpClu=v->upClu=0;zero(v->inode,sizeof v->inode);
+        if(!metadata(vol,v))continue;
+        // Scan breadth first. Never retain pointers to secbuf across disk I/O.
+        int ok=1;
+        for(unsigned id=0;id<MAX_INODES && v->inode[id].present;id++)
+            if(v->inode[id].type==TYPE_DIR && !scan_dir(vol,v,id)){ok=0;break;}
+        // All cached extents must be allocated and disjoint, including the
+        // bitmap and upcase table. Never allocate over a live file on a bad disk.
+        for(unsigned i=0;ok && i<MAX_INODES && v->inode[i].present;i++){
+            InodeC *n=&v->inode[i];u32 a=n->startClu,b=a+n->blocks;
+            if(!n->blocks)continue;
+            if((a<v->bmpClu+(v->bmpBytes+511)/512 && b>v->bmpClu) ||
+               (a<v->upClu+(sizeof v->upcase+511)/512 && b>v->upClu))ok=0;
+            for(u32 c=a;c<b;c++)if(!bit_get(v->bmp,c-2))ok=0;
+            for(unsigned j=0;j<i;j++){
+                InodeC *other=&v->inode[j];
+                if(a<other->startClu+other->blocks && b>other->startClu)ok=0;
+            }
         }
-        for(u32 b=0;b<v->sb.bitmapBlocks;b++)
-            if(!vol_read(vol,v->sb.bitmapStart+b,v->bitmap+b*512))return 0;
-        v->present=1;v->dirtyBmap=0;
+        if(!ok)continue;
+        v->present=1;v->dirty=0;
         return 1;
     }
     return 0;
@@ -180,7 +357,6 @@ void fs_init(void){
         char line[]="Disk0 mounted";line[4]+=i;
         logline(ok?line:"IDE disk detected, unmounted");
     }
-    // Match each native drive at most once, even for equal-sized disks.
     unsigned matched=0;
     if(*(volatile u32*)0x5ff0!=0x44444553)return;
     for(int i=0;i<12;i++){
@@ -199,52 +375,10 @@ void fs_init(void){
     }
 }
 
-// ---- Block bitmap ----
-static int bit_get(const u8 *m,u32 b){return (m[b>>3]>>(b&7))&1;}
-static void bit_set(u8 *m,u32 b,int on){
-    if(on)m[b>>3]|=1<<(b&7);else m[b>>3]&=~(1<<(b&7));
-}
-static int alloc_run(int vol,u32 n,u32 *out){
-    VolumeState *v=&vols[vol];
-    if(!n)return 0;
-    u32 run=0,start=0;
-    for(u32 b=v->sb.dataStart;b<v->sb.blocks;b++){
-        if(!bit_get(v->bitmap,b)){if(!run)start=b;if(++run==n){*out=start;return 1;}}
-        else run=0;
-    }
-    return 0;
-}
-static void mark_run(int vol,u32 start,u32 n,int on){
-    VolumeState *v=&vols[vol];
-    for(u32 b=start;b<start+n && b<v->sb.blocks;b++)bit_set(v->bitmap,b,on);
-    v->dirtyBmap=1;
-}
-static int flush_bitmap(int vol){
-    VolumeState *v=&vols[vol];
-    if(!v->present)return 0;
-    // write_inode_block already committed each changed record. StatFS packs
-    // ten 48-byte inodes per sector with 32 bytes of padding. Never serialize
-    // the contiguous RAM array over those sectors (or past its end).
-    if(v->dirtyBmap){
-        for(u32 b=0;b<v->sb.bitmapBlocks;b++)
-            if(!vol_write(vol,v->sb.bitmapStart+b,v->bitmap+b*512))return 0;
-        v->dirtyBmap=0;
-    }
-    return 1;
-}
-static int write_inode_block(int vol,int idx){
-    VolumeState *v=&vols[vol];
-    u32 blk=v->sb.inodeStart+idx/10;
-    unsigned off=(idx%10)*sizeof(Inode);
-    if(!vol_read(vol,blk,secbuf))return 0;
-    copyb(secbuf+off,&v->inode[idx],sizeof(Inode));
-    return vol_write(vol,blk,secbuf);
-}
-
 // ---- Queries ----
-static u32 count_free(int vol){
-    VolumeState *v=&vols[vol];u32 n=0;
-    for(u32 b=v->sb.dataStart;b<v->sb.blocks;b++)if(!bit_get(v->bitmap,b))n++;
+static unsigned count_free(const VolumeState *v){
+    unsigned n=0;
+    for(u32 b=0;b<v->cluCount;b++)if(!bit_get(v->bmp,b))n++;
     return n;
 }
 int fs_stat(int vol,Volume *out){
@@ -252,45 +386,45 @@ int fs_stat(int vol,Volume *out){
     zero(out,sizeof *out);
     VolumeState *v=&vols[vol];
     copyb(out->model,v->info.model,41);copyb(out->serial,v->info.serial,21);
-    out->sectorSize=512;out->sectors=v->info.sectors;
+    out->sectorSize=v->bps;out->sectors=v->info.sectors;
     if(!v->present)return 0;
     out->partStart=v->start;out->partSectors=v->sectors;
-    out->fsSectors=v->sb.blocks-v->sb.dataStart;
+    out->fsSectors=v->cluCount*v->spc;
     out->dataSectors=out->fsSectors;
-    out->freeSectors=count_free(vol);
-    out->inodes=v->sb.inodeCount;
-    for(u32 i=0;i<INODES;i++)if(v->inode[i].type)out->usedInodes++;
+    out->freeSectors=count_free(v)*v->spc;
+    out->inodes=MAX_INODES;
+    for(u32 i=0;i<MAX_INODES;i++)if(v->inode[i].present)out->usedInodes++;
     out->mounted=1;
     return 0;
 }
-// Build the absolute path of a directory inode by walking parent links.
+// Build absolute path of a directory inode by walking parent links.
 static void dir_path(VolumeState *v,u32 node,char *out,unsigned max){
-    u32 chain[16];int n=0;
-    while(n<16){chain[n++]=(int)node;if(!node)break;
-        if(node>=INODES || v->inode[node].type!=TYPE_DIR)break;node=v->inode[node].parent;}
+    u32 chain[64];int n=0;
+    while(n<64){chain[n++]=(int)node;if(!node)break;
+        if(node>=MAX_INODES || !v->inode[node].present || v->inode[node].type!=TYPE_DIR)break;
+        node=v->inode[node].parent;}
     unsigned o=0;
-    if(chain[n-1]!=0){if(max>1){out[0]='/';out[1]=0;}o=1;return;}
+    if(chain[n-1]!=0){if(max>1){out[0]='/';out[1]=0;}return;}
     while(--n>0){
-        Inode *d=&v->inode[chain[n-1]];
-        unsigned l=0;while(d->name[l] && l<27)l++;
+        InodeC *d=&v->inode[chain[n-1]];
+        unsigned l=0;while(d->name[l] && l<MAX_NAME)l++;
         if(o+l+2>=max)break;
         out[o++]='/';for(unsigned i=0;i<l;i++)out[o++]=d->name[i];
     }
     if(!o && max>1){out[o++]='/';}
     out[o]=0;
 }
-// Rebuild the canonical path from the chosen inode, rejecting truncated paths.
 int fs_image_path(unsigned vol,u32 node,char *path,char *name){
-    if(vol>=IDE_SLOTS || !vols[vol].present || !node || node>=INODES)return -1;
+    if(vol>=IDE_SLOTS || !vols[vol].present || !node || node>=MAX_INODES)return -1;
     VolumeState *v=&vols[vol];
-    Inode *file=&v->inode[node];
-    if(file->type!=FS_FILE || file->name[27])return -1;
+    InodeC *file=&v->inode[node];
+    if(!file->present || file->type!=FS_FILE || !file->name[0])return -1;
     int len=slen(file->name);
-    if(!len)return -1; // Validate the image itself in load_volume.
     dir_path(v,file->parent,path,128);
     int n=slen(path);
+    if(n>=127)return -1;
     if(n>1)path[n++]='/';
-    if(n+len>=128)return -1;
+    if(len>=28 || n+len>=128)return -1;
     copyb(name,file->name,len+1);
     copyb(path+n,name,len+1);
     u32 check;
@@ -299,15 +433,16 @@ int fs_image_path(unsigned vol,u32 node,char *path,char *name){
 int fs_table(int vol,u32 parent,FsReq *t){
     if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];
-    if(parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
+    if(parent>=MAX_INODES || !v->inode[parent].present || v->inode[parent].type!=TYPE_DIR)return -1;
     dir_path(v,parent,t->path,sizeof t->path);
     t->count=0;
-    for(u32 i=0;i<INODES && t->count<256;i++){
-        Inode *n=&v->inode[i];
-        if(!n->type || n->parent!=parent || i==parent)continue;
+    for(u32 i=0;i<MAX_INODES && t->count<256;i++){
+        InodeC *n=&v->inode[i];
+        if(!n->present || n->parent!=parent || i==parent)continue;
         FsEntry *e=&t->entries[t->count++];
         zero(e,sizeof *e);
-        copyb(e->name,n->name,28);e->size=n->size;e->first=n->first;
+        int l=slen(n->name);if(l>27)l=27;
+        copyb(e->name,n->name,l);e->name[l]=0;e->size=n->size;e->first=n->first;
         e->parent=n->parent;e->inode=i;e->type=n->type;e->used=1;
     }
     return 0;
@@ -320,13 +455,13 @@ int fs_lookup(int vol,const char *path,u32 *inode){
     while(*p=='/')p++;
     if(!*p){*inode=0;return 0;}
     while(*p){
-        char comp[28];int n=0;
-        while(*p && *p!='/' && n<27)comp[n++]=*p++;
+        char comp[MAX_NAME+1];int n=0;
+        while(*p && *p!='/' && n<MAX_NAME)comp[n++]=*p++;
         comp[n]=0;
         while(*p=='/')p++;
         int found=-1;
-        for(u32 i=1;i<INODES;i++){
-            if(v->inode[i].type && v->inode[i].parent==cur && streq(v->inode[i].name,comp)){found=i;break;}
+        for(u32 i=1;i<MAX_INODES;i++){
+            if(v->inode[i].present && v->inode[i].parent==cur && streq(v->inode[i].name,comp)){found=i;break;}
         }
         if(found<0)return -1;
         cur=found;
@@ -334,206 +469,25 @@ int fs_lookup(int vol,const char *path,u32 *inode){
     *inode=cur;return 0;
 }
 int fs_read(int vol,u32 inode,void *dst,u32 max){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return -1;
     VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[inode];
-    if(!n->type || n->type!=TYPE_FILE)return -1;
+    InodeC *n=&v->inode[inode];
+    if(!n->present || n->type!=TYPE_FILE)return -1;
     u32 size=n->size>max?max:n->size;
-    u32 blocks=(size+511)/512;
-    for(u32 b=0;b<blocks;b++){
-        if(!vol_read(vol,n->first+b,(u8*)dst+b*512))return -1;
-    }
+    if(fs_read_at(vol,inode,0,dst,size)<0)return -1;
     return (int)size;
 }
 u32 fs_size(int vol,u32 inode){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return 0;
-    return vols[vol].inode[inode].size;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return 0;
+    return vols[vol].inode[inode].present?vols[vol].inode[inode].size:0;
 }
-int fs_write(int vol,u32 inode,const void *src,u32 size){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
-    VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[inode];
-    if(n->type!=TYPE_FILE)return -1;
-    u32 need=(size+511)/512;
-    u32 first=n->first,had=n->blocks;
-    if(need>had || !first){
-        if(!alloc_run(vol,need,&first))return -1;
-        if(had)mark_run(vol,n->first,had,0);
-        mark_run(vol,first,need,1);
-        n->first=first;n->blocks=need;
-    }else if(need<had){
-        mark_run(vol,first+need,had-need,0);
-        n->blocks=need;
-    }
-    n->size=size;
-    for(u32 b=0;b<need;b++){
-        u8 tmp[512];zero(tmp,512);
-        u32 off=b*512,n2=size-off>512?512:size-off;
-        copyb(tmp,(const u8*)src+off,n2);
-        if(!vol_write(vol,first+b,tmp))return -1;
-    }
-    if(!write_inode_block(vol,(int)inode))return -1;
-    if(!flush_bitmap(vol))return -1;
-    return (int)size;
-}
-// Invalidate temporary file handles before StatFS can reuse their inode.
-static unsigned scratch[TASK_SLOTS];
-static unsigned char scratchVol[TASK_SLOTS];
-static int free_inode(int vol,int idx){
-    if(vol>=0 && vol<IDE_SLOTS)for(int i=APP_FIRST;i<TASK_SLOTS;i++)
-        if(scratchVol[i]==(unsigned)vol && scratch[i]==(unsigned)idx)scratch[i]=0;
-    VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[idx];
-    if(n->blocks)mark_run(vol,n->first,n->blocks,0);
-    zero(n,sizeof *n);
-    return write_inode_block(vol,idx);
-}
-static int new_inode(int vol,u32 parent,const char *name,u8 type){
-    VolumeState *v=&vols[vol];
-    if(!name[0] || slen(name)>27)return -1;
-    for(u32 i=1;i<INODES;i++)
-        if(v->inode[i].type && v->inode[i].parent==parent && streq(v->inode[i].name,name))return -2;
-    int slot=-1;
-    for(u32 i=1;i<INODES;i++)if(!v->inode[i].type){slot=i;break;}
-    if(slot<0)return -3;
-    Inode *n=&v->inode[slot];
-    zero(n,sizeof *n);
-    copyb(n->name,name,slen(name)+1);
-    n->parent=parent;n->magic=INODE_MAGIC;n->type=type;
-    if(!write_inode_block(vol,slot) || !flush_bitmap(vol))return -4;
-    return slot;
-}
-int fs_parent(int vol,u32 inode,u32 *parent){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
-    Inode *n=&vols[vol].inode[inode];
-    if(!n->type)return -1;
-    *parent=n->parent;
-    return 0;
-}
-// True when inode is dir itself or lives inside dir (walking parent links).
-int fs_in_subtree(int vol,u32 inode,u32 dir){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES || dir>=INODES)return 0;
-    for(int depth=0;depth<8;depth++){
-        if(inode==dir)return 1;
-        if(!inode)return 0;
-        u32 parent;
-        if(fs_parent(vol,inode,&parent)<0)return 0;
-        inode=parent;
-    }
-    return 0;
-}
-// Find one child entry by name inside a directory inode.
-int fs_lookup_child(int vol,u32 parent,const char *name,u32 *out){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || parent>=INODES)return -1;
-    VolumeState *v=&vols[vol];
-    if(v->inode[parent].type!=TYPE_DIR)return -1;
-    for(u32 i=1;i<INODES;i++)
-        if(v->inode[i].type && v->inode[i].parent==parent && streq(v->inode[i].name,name)){
-            *out=i;return 0;
-        }
-    return -1;
-}
-// Remove a whole subtree (files and directories, deepest first). Used by the
-// package uninstaller. Returns 0 when the directory ends up empty and deleted.
-static int delete_tree(int vol,u32 node){
-    VolumeState *v=&vols[vol];
-    for(u32 i=1;i<INODES;i++){
-        if(!v->inode[i].type || v->inode[i].parent!=node)continue;
-        if(v->inode[i].type==TYPE_DIR){
-            if(delete_tree(vol,i)<0)return -1;
-        }else if(free_inode(vol,(int)i)<0)return -1;
-    }
-    if(!v->inode[node].type)return 0;
-    return free_inode(vol,(int)node)?0:-1;
-}
-int fs_delete_tree(int vol,const char *path){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
-    u32 inode;
-    if(fs_lookup(vol,path,&inode)<0 || !inode)return -1;
-    if(vols[vol].inode[inode].type!=TYPE_DIR)return -1;
-    if(delete_tree(vol,inode)<0)return -1;
-    return flush_bitmap(vol)?0:-1;
-}
-int fs_create(int vol,u32 parent,const char *name,u8 type){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
-    VolumeState *v=&vols[vol];
-    if(parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
-    return new_inode(vol,parent,name,type);
-}
-int fs_delete(int vol,u32 inode){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=INODES)return -1;
-    VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[inode];
-    if(!n->type)return -1;
-    if(n->type==TYPE_DIR){
-        for(u32 i=1;i<INODES;i++)
-            if(v->inode[i].type && v->inode[i].parent==inode)return -2;
-    }
-    if(free_inode(vol,(int)inode)<0)return -1;
-    return flush_bitmap(vol)?0:-1;
-}
-int fs_rename(int vol,u32 inode,const char *name){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=INODES)return -1;
-    VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[inode];
-    if(!n->type || !name[0] || slen(name)>27)return -1;
-    for(u32 i=1;i<INODES;i++)
-        if(i!=inode && v->inode[i].type && v->inode[i].parent==n->parent && streq(v->inode[i].name,name))return -2;
-    zero(n->name,28);copyb(n->name,name,slen(name)+1);
-    if(!write_inode_block(vol,(int)inode))return -1;
-    return flush_bitmap(vol)?0:-1;
-}
-// Move an entry to another directory (same volume) and optionally rename it.
-// Used by Atlas to put deleted items into the recycle bin.
-int fs_move(int vol,u32 inode,u32 parent,const char *name){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=INODES)return -1;
-    VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[inode];
-    if(!n->type || parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
-    if(!name[0] || slen(name)>27)return -1;
-    // Never move a directory into itself or one of its descendants.
-    for(u32 p=parent;p!=0;p=v->inode[p].parent){
-        if(p==inode)return -1;
-        if(p>=INODES)return -1;
-    }
-    for(u32 i=1;i<INODES;i++)
-        if(i!=inode && v->inode[i].type && v->inode[i].parent==parent && streq(v->inode[i].name,name))return -2;
-    n->parent=(u16)parent;
-    zero(n->name,28);copyb(n->name,name,slen(name)+1);
-    if(!write_inode_block(vol,(int)inode))return -1;
-    return flush_bitmap(vol)?0:-1;
-}
-
-// Recursive byte total of a directory subtree (used by Settings storage page).
-static u32 dir_bytes(VolumeState *v,u32 node,int depth){
-    if(depth>8)return 0;
-    u32 sum=0;
-    for(u32 i=1;i<INODES;i++){
-        Inode *n=&v->inode[i];
-        if(!n->type || n->parent!=node)continue;
-        if(n->type==TYPE_DIR)sum+=dir_bytes(v,i,depth+1);
-        else sum+=n->size;
-    }
-    return sum;
-}
-u32 fs_dir_bytes(int vol,const char *path){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return 0;
-    u32 inode;
-    if(fs_lookup(vol,path,&inode)<0)return 0;
-    return dir_bytes(&vols[vol],inode,0);
-}
-// Module image access for the PE loader.
-// Read a byte range of a file straight to dst (used by the PE loader so a
-// module of any size loads without a kernel-wide staging buffer).
 int fs_read_at(int vol,u32 inode,u32 off,u8 *dst,u32 n){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return -1;
     VolumeState *v=&vols[vol];
-    Inode *in=&v->inode[inode];
-    if(!in->type || in->type!=TYPE_FILE)return -1;
+    InodeC *in=&v->inode[inode];
+    if(!in->present || in->type!=TYPE_FILE)return -1;
     if(off>in->size || n>in->size-off)return -1;
     while(n){
-        // Loaded images are contiguous. Batch aligned sectors, with the
-        // single-sector path below as fallback for partial or failed reads.
         if(!(off&511) && n>=1024){
             unsigned run=n/512;if(run>64)run=64;
             if(vol_read_many(vol,in->first+off/512,dst,run)){
@@ -550,17 +504,247 @@ int fs_read_at(int vol,u32 inode,u32 off,u8 *dst,u32 n){
     }
     return 0;
 }
-// Module image access for the PE loader: fs_read_at streams a byte range
-// straight into the destination, so no kernel-wide staging buffer is needed.
 
-// Byte-offset I/O inside a temp file. Whole aligned runs are transferred in one
-// multi-sector ATA command (up to 255 sectors per command); only a partial
-// leading or trailing sector needs a read-modify-write.
-static int temp_read_at(int vol,u32 inode,u32 off,void *dst,u32 max){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
+// ---- write-side: keep in-memory inode + on-disk exFAT entries in sync ----
+int fs_parent(int vol,u32 inode,u32 *parent){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return -1;
+    InodeC *n=&vols[vol].inode[inode];
+    if(!n->present)return -1;
+    *parent=n->parent;
+    return 0;
+}
+int fs_in_subtree(int vol,u32 inode,u32 dir){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES || dir>=MAX_INODES)return 0;
+    for(int depth=0;depth<8;depth++){
+        if(inode==dir)return 1;
+        if(!inode)return 0;
+        u32 parent;
+        if(fs_parent(vol,inode,&parent)<0)return 0;
+        inode=parent;
+    }
+    return 0;
+}
+int fs_lookup_child(int vol,u32 parent,const char *name,u32 *out){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || parent>=MAX_INODES)return -1;
     VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[inode];
-    if(n->type!=TYPE_FILE)return -1;
+    if(!v->inode[parent].present || v->inode[parent].type!=TYPE_DIR)return -1;
+    for(u32 i=1;i<MAX_INODES;i++)
+        if(v->inode[i].present && v->inode[i].parent==parent && streq(v->inode[i].name,name)){
+            *out=i;return 0;
+        }
+    return -1;
+}
+// Reserve an entire contiguous extent before changing any allocation bits.
+static void mark_extent(VolumeState *v,u32 first,u32 blocks,int used){
+    for(u32 i=0;i<blocks;i++)bit_set(v->bmp,first-2+i,used);
+    if(blocks)v->dirty=1;
+}
+static u32 reserve(VolumeState *v,u32 blocks){
+    if(!blocks)return 0;
+    for(u32 i=0,run=0;i<v->cluCount;i++){
+        run=bit_get(v->bmp,i)?0:run+1;
+        if(run==blocks){
+            u32 first=i+3-run;
+            mark_extent(v,first,blocks,1);return first;
+        }
+    }
+    return 0;
+}
+// Encode UTF-8 names into the BMP subset supported by the desktop.
+static unsigned encode_name(const char *name,u16 *out){
+    const u8 *p=(const u8*)name;unsigned len=0;
+    if(!*p || streq(name,".") || streq(name,".."))return 0;
+    while(*p){
+        unsigned c=*p++;
+        if(c>=128){
+            if(c<194 || c>=240 || (*p&192)!=128)return 0;
+            if(c<224)c=((c&31)<<6)|(*p++&63);
+            else{
+                c=((c&15)<<6)|(*p++&63);
+                if((*p&192)!=128)return 0;
+                c=(c<<6)|(*p++&63);
+                if(c<2048 || (c>=0xd800 && c<=0xdfff))return 0;
+            }
+        }
+        if(c<32 || c==34 || c==42 || c==47 || c==58 || c==60 || c==62 ||
+           c==63 || c==92 || c==124 || len>=MAX_NAME)return 0;
+        out[len++]=c;
+    }
+    return len;
+}
+static int save_entry(int vol,InodeC *n,int fresh){
+    VolumeState *v=&vols[vol];InodeC *dir=&v->inode[n->parent];
+    u16 text[MAX_NAME];unsigned len=encode_name(n->name,text);
+    if(!len)return 0;
+    unsigned slots=2+(len+14)/15;
+    u8 set[19*32];zero(set,sizeof set);
+    if(fresh){
+        unsigned run=0,pos=0;
+        for(;pos<dir->blocks*16;pos++){
+            u8 e[32];if(!dir_io(vol,dir,pos,e,1,0))return 0;
+            run=(e[0]&128)?0:run+1;
+            if(run==slots)break;
+        }
+        if(run!=slots)return 0;
+        n->entry=pos+1-run;
+    }
+    set[0]=0x85;set[1]=slots-1;set[4]=n->type==TYPE_DIR?16:32;
+    u8 *st=set+32;st[0]=0xc0;st[1]=n->size?3:1;st[3]=len;
+    *(u64*)(st+8)=*(u64*)(st+24)=n->size;
+    *(u32*)(st+20)=n->startClu;
+    for(unsigned j=0;j<len;j++){
+        u8 *part=set+64+32*(j/15);part[0]=0xc1;
+        *(u16*)(part+2+2*(j%15))=text[j];
+        text[j]=upcase_char(v->upcase,text[j]);
+    }
+    *(u16*)(st+4)=chk16((u8*)text,len*2,0);
+    *(u16*)(set+2)=chk16(set,slots*32,1);
+    return dir_io(vol,dir,n->entry,set,slots,1);
+}
+static int erase_entry(int vol,InodeC *n){
+    InodeC *dir=&vols[vol].inode[n->parent];u8 set[19*32];
+    if(!dir_io(vol,dir,n->entry,set,1,0) || *set!=0x85 || set[1]<2 || set[1]>18)return 0;
+    unsigned slots=set[1]+1;
+    if(!dir_io(vol,dir,n->entry,set,slots,0))return 0;
+    for(unsigned j=0;j<slots;j++)set[j*32]&=127;
+    return dir_io(vol,dir,n->entry,set,slots,1);
+}
+int fs_create(int vol,u32 parent,const char *name,u8 type){
+    if((unsigned)vol>=IDE_SLOTS || parent>=MAX_INODES || !vols[vol].present ||
+       (type!=TYPE_FILE && type!=TYPE_DIR) || !*name || slen(name)>MAX_NAME)return -1;
+    VolumeState *v=&vols[vol];u32 existing;
+    if(v->inode[parent].type!=TYPE_DIR || !fs_lookup_child(vol,parent,name,&existing))return -1;
+    u32 blocks=type==TYPE_DIR?4:0,first=reserve(v,blocks);
+    if(blocks && !first)return -1;
+    int id=alloc_inode(v,parent,name,type,first,blocks*512);
+    if(id<0)goto fail;
+    zero(secbuf,512);
+    if(blocks){
+        static u8 empty[4*512];
+        if(!vol_write_many(vol,v->inode[id].first,empty,blocks)){logline("exFAT directory write failed");goto fail;}
+    }
+    if(!flush_bmp(vol)){logline("exFAT bitmap write failed");goto fail;}
+    if(save_entry(vol,&v->inode[id],1))return id;
+    logline("exFAT entry write failed");
+fail:
+    if(id>0)zero(&v->inode[id],sizeof(InodeC));
+    mark_extent(v,first,blocks,0);flush_bmp(vol);return -1;
+}
+int fs_write(int vol,u32 inode,const void *src,u32 size){
+    if((unsigned)vol>=IDE_SLOTS || inode>=MAX_INODES || !vols[vol].present)return -1;
+    VolumeState *v=&vols[vol];InodeC *n=&v->inode[inode],next;
+    if(!n->present || n->type!=TYPE_FILE || size>v->cluCount*512)return -1;
+    copyb(&next,n,sizeof next);
+    next.size=size;next.blocks=(size+511)/512;next.startClu=reserve(v,next.blocks);
+    if(next.blocks && !next.startClu)return -1;
+    next.first=size?clu_sector(v,next.startClu):0;
+    // Keep the old extent until both new data and the directory entry are saved.
+    u32 full=src?size/512:0;
+    if(full && !vol_write_many(vol,next.first,src,full))goto fail;
+    for(u32 i=full;i<next.blocks;i++){
+        u32 left=size-i*512;zero(secbuf,512);
+        if(src)copyb(secbuf,(const u8*)src+i*512,left<512?left:512);
+        if(!vol_write(vol,next.first+i,secbuf))goto fail;
+    }
+    if(!flush_bmp(vol) || !save_entry(vol,&next,0))goto fail;
+    mark_extent(v,n->startClu,n->blocks,0);copyb(n,&next,sizeof next);
+    return flush_bmp(vol)?(int)size:-1;
+fail:
+    mark_extent(v,next.startClu,next.blocks,0);flush_bmp(vol);return -1;
+}
+int fs_delete(int vol,u32 inode){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=MAX_INODES)return -1;
+    VolumeState *v=&vols[vol];
+    InodeC *n=&v->inode[inode];
+    if(!n->present)return -1;
+    if(n->type==TYPE_DIR){
+        for(u32 i=1;i<MAX_INODES;i++)
+            if(v->inode[i].present && v->inode[i].parent==inode)return -2;
+    }
+    return free_inode(vol,(int)inode);
+}
+int fs_rename(int vol,u32 inode,const char *name){
+    u32 parent;
+    if(fs_parent(vol,inode,&parent)<0)return -1;
+    return fs_move(vol,inode,parent,name);
+}
+int fs_move(int vol,u32 inode,u32 parent,const char *name){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=MAX_INODES)return -1;
+    VolumeState *v=&vols[vol];
+    InodeC *n=&v->inode[inode];
+    if(!n->present || parent>=MAX_INODES || !v->inode[parent].present || v->inode[parent].type!=TYPE_DIR)return -1;
+    if(!name[0] || slen(name)>MAX_NAME)return -1;
+    for(u32 p=parent;p!=0;p=v->inode[p].parent){
+        if(p==inode)return -1;
+        if(p>=MAX_INODES)return -1;
+    }
+    for(u32 i=1;i<MAX_INODES;i++)
+        if(i!=inode && v->inode[i].present && v->inode[i].parent==parent && streq(v->inode[i].name,name))return -2;
+    InodeC next;copyb(&next,n,sizeof next);next.parent=parent;
+    copyb(next.name,name,slen(name)+1);
+    if(!save_entry(vol,&next,1))return -1;
+    if(!erase_entry(vol,n)){erase_entry(vol,&next);return -1;}
+    copyb(n,&next,sizeof next);
+    return 0;
+}
+static u32 dir_bytes(VolumeState *v,u32 node,int depth){
+    if(depth>8)return 0;
+    u32 sum=0;
+    for(u32 i=1;i<MAX_INODES;i++){
+        InodeC *n=&v->inode[i];
+        if(!n->present || n->parent!=node)continue;
+        if(n->type==TYPE_DIR)sum+=dir_bytes(v,i,depth+1);
+        else sum+=n->size;
+    }
+    return sum;
+}
+u32 fs_dir_bytes(int vol,const char *path){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return 0;
+    u32 inode;
+    if(fs_lookup(vol,path,&inode)<0)return 0;
+    return dir_bytes(&vols[vol],inode,0);
+}
+static int delete_tree(VolumeState *v,int vol,u32 node){
+    for(u32 i=1;i<MAX_INODES;i++){
+        if(!v->inode[i].present || v->inode[i].parent!=node)continue;
+        if(v->inode[i].type==TYPE_DIR){
+            if(delete_tree(v,vol,i)<0)return -1;
+        }else if(free_inode(vol,i)<0)return -1;
+    }
+    return free_inode(vol,node);
+}
+int fs_delete_tree(int vol,const char *path){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
+    u32 inode;
+    if(fs_lookup(vol,path,&inode)<0 || !inode)return -1;
+    if(vols[vol].inode[inode].type!=TYPE_DIR)return -1;
+    if(delete_tree(&vols[vol],vol,inode)<0)return -1;
+    return flush_bmp(vol)?0:-1;
+}
+
+// ---- temp files (per-app scratch, fixed-size contiguous) ----
+static unsigned scratch[TASK_SLOTS];
+static unsigned char scratchVol[TASK_SLOTS];
+static int free_inode(int vol,int idx){
+    if(vol>=0 && vol<IDE_SLOTS)for(int i=APP_FIRST;i<TASK_SLOTS;i++)
+        if(scratchVol[i]==(unsigned)vol && scratch[i]==(unsigned)idx)scratch[i]=0;
+    VolumeState *v=&vols[vol];
+    InodeC *n=&v->inode[idx];
+    if(!erase_entry(vol,n))return -1;
+    mark_extent(v,n->startClu,n->blocks,0);
+    zero(n,sizeof *n);
+    v->dirty=1;
+    return flush_bmp(vol)?0:-1;
+}
+void drop_temp(unsigned i){
+    if(scratch[i])fs_delete(scratchVol[i],scratch[i]);
+    scratch[i]=0;
+}
+static int temp_read_at(int vol,u32 inode,u32 off,void *dst,u32 max){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return -1;
+    VolumeState *v=&vols[vol];
+    InodeC *n=&v->inode[inode];
+    if(!n->present || n->type!=TYPE_FILE)return -1;
     if(off>=n->size)return 0;
     u32 len=n->size-off;if(len>max)len=max;
     u32 left=len;u8 *out=dst;
@@ -580,10 +764,10 @@ static int temp_read_at(int vol,u32 inode,u32 off,void *dst,u32 max){
     return (int)len;
 }
 static int temp_write_at(int vol,u32 inode,u32 off,const void *src,u32 len){
-    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return -1;
     VolumeState *v=&vols[vol];
-    Inode *n=&v->inode[inode];
-    if(n->type!=TYPE_FILE)return -1;
+    InodeC *n=&v->inode[inode];
+    if(!n->present || n->type!=TYPE_FILE)return -1;
     if(off>n->size || len>n->size-off)return -1;
     u32 left=len;const u8 *in=src;
     while(left){
@@ -602,61 +786,33 @@ static int temp_write_at(int vol,u32 inode,u32 off,const void *src,u32 len){
     }
     return (int)len;
 }
-// Standalone applications have one temporary file each, no general file access.
-// FsReq.count carries the byte offset for FSWRITE/FSREAD here; TEMP_CREATE
-// with size>0 reserves a fixed-size file so offset writes never change its
-// extent (and therefore never touch filesystem metadata).
-// The volume is a request, not a requirement: an unwritable D: falls back to
-// the system volume, because the benchmark measures the machine, not the disk
-// the user happens to have mounted as a personal volume.
-void drop_temp(unsigned i){
-    if(scratch[i])fs_delete(scratchVol[i],scratch[i]);
-    scratch[i]=0;
-}
 int temp_io(unsigned i,unsigned op,FsReq *r){
-    static unsigned trace;
-    if(trace<6){trace++;logline(op==TEMP_CREATE?"tmp create":op==FSWRITE?"tmp write":op==FSREAD?"tmp read":"tmp delete");}
     if(op==TEMP_CREATE){
-        if(scratch[i] || r->parent || r->type!=FS_FILE){logline("temp busy");return -1;}
+        if(scratch[i] || r->parent || r->type!=FS_FILE)return -1;
         char name[]="Statky-00.tmp";
         name[7]+=(char)(i/10);name[8]+=(char)(i%10);
         int vol=r->vol<=1?(int)r->vol:1;
-        // Preference order: the asked volume first, then the other writable one.
         int order[2];int nvol=0;
         order[nvol++]=vol;
         if(vol==1)order[nvol++]=0;else order[nvol++]=1;
         u32 size=r->size;
         if(size>8u*1024*1024)return -1;
-        u32 need=(size+511)/512,first=0;
         int n=-1,useVol=-1;
         for(int k=0;k<nvol && n<=0;k++){
             int v=order[k];
             if(!vols[v].present)continue;
-            if(size){
-                if(!alloc_run(v,need,&first))continue;
-            }
             int ino=fs_create(v,0,name,FS_FILE);
             if(ino<=0)continue;
-            if(!size)mark_run(v,0,0,0);          // keeps the compiler honest; no-op
+            if(size && fs_write(v,ino,0,size)<0){fs_delete(v,ino);continue;}
             n=ino;useVol=v;
-            if(size){
-                mark_run(v,first,need,1);
-                Inode *in=&vols[v].inode[ino];
-                in->first=first;in->blocks=need;in->size=size;
-                if(!write_inode_block(v,ino) || !flush_bitmap(v)){
-                    fs_delete(v,(u32)ino);
-                    n=-1;useVol=-1;
-                    continue;
-                }
-            }
             break;
         }
-        if(n<=0){logline("Temp create failed");return n<0?n:-1;}
+        if(n<=0)return n<0?n:-1;
         scratch[i]=(unsigned)n;scratchVol[i]=(unsigned char)useVol;
         r->vol=(u32)useVol;r->result=n;
         return n;
     }
-    if(!scratch[i] || scratch[i]!=r->inode){logline("temp handle mismatch");return -1;}
+    if(!scratch[i] || scratch[i]!=r->inode)return -1;
     int vol=(int)scratchVol[i];
     if(op==FSDELETE)return fs_delete(vol,r->inode);
     if(op==FSWRITE){
