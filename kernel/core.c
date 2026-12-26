@@ -403,6 +403,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     p->pd[0][(BASE>>21)+1]=(u64)&p->pt[512]|7;
     for(unsigned j=0;j<1024;j++)p->pt[j]=j==992?0:((u64)phys+j*4096)|7;
     if(gpu_mmio)map_page2m(p,gpu_mmio,gpu_mmio,0x9b);
+    if(net.mmio)map_page2m(p,net.mmio,net.mmio,0x9b);
     map_page2m(p,video.base,video.base,video.wc?0x83:0x9b); // MTRR WC 写合并，失败则回退未缓存
     map_page2m(p,video.base+0x200000,video.base+0x200000,video.wc?0x83:0x9b);
     if(*(volatile u32*)0x500==0x314f5349u){

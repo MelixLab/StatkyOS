@@ -396,7 +396,7 @@ static void do_chmod(const char *rest){
 static int run_program(const char *name,const char *args){
     int vol=cvol,node,bare=1;
     const char *base=cwd;
-    if(home_path(name)){vol=1;name+=5;base="/";bare=0;}
+    if(data_slot(name)){vol=data_slot(name);name+=vol==1?5:6;base="/";bare=0;}
     else if(name[0]=='/'){vol=0;base="/";bare=0;}
     else if(name[0] && name[1]==':'){
         if(lower(name[0])!='c' && lower(name[0])!='d')goto missing;
@@ -837,6 +837,18 @@ static int runLine(const char *raw){
         out("密码已更新。",0);
         return 0;
     }
+    if(!scmp(tok,"disks")){
+        static DiskList drives;
+        if(call(DISK_LIST,(u32)&drives))return lastError=1;
+        for(unsigned i=0;i<drives.count;i++){
+            DiskEntry *d=&drives.entries[i];char line[256],size[24];
+            disk_capacity(size,d->mib);
+            int n=0;cat(line,&n,d->mounted?(d->slot?volume_prefix(d->slot):"/"):d->slot>=128?"BIOS only":"unmounted");
+            cat(line,&n,"   ");cat(line,&n,size);cat(line,&n,"   ");
+            cat(line,&n,d->model);out(line,0);
+        }
+        return lastError=0;
+    }
     if(!scmp(tok,"date")){
         Clock c;
         if(call(CLOCK,(u32)&c)==0){
@@ -855,7 +867,7 @@ static int runLine(const char *raw){
     }
     if(!scmp(tok,"dir") || !scmp(tok,"ls") || !scmp(tok,"cat") || !scmp(tok,"type") || !scmp(tok,"del") || !scmp(tok,"rm")){
         int old=cvol;
-        if(home_path(rest)){cvol=1;rest+=5;if(!*rest)rest="/";}
+        if(data_slot(rest)){cvol=data_slot(rest);rest+=cvol==1?5:6;if(!*rest)rest="/";}
         else if(*rest=='/')cvol=0;
         if(!scmp(tok,"ls") || !scmp(tok,"dir"))do_dir(rest);
         else if(!scmp(tok,"cat") || !scmp(tok,"type"))do_type(rest);
@@ -864,7 +876,7 @@ static int runLine(const char *raw){
     }
     if(!scmp(tok,"cd")){
         int old=cvol;
-        if(home_path(rest)){cvol=1;rest+=5;if(!*rest)rest="/";}
+        if(data_slot(rest)){cvol=data_slot(rest);rest+=cvol==1?5:6;if(!*rest)rest="/";}
         else if(*rest=='/')cvol=0;
         else if(cvol && !cwd[1] && !scmp(rest,"..")){cvol=0;rest="/";}
         do_cd(rest);if(lastError)cvol=old;

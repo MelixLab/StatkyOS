@@ -1,5 +1,5 @@
 # Export an independent VMware machine. Existing disks are never overwritten.
-param([string]$Name='Statky-Native',[switch]$Samples)
+param([string]$Name='Statky-Native',[switch]$Samples,[switch]$StorageDemo)
 $ErrorActionPreference='Stop'
 Set-Location (Split-Path -Parent $PSScriptRoot)
 if ($Name -notmatch '^[A-Za-z0-9_-]+$') { throw 'Invalid machine name' }
@@ -34,6 +34,15 @@ if($Samples){
     if($LASTEXITCODE){throw 'Sample volume build failed'}
     New-DiskDescriptor Home
     $second='ide0:1.present = "TRUE"' + [Environment]::NewLine + 'ide0:1.fileName = "Home.vmdk"'
+}
+if($StorageDemo){
+    $manager=Join-Path ${env:ProgramFiles(x86)} 'VMware/VMware Workstation/vmware-vdiskmanager.exe'
+    foreach($gb in 4,6){
+        $slot=if($gb -eq 4){0}else{1}
+        & $manager -c -s "${gb}GB" -a ide -t 0 "$dir/Data$gb.vmdk"
+        if($LASTEXITCODE){throw 'Sparse disk creation failed'}
+        $second+=[Environment]::NewLine + "ide1:$slot.present = `"TRUE`"" + [Environment]::NewLine + "ide1:$slot.fileName = `"Data$gb.vmdk`""
+    }
 }
 @"
 .encoding = "UTF-8"

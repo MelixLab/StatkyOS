@@ -183,3 +183,16 @@ static void nav_icon(int x,int y,int id,u32 c){
     nav_line(x,y,116,28,95,17,c,6);
     nav_line(x,y,116,28,93,41,c,6);
 }
+
+static inline const char *volume_title(unsigned v){
+    return v==0?"系统 /":v==1?"个人 /home":v==2?"数据 /disk2":"数据 /disk3";
+}
+static inline void disk_capacity(char *dst,unsigned mib){
+    unsigned value=mib>=1024?mib/1024:mib;
+    char rev[12];int n=0;
+    do{rev[n++]='0'+value%10;value/=10;}while(value);
+    while(n)*dst++=rev[--n];
+    if(mib>=1024 && mib%1024){*dst++='.';*dst++='0'+mib%1024*10/1024;}
+    const char *unit=mib>=1024?" GiB":" MiB";
+    do{*dst++=*unit;}while(*unit++);
+}

@@ -4,7 +4,9 @@ static int text_w(const char *,int,int);
 enum { HOME=0,ROWS=7,LIST_Y=140,ROW_H=39 };
 static FsReq req;
 static u32 surface[FW*FH];
-static Volume vols[2];
+static Volume vols[IDE_SLOTS];
+static DiskList disks;
+static int diskPage;
 static FsEntry list[256];
 static int count,selected=-1,editing,field,confirm,error,scroll,sort,searching;
 static int renameOnly;             /* rename an existing name without touching content */
@@ -131,7 +133,7 @@ static void reload(void){
     take_entries();
 }
 static void navigate(int v,int inode,int push){
-    if(v<0 || v>1)return;
+    if(v<0 || v>=IDE_SLOTS)return;
     if(push && (atHome || v!=vol || inode!=cur)){
         if(index==63){for(int i=0;i<63;i++){histVol[i]=histVol[i+1];histInode[i]=histInode[i+1];}index--;}
         histVol[++index]=vol;histInode[index]=cur;
@@ -448,7 +450,7 @@ static void toolbar(void){
         if(!atHome){
             lib_icon(x+10,16,IL_ANGLE_RIGHT,20,DIM);
             int tx=x+10+20+4;
-            x=label(tx,15,vol?"个人 /home":"系统 /",DIM,0);
+            x=label(tx,15,volume_title(vol),DIM,0);
             seg_add("/",tx,x);
             int p=0;
             char acc[64];int an=0;
@@ -498,38 +500,36 @@ static void toolbar(void){
     lib_icon(23,by+6,IL_TRASH,24,INK);label(54,by+8,"回收站",INK,0);
 }
 static void home(void){
-    label(205,122,"设备和驱动器",0x165d95,1);box(318,135,492,1,0,LINE);
-    for(int j=0;j<2;j++){
-        int x=201+310*j;Volume *d=&vols[j];
-        icon(x+8,190,7,48);
-        label(x+68,177,j?"个人 /home":"系统 /",INK,1);
-        unsigned total=d->dataSectors,free=d->freeSectors;
-        if(d->mounted)box(x+69,205,196,10,1,0xe5e5e5);
-        if(d->mounted && total){
-            unsigned used=total-free;
-            int prog=total?(int)(used*196/total):0;
-            if(prog>196)prog=196;
-            if(prog)box(x+69,205,prog,10,1,0x1685d5);
-            unsigned u=used/2,t=total/2;
-            char buf[48];char *q=buf;
-            if(t>=1024){unsigned a=(u*10+512)/1024,b=(t*10+512)/1024;
-                q=putnum(q,a/10);*q++='.';q=putnum(q,a%10);q=putstr(q," / ");
-                q=putnum(q,b/10);*q++='.';q=putnum(q,b%10);q=putstr(q," MiB");
-            }else{q=sizetext(q,u);q=putstr(q," / ");q=sizetext(q,t);}
-            *q=0;label(x+68,221,buf,DIM,0);
-        }else if(d->mounted){
-            label(x+68,221,"未格式化",DIM,0);
+    label(205,122,"设备和驱动器",0x165d95,1);box(330,135,disks.count>4?365:480,1,0,LINE);
+    if(disks.count>4)label(710,122,"切换磁盘",BLUE,0);
+    for(int j=0;j<4 && diskPage+j<(int)disks.count;j++){
+        DiskEntry *d=&disks.entries[diskPage+j];
+        int x=201+310*(j%2),y=154+74*(j/2);
+        icon(x+6,y+9,7,36);
+        char size[24],name[48];disk_capacity(size,d->mib);
+        char *q=putnum(putstr(name,"磁盘 "),diskPage+j);*q=0;
+        label(x+52,y,d->mounted?volume_title(d->slot):name,INK,1);
+        label(x+212,y+2,size,INK,0);
+        if(d->mounted){
+            Volume *v=&vols[d->slot];unsigned total=v->dataSectors;
+            box(x+52,y+27,230,5,2,LINE);
+            int used=total?(total-v->freeSectors)*230/total:0;
+            if(used>0)box(x+52,y+27,used,5,2,BLUE);
+            q=sizetext(name,v->freeSectors/2);q=putstr(q," 可用");*q=0;
+            label(x+52,y+36,name,DIM,0);
         }else{
-            label(x+68,221,"未挂载",DIM,0);
+            char model[19];copyb(model,d->model,18);model[18]=0;
+            label(x+52,y+30,model,DIM,0);
+            label(x+212,y+30,d->slot>=128?"仅识别":"未挂载",DIM,0);
         }
     }
-    label(205,291,"常用位置",0x165d95,1);box(287,304,523,1,0,LINE);
+    label(205,302,"常用位置",0x165d95,1);box(287,315,523,1,0,LINE);
     const char *quick[]={"应用","驱动","个人文件"};
     for(int j=0;j<3;j++){
         int x=202+j*204;
         icon(x+8,339,3,48);label(x+66,352,quick[j],INK,0);
     }
-    number_text(205,424,2," 个驱动器",DIM);
+    number_text(205,424,disks.count," 个驱动器",DIM);
 }
 static int text_w(const char *s,int zh,int asc){
     int w=0;
@@ -884,7 +884,7 @@ static void paint(void){
         char buf[72];char *q=putnum(buf,count);
         q=putstr(q," 个项目   ·   已用 ");q=sizetext(q,used);q=putstr(q," / ");q=sizetext(q,total);*q=0;
         label(207,425,buf,DIM,0);
-        const char *foot=vol?"个人盘 · 可读写":myRole>=ROLE_SYSTEM?"系统盘 · 特殊权限可写":myRole>=ROLE_ADMIN?"系统盘 · 管理员可写":"系统盘 · 只读";
+const char *foot=vol?volume_title(vol):myRole>=ROLE_SYSTEM?"系统盘 · 特殊权限可写":myRole>=ROLE_ADMIN?"系统盘 · 管理员可写":"系统盘 · 只读";
         label(560,425,foot,DIM,0);
     }
     // Scrollbar: the list scrolls with the wheel instead of paging.
@@ -950,7 +950,7 @@ static void commit_path(void){
     const char *p=pathText;
     int v=vol;
     while(*p==' ')p++;
-    if(home_path(p)){v=1;p+=5;}
+    if(data_slot(p)){v=data_slot(p);p+=v==1?5:6;}
     else if(*p=='/')v=0;
     else if((*p=='C'||*p=='c') && p[1]==':'){v=0;p+=2;}
     else if((*p=='D'||*p=='d') && p[1]==':'){v=1;p+=2;}
@@ -1046,7 +1046,7 @@ static void click(int x,int y){
             int n=0;
             if(atHome){pathText[n++]='/';}
             else{
-                if(vol){copyb(pathText,"/home",5);n=5;}
+                if(vol){n=vol==1?5:6;copyb(pathText,volume_prefix(vol),n);}
                 for(int i=0;path[i] && n<63;i++)pathText[n++]=path[i];
                 if(!n)pathText[n++]='/';
             }
@@ -1096,8 +1096,16 @@ static void click(int x,int y){
     }
     confirm=0;
     if(atHome){
-        if(hit(x,y,201,171,299,109))navigate(0,0,1);
-        if(hit(x,y,511,171,306,109))navigate(1,0,1);
+        if(disks.count>4 && hit(x,y,700,119,110,32)){
+            diskPage+=4;if(diskPage>=(int)disks.count)diskPage=0;return;
+        }
+        for(int j=0;j<4 && diskPage+j<(int)disks.count;j++){
+            if(!hit(x,y,201+310*(j%2),154+74*(j/2),302,69))continue;
+            DiskEntry *d=&disks.entries[diskPage+j];
+            if(d->mounted)navigate(d->slot,0,1);
+            else dialog(d->model,d->slot>=128?"BIOS 已识别磁盘，当前缺少可读写的控制器驱动。":"未找到可挂载的 StatFS 分区。磁盘内容未修改。",MSG_INFO);
+            return;
+        }
         if(hit(x,y,201,329,187,68)){int inode;if(resolve(0,"/System/Apps",&inode)>=0)navigate(0,inode,1);}
         if(hit(x,y,405,329,187,68)){int inode;if(resolve(0,"/System/Drivers",&inode)>=0)navigate(0,inode,1);}
         if(hit(x,y,609,329,199,68))navigate(1,0,1);
@@ -1208,7 +1216,7 @@ static void file_dialog_reply(const char *path){
 static int dialog_pick(char *out,int max){
     if(selected<0 || selected>=count || list[selected].type==FS_DIR)return -1;
     int n=0;
-    if(vol)for(int j=0;j<5;j++)out[n++]="/home"[j];
+    if(vol)for(int j=0;volume_prefix(vol)[j];j++)out[n++]=volume_prefix(vol)[j];
     for(int i=0;path[i] && n<max-30;i++)out[n++]=path[i];
     if(!n || out[n-1]!='/')out[n++]='/';
     for(int i=0;list[selected].name[i] && n<max-1;i++)out[n++]=list[selected].name[i];
@@ -1226,9 +1234,9 @@ static int file_dialog_main(void){
     static u32 dlgSurf[DLGW*DLGH];
     if(create_window(dlgMode==FILEDLG_PKG?"选择 .pkg 安装包":"浏览",DLGW,DLGH,3))return 1;
     target(dlgSurf,DLGW,DLGH);
-    atHome=0;vol=r.vol?1:0;cur=0;index=0;top=0;histVol[0]=-1;
+    atHome=0;vol=r.vol<IDE_SLOTS?r.vol:0;cur=0;index=0;top=0;histVol[0]=-1;
     selected=-1;scroll=0;error=0;searching=0;filter[0]=0;menu=0;owFor=-1;editing=0;
-    stat_vol(0);stat_vol(1);
+    call(DISK_LIST,(u32)&disks);for(int i=0;i<IDE_SLOTS;i++)stat_vol(i);
     navigate(vol,0,1);
     for(;;){
         unsigned e;
@@ -1263,7 +1271,7 @@ static int file_dialog_main(void){
 }
 void app(void){
     target(surface,FW,FH);
-    stat_vol(0);stat_vol(1);
+    call(DISK_LIST,(u32)&disks);for(int i=0;i<IDE_SLOTS;i++)stat_vol(i);
     atHome=1;vol=0;cur=0;index=0;top=0;histVol[0]=-1;
     for(;;){
         unsigned e;while((e=call(EVENT,0)))key(e);
