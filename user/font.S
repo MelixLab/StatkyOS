@@ -1,9 +1,19 @@
-.section .rodata,"a"
+ .section .rodata,"a"
 .global font
-font: .incbin "build/font.bin"
+.global _font
+.balign 4
+font:
+_font: .incbin "build/font.bin"
 .balign 4
 .global icons
+.global iconlib
+.global _iconlib
 icons: .incbin "build/icons.bin"
 .balign 4
-.global iconlib
-iconlib: .incbin "build/iconlib.bin"
+iconlib:
+_iconlib: .incbin "build/iconlib.bin"
+.balign 4
+.global fontmono
+.global _fontmono
+fontmono:
+_fontmono: .incbin "build/fontmono.bin"

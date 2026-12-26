@@ -26,9 +26,9 @@ isr\i:
     .endif
     pushq $\i
     jmp common
-.pushsection .rodata
+.section .rodata
     .quad isr\i
-.popsection
+.text
 .endm
 .section .rodata
 .global vectors

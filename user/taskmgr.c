@@ -17,7 +17,8 @@ static const char *priv_label(int i){
 }
 static const char *process_name(int i){
     if(i==SVC_SLOT)return "服务主机: 网络服务";
-    return apps.slot[i].name;
+    if(i==BROWSER_SLOT)return "StatkyOS WebDeck";
+    return apps.slot[i].name[0]?apps.slot[i].name:"未命名进程";
 }
 
 static int process_icon(int i){

@@ -17,7 +17,10 @@ enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIS
                    PKGLIST,PKGREAD,PKGINSPECT,PKGINSTALL,PKGUNINSTALL,PKGPERMS,
                                                                                DIALOG,MSGNEXT,MSGACK,SPAWN,CREATEWINDOW,APPINFO_V1,TEMP_CREATE,QUERY,APPINFO,POST_EVENT,DRAW3D,
                    FILEDLGOPEN,FILEDLGREQ,FILEDLGREPLY,FILEDLGRESULT,
-                   NETINFO,NETTX,NETRX,NETREQ,NETPOLL,NETREPLY,NETSETTIME,PRIVSET,PRIVQUERY,PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST };
+                   NETINFO,NETTX,NETRX,NETREQ,NETPOLL,NETREPLY,NETSETTIME,PRIVSET,PRIVQUERY,
+                   AUTH,WHOAMI,USERS,USERADD,USERDEL,PASSWD,
+                   FSATTR,FSCHMOD,FSTAKEOVER,
+                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
 // 内核邮箱请求一次会话：
@@ -85,6 +88,8 @@ typedef struct {
 // Network service (user-mode 网络服务). The service host runs in the first
 // standalone slot; applications reach the Internet only through this service.
 #define SVC_SLOT APP_FIRST
+// StatkyOS WebDeck browser host: reserved slot next to the network service.
+#define BROWSER_SLOT (SVC_SLOT+1)
 enum { NET_OP_TIME=1, NET_OP_PING=2 };
 typedef struct { unsigned op,ip,result,value; char text[28]; } NetReq;
 typedef struct { unsigned present,link,speed,timeOk,localTime,ip,gw; u8 mac[6]; } NetInfo;
@@ -120,7 +125,10 @@ static inline int data_slot(const char *p){
 #define DLGH 460
 #define PACKW 720
 #define PACKH 464
-#define PKGSURF (BASE+0x200000)
+// 64-bit app images exceed 2 MiB, so the window surface must live outside the
+// 4 MiB image/stack window. It is mapped per slot to a private 2 MiB physical
+// window region above the task slabs; the compositor reads it zero-copy.
+#define PKGSURF 0x4800000u
 #define PACKBUF 0x6e00000u
 #define PKGBUF0 0x7000000u
 #define PKGBUF1 0x7200000u
@@ -183,6 +191,33 @@ typedef struct { unsigned vol,inode,app; int result; char name[28]; } OpenReq;
 #define TERM_TEXT 2048
 #define TERM_CMD 239
 typedef struct { unsigned len,done; char text[TERM_TEXT]; } TermReply;
+// ---- Accounts and permissions -------------------------------------------
+// Every process runs under the active session's role. The kernel keeps the
+// account table (8 slots) and enforces write permissions per volume:
+// system volume C: needs ROLE_ADMIN, personal volume D: needs ROLE_USER.
+#define MAXACCT 8
+// ROLE_SYSTEM (特殊权限) is the highest tier: it owns and protects system
+// files. Administrators manage users/files and may take ownership of
+// protected files; standard users own and manage only their own files.
+enum { ROLE_GUEST=0, ROLE_USER=1, ROLE_ADMIN=2, ROLE_SYSTEM=3 };
+enum { ACCT_BUILTIN=1, ACCT_DISABLED=2 };
+// Per-file permissions: bits 0..3 apply to the owner, bits 4..7 to other
+// accounts. READ/WRITE/DELETE/EXEC mirror Windows-style access rights.
+enum { FM_READ=1, FM_WRITE=2, FM_DELETE=4, FM_EXEC=8 };
+#define FM_MODE_RO(m)   (((m)>>4)&15)
+#define FM_MODE_RW(m)   ((m)&15)
+#define FM_DEFAULT      (15u | (9u<<4))   // owner rwx+delete, others read+exec
+enum { IF_PROTECTED=1 };                  // system-protected (owner SYSTEM)
+#define ACCT_MAX_PASS 20
+typedef struct {
+    char name[16];
+    char password[ACCT_MAX_PASS]; // clear text in transit only; stored salted+hashed
+    char old[ACCT_MAX_PASS];      // previous password for a self-service change
+    unsigned role;                // ROLE_*
+    int result;                   // 0 ok, -1 denied / invalid, -2 too many, -3 locked
+} AccountReq;
+typedef struct { char name[16]; unsigned role,flags,uid; } AccountInfo;
+typedef struct { AccountInfo item[MAXACCT]; int count; } AccountList;
 typedef struct { unsigned x,y,w,h; } Rect;
 typedef struct {
     unsigned alive,paused,runs,cpu,privateKB,updates,instance,compat;
@@ -230,17 +265,26 @@ typedef struct {
     ServiceInfo svc[SVC_MAX];
     unsigned netSvcAlive;
     char procTitle[TASK_SLOTS][28];
+    // Session account and helpers reported to the desktop.
+    char sessionName[16];
+    unsigned sessionRole,acctCount,acctAdmins;
+    // GPU 3D engine (SVGA3D) capabilities probed by Canvas.sys:
+    // bit0 = SVGA_CAP_3D, bit1 = guest-backed objects, bit2 = GPU 3D screen-target
+    // presentation active (otherwise the desktop falls back to 2D FIFO compositing).
+    unsigned gpu3dCap;
 } Stats;
 typedef struct {
     unsigned year,month,day,hour,minute,second,weekday;
 } Clock;
 typedef struct {char model[41],serial[21];u32 sectors,cyls,heads,type;} DiskInfo;
 // StatFS on-disk inode (48 bytes). Directories store children by parent link.
+// owner is the owning account's uid (0 = SYSTEM / 特殊权限); mode holds the
+// owner and other permission nibbles, flags marks system-protected entries.
 typedef struct {
     char name[28];
     u32 size,first,blocks;
     u16 parent,magic;
-    u8 type,pad[3];
+    u8 type,owner,mode,flags;
 } Inode;
 #define INODE_MAGIC 0x494e
 // StatFS volume as reported to applications.
@@ -253,8 +297,12 @@ typedef struct {
     u32 size,first,inode;
     u16 parent;
     u8 type,used;
+    u8 owner,mode,flags,rsvd;
 } FsEntry;
 enum { FS_DIR=2, FS_FILE=1 };
+// Attribute result used by FSATTR / FSCHMOD / FSTAKEOVER. FSATTR fills the
+// name/type/size/path fields plus owner/mode/flags and the resolved owner
+// account name and role. FSCHMOD passes the new mode in `mode`.
 typedef struct {
     u32 vol,inode,parent,size,count;
     int result;
@@ -264,6 +312,8 @@ typedef struct {
     char data[4096];
     Volume volume;
     FsEntry entries[256];
+    u32 ownerUid,ownerRole,mode,flags,first,blocks;
+    char ownerName[16];
 } FsReq;
 #ifdef USER
 static inline unsigned call(unsigned op, unsigned arg){

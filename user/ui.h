@@ -134,8 +134,8 @@ extern const u32 icons[];
 static void icon(int x,int y,int id,int w){
     const int sizes[]={48,36,24,20};
     int off=0;
-    for(int i=0;i<4 && sizes[i]!=w;i++)off+=21*sizes[i]*sizes[i];
-    if(off>=21*(2304+1296+576+400) || id<0 || id>=21)return;
+    for(int i=0;i<4 && sizes[i]!=w;i++)off+=22*sizes[i]*sizes[i];
+    if(off>=22*(2304+1296+576+400) || id<0 || id>=22)return;
     const u32 *s=icons+off+id*w*w;
     for(int j=0;j<w;j++)for(int i=0;i<w;i++){
         u32 p=*s++;if(p>>24)blend(x+i,y+j,p&0xffffff,(p>>24)+1);

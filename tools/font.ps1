@@ -6,6 +6,13 @@ Get-ChildItem user -Include '*.c','*.h' -Recurse | ForEach-Object {
         if([int]$c -ge 128){[void]$chars.Add([int]$c)}
     }
 }
+if(Test-Path docs){
+    Get-ChildItem docs -Include '*.html','*.htm' -Recurse | ForEach-Object {
+        foreach($c in ([IO.File]::ReadAllText($_.FullName)).ToCharArray()) {
+            if([int]$c -ge 128){[void]$chars.Add([int]$c)}
+        }
+    }
+}
 $stream=[IO.File]::Create("$PWD\build\font.bin")
 $writer=[IO.BinaryWriter]::new($stream)
 $writer.Write([int]$chars.Count)

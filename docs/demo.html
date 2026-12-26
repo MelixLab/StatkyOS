@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+<title>本地 HTML 示例</title>
+<style>
+body{background:#F4F7FB;color:#1B1B1B;font-size:15px;}
+.card{background:#FFFFFF;border:1px solid #E1E7EF;border-radius:10px;padding:18px 22px;margin:12px auto;max-width:720px;}
+h1{font-size:30px;margin:8px 0 6px;}
+h2{font-size:22px;margin:12px 0 4px;}
+p{margin:6px 0;}
+.muted{color:#5C5C5C;font-size:14px;}
+.accent{color:#0067C0;font-weight:bold;}
+a{color:#0067C0;}
+ul{padding-left:24px;margin:4px 0 8px;}
+li{margin-bottom:4px;}
+blockquote{padding-left:14px;padding-top:8px;padding-bottom:8px;margin:8px 0;background:#EEF4FB;border-radius:6px;color:#334155;}
+</style>
+</head>
+<body>
+<div class="card">
+<h1>StatkyWeb 本地页面</h1>
+<p class="muted">Sun Valley 设计语言 · HTML + CSS + JavaScript 示例</p>
+<p>这个页面来自 StatkyOS 的 <b>StatkyFS</b>，路径是 <code>/System/Docs/demo.html</code>。由 StatkyWeb 0.2 排版，不是硬编码界面。</p>
+<blockquote>支持标签、类选择器、颜色与圆角卡片，以及加载期 JavaScript。</blockquote>
+<p id="jsout">JavaScript 未运行</p>
+<p><a href="statky://about">关于 WebDeck</a> · <a href="https://example.com/">测试离线错误页</a> · <a href="statky://home">返回新标签页</a></p>
+</div>
+<div class="card">
+<h2>HTML 与 CSS</h2>
+<ul><li>标题、段落、列表、引用、代码与链接</li><li>标签 / 类 / ID 选择器，颜色、背景、边框、圆角、间距与最大宽度</li><li>内联 span / b / strong / code 文本样式</li></ul>
+<h2>JavaScript</h2>
+<p>脚本通过 document.getElementById 修改页面内容：</p>
+<p class="accent">document.title、innerHTML 与 document.write 均已启用。</p>
+</div>
+<script>
+var who="StatkyWeb 0.2";
+document.title="本地 HTML 示例";
+document.getElementById("jsout").innerHTML="JavaScript 已运行：你好，" + who + "！";
+document.write("<div class=\"card\"><p class=\"accent\">document.write 动态输出的一段 HTML。</p></div>");
+</script>
+</body>
+</html>

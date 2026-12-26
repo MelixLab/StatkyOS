@@ -49,7 +49,21 @@ static int dialog_pick(char *,int);
 static int file_dialog_main(void);
 static struct { char ext[8]; unsigned app; unsigned chosen; } assoc[16];
 static int assocCount;
-static const char *errors[]={"","请输入有效名称","名称已存在","磁盘写入失败","目录已满","请先启动应用","请先清空该文件夹","名称过长","磁盘不可用","写入超出 4000 字节","找不到该路径"};
+// Ownership / permissions: cached session identity and the Properties dialog.
+static unsigned myUid,myRole;
+static int propOpen,propMsg,propErr;
+static FsReq preq;
+static int propVol,propInode,propType,propSize,propBlocks,propFlags;
+static unsigned propOwnerUid,propRole,propMode;
+static char propName[28],propPath[64],propOwner[16];
+#define PROP_W 580
+#define PROP_H 420
+#define MENU_W 168
+#define MENU_ROW 32
+#define MENU_TOP 6
+static int menu_item_y(int k){return MENU_TOP+k*MENU_ROW+(k>=4?9:0);}
+#define MENU_H (MENU_TOP+5*MENU_ROW+9+MENU_TOP)
+static const char *errors[]={"","请输入有效名称","名称已存在","磁盘写入失败","目录已满","请先启动应用","请先清空该文件夹","名称过长","磁盘不可用","写入超出 4000 字节","找不到该路径","权限不足：需要所有者或管理员权限"};
 
 static int length(const char *s){int n=0;while(*s++)n++;return n;}
 static int lower(int c){return c>='A'&&c<='Z'?c+32:c;}
@@ -69,10 +83,12 @@ static void copyb(void *d,const void *s,unsigned n){
     asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
 }
 // Icon id of a module file, matching the icons used on the desktop dock and task list.
+static int ends(const char *s,const char *t);
 static int app_icon(const char *name){
-    static const char *mods[]={"Prism.stx","Pulse.stx","Memo.stx","Atlas.stx","Beacon.stx","Settings.stx","Tools.stx","Viewer.stx","Desktop.stx","Terminal.stx"};
-    static const int ids[]={0,1,2,3,6,8,9,5,3,10};
-    for(int i=0;i<10;i++)if(!compare(name,mods[i]))return ids[i];
+    if(ends(name,".html") || ends(name,".htm"))return 21;
+    static const char *mods[]={"Prism.stx","Pulse.stx","Memo.stx","Atlas.stx","Beacon.stx","Settings.stx","Tools.stx","Viewer.stx","Desktop.stx","Terminal.stx","Browser.stx"};
+    static const int ids[]={0,1,2,3,6,8,9,5,3,10,21};
+    for(int i=0;i<11;i++)if(!compare(name,mods[i]))return ids[i];
     return 5;
 }
 static int ends(const char *s,const char *t){
@@ -128,6 +144,7 @@ static void navigate(int v,int inode,int push){
         if(atHome){index--;top=index;}
     }
     atHome=0;vol=v;cur=inode;selected=-1;scroll=editing=confirm=error=searching=0;filter[0]=0;pathEdit=0;
+    menu=0;propOpen=0;
     reload();
 }
 // Resolve an absolute directory path on a volume.
@@ -167,8 +184,8 @@ static void load_assoc(void){
 }
 // Friendly names shown in the open-with list instead of module file names.
 static const char *app_name(unsigned p){
-    static const char *n[]={"系统","活动监视器","便签","文件管理器","守护进程","设置","工具","文件查看器","桌面","测试","终端"};
-    return p<11?n[p]:"应用";
+    static const char *n[]={"系统","活动监视器","便签","文件管理器","守护进程","设置","工具","文件查看器","桌面","测试","终端","StatkyOS WebDeck"};
+    return p<12?n[p]:"应用";
 }
 // Extension of a file name, lowercase, including the dot.
 static void ext_of(const char *n,char *out){
@@ -198,7 +215,7 @@ static void hand_off(int i,unsigned app){
     if(call(OPENFILE,(u32)&o) || o.result!=0){error=5;return;}
     call(LAUNCH,(int)app);
 }
-static void open_with(int i){
+static void open_with(int i,int chooser){
     if(i<0 || i>=count || list[i].type==FS_DIR)return;
     load_assoc();
     char ext[8];ext_of(list[i].name,ext);
@@ -209,7 +226,7 @@ static void open_with(int i){
         if(same && ext[0]){
             owSel=k+1;
             // A remembered "always open with" choice skips the dialog.
-            if(assoc[k].chosen){hand_off(i,assoc[k].app);return;}
+            if(assoc[k].chosen && !chooser){hand_off(i,assoc[k].app);return;}
             break;
         }
     }
@@ -225,7 +242,7 @@ static void open_item(int i){
     }
     // Documents go through the open-with chooser rather than straight into
     // the built-in editor.
-    open_with(i);
+    open_with(i,0);
 }
 static void start_new(int kind){
     if(!vols[vol].mounted){error=8;return;}
@@ -244,6 +261,7 @@ static void save(void){
         req.vol=vol;req.parent=editParent;req.result=0;req.type=newKind==2?FS_DIR:FS_FILE;
         copyb(req.name,name,28);
         if(call(FSMKDIR,(u32)&req)){error=3;return;}
+        if(req.result==-5){error=11;return;}
         if(req.result==-2){error=2;return;}
         if(req.result==-3){error=4;return;}
         if(req.result<0){error=3;return;}
@@ -254,6 +272,7 @@ static void save(void){
             req.vol=vol;req.inode=editInode;req.result=0;
             copyb(req.name,name,28);
             if(call(FSRENAME,(u32)&req)){error=3;return;}
+            if(req.result==-5){error=11;return;}
             if(req.result==-2){error=2;return;}
             if(req.result<0){error=3;return;}
             copyb(origName,name,28);
@@ -265,7 +284,7 @@ static void save(void){
     if(sz>3999){error=9;return;}
     req.vol=vol;req.inode=editInode;req.size=sz;req.result=0;
     copyb(req.data,editText,sz+1);
-    if(call(FSWRITE,(u32)&req) || req.result<0){error=3;return;}
+    if(call(FSWRITE,(u32)&req) || req.result<0){error=req.result==-5?11:3;return;}
     editing=0;error=0;reload();
 }
 static void remove_item(void){
@@ -344,16 +363,18 @@ static void dl_collect(u32 inode,int depth){
 static void dl_step(void){
     if(!dlOpen)return;
     if(dlDone<dlN){
+        int bad=0;
         if(dlMove){
             req.vol=vol;req.inode=dlList[0];req.parent=(u32)dlTarget;req.result=0;req.type=2;
             for(int k=0;k<28;k++)req.name[k]=dlNewName[k];
-            if(call(FSRENAME,(u32)&req) && req.result<0)error=3;
+            if(call(FSRENAME,(u32)&req) || req.result<0)bad=req.result==-5?11:3;
             dlDone=1;
         }else{
             req.vol=vol;req.inode=dlList[dlDone];req.result=0;
-            call(FSDELETE,(u32)&req);
+            if(call(FSDELETE,(u32)&req) || req.result<0)bad=req.result==-5?11:3;
             dlDone++;
         }
+        if(bad){error=bad;dlOpen=0;dlDone=0;selected=-1;reload();return;}
         if(dlDone>=dlN){selected=-1;reload();}
         return;
     }
@@ -529,15 +550,220 @@ static void mid(int x,int y,int w,int h,const char *s,u32 c,int size){
     int realW=end-tx;
     if(realW!=tw)label(x+(w-realW)/2,ty,s,c,size);
 }
+static const char *role_label(unsigned r){
+    return r==ROLE_SYSTEM?"特殊权限":r==ROLE_ADMIN?"管理员":r==ROLE_USER?"普通用户":"来宾";
+}
+static void refresh_me(void){
+    AccountInfo a;
+    for(unsigned k=0;k<sizeof a;k++)((u8*)&a)[k]=0;
+    call(WHOAMI,(u32)&a);
+    myUid=a.uid;myRole=a.role;
+}
+static int owner_matches(unsigned owner){return myUid!=0 && owner==(unsigned)myUid;}
+static int entry_can_modify(FsEntry *e){
+    if(myRole==ROLE_SYSTEM)return 1;
+    if(e->flags&IF_PROTECTED)return 0;
+    if(owner_matches(e->owner))return (e->mode&FM_WRITE)!=0;
+    if(myRole==ROLE_ADMIN)return 1;
+    if(myRole<ROLE_USER)return 0;
+    return (e->mode&(FM_WRITE<<4))!=0;
+}
+static int entry_can_delete(FsEntry *e){
+    if(myRole==ROLE_SYSTEM)return 1;
+    if(e->flags&IF_PROTECTED)return 0;
+    if(owner_matches(e->owner))return (e->mode&FM_DELETE)!=0;
+    if(myRole==ROLE_ADMIN)return 1;
+    if(myRole<ROLE_USER)return 0;
+    return e->type==FS_FILE && (e->mode&(FM_DELETE<<4))!=0;
+}
+static int prop_can_chmod(void){
+    if(myRole==ROLE_SYSTEM)return 1;
+    return myUid!=0 && propOwnerUid==(unsigned)myUid && !(propFlags&IF_PROTECTED);
+}
+static int prop_owned(void){
+    if(myRole==ROLE_SYSTEM)return propOwnerUid==0;
+    return myUid!=0 && propOwnerUid==(unsigned)myUid && !(propFlags&IF_PROTECTED);
+}
+static int prop_can_take(void){
+    return myRole>=ROLE_ADMIN && !prop_owned();
+}
+static const char *prop_type_name(void){
+    if(propType==FS_DIR)return "文件夹";
+    if(ends(propName,".exe"))return "应用程序";
+    if(ends(propName,".sys")||ends(propName,".dll"))return "系统文件";
+    return "文本文档";
+}
+static int load_prop_attr(void){
+    preq.vol=(u32)propVol;preq.inode=(u32)propInode;preq.result=0;
+    if(call(FSATTR,(u32)&preq) || preq.result<0)return -1;
+    propType=preq.type;propSize=(int)preq.size;propBlocks=(int)preq.blocks;
+    propOwnerUid=preq.ownerUid;propRole=preq.ownerRole;propMode=preq.mode;propFlags=preq.flags;
+    for(int k=0;k<28;k++)propName[k]=preq.name[k];
+    for(int k=0;k<64;k++)propPath[k]=preq.path[k];
+    for(int k=0;k<16;k++)propOwner[k]=preq.ownerName[k];
+    propName[27]=0;propPath[63]=0;propOwner[15]=0;
+    return 0;
+}
+static void open_prop(int i){
+    if(i<0 || i>=count)return;
+    propOpen=1;propMsg=0;propErr=0;menu=0;
+    propVol=vol;propInode=(int)list[i].inode;
+    if(load_prop_attr()<0){propOpen=0;error=3;}
+}
+static void prop_takeown(void){
+    preq.vol=(u32)propVol;preq.inode=(u32)propInode;preq.result=0;
+    if(call(FSTAKEOVER,(u32)&preq)){propMsg=2;propErr=1;return;}
+    if(preq.result==0){
+        if(load_prop_attr()<0){propOpen=0;return;}
+        propMsg=1;propErr=0;
+        // Reflect the new owner in the list behind the dialog.
+        if(selected>=0 && selected<count){
+            list[selected].owner=(u8)propOwnerUid;
+            list[selected].flags=(u8)propFlags;
+            list[selected].mode=(u8)propMode;
+        }
+    }else{propMsg=2;propErr=1;}
+}
+static void prop_toggle(int col,int otherRow){
+    if(!prop_can_chmod())return;
+    unsigned bit=col==0?FM_READ:col==1?FM_WRITE:FM_DELETE;
+    if(otherRow)bit<<=4;
+    unsigned nm=propMode;
+    if(bit==FM_READ)nm^=1u;
+    else if(bit==FM_WRITE)nm^=2u;
+    else if(bit==FM_DELETE)nm^=4u;
+    else if(bit==(FM_READ<<4))nm^=0x10u;
+    else if(bit==(FM_WRITE<<4))nm^=0x20u;
+    else if(bit==(FM_DELETE<<4))nm^=0x40u;
+    preq.vol=(u32)propVol;preq.inode=(u32)propInode;preq.mode=nm;preq.result=0;
+    if(call(FSCHMOD,(u32)&preq)){propMsg=2;propErr=1;return;}
+    int rc=preq.result;
+    if(load_prop_attr()<0){propOpen=0;return;}
+    if(selected>=0 && selected<count){
+        list[selected].owner=(u8)propOwnerUid;
+        list[selected].flags=(u8)propFlags;
+        list[selected].mode=(u8)propMode;
+    }
+    if(rc==0){propMsg=3;propErr=0;}
+    else{propMsg=2;propErr=1;}
+}
+static void draw_perm_check(int x,int y,int on,int enabled){
+    if(on){
+        box(x,y,18,18,5,enabled?BLUE:0xa9c4e8);
+        nav_line(x,y,38,82,68,110,WHITE,9);
+        nav_line(x,y,68,110,122,44,WHITE,9);
+    }else{
+        box(x,y,18,18,5,enabled?0xa8b6cb:0xcbd4e0);
+        box(x+2,y+2,14,14,4,enabled?WHITE:0xf1f4f8);
+    }
+}
+// Right-aligned value that clips its head when it does not fit.
+static void value_row(int x,int y,const char *s,int maxw,u32 color){
+    while(*s && text_w(s,15,8)>maxw){s++;while((*s&0xc0)==0x80)s++;}
+    int w=text_w(s,15,8);
+    label(x-w,y,s,color,0);
+}
+static void draw_props(void){
+    int x=(FW-PROP_W)/2,y=(FH-PROP_H)/2;
+    int rx=x+PROP_W-24;
+    box(x-2,y-2,PROP_W+4,PROP_H+4,14,0xd6dfee);
+    box(x,y,PROP_W,PROP_H,13,WHITE);
+    icon(x+22,y+18,propType==FS_DIR?3:app_icon(propName),36);
+    int nw=text_w(propName,16,8);
+    if(nw>330){nw=330;}
+    label(x+70,y+15,propName,INK,1);
+    label(x+70,y+42,prop_type_name(),DIM,0);
+    lib_icon(x+PROP_W-44,y+16,IL_CROSS,20,DIM);
+    box(x+20,y+72,PROP_W-40,1,0,LINE);
+    // General details
+    char val[96];
+    int ly=y+86;
+    label(x+24,ly,"类型",DIM,0);value_row(rx,ly,prop_type_name(),360,INK);ly+=26;
+    label(x+24,ly,"位置",DIM,0);value_row(rx,ly,propPath,380,INK);ly+=26;
+    label(x+24,ly,"大小",DIM,0);
+    if(propType==FS_DIR){value_row(rx,ly,"—",360,INK);}
+    else{
+        char *q=val;
+        if(propSize<1024){q=putnum(q,(unsigned)propSize);q=putstr(q," 字节");}
+        else{
+            unsigned t=((unsigned)propSize*10u+512u)/1024u;
+            q=putnum(q,t/10);*q++='.';q=putnum(q,t%10);q=putstr(q," KiB");
+            *q++=' ';*q++='(';q=putnum(q,(unsigned)propSize);q=putstr(q," 字节)");q=putstr(q,"");
+        }
+        *q=0;value_row(rx,ly,val,380,INK);
+    }
+    ly+=26;
+    label(x+24,ly,"占用空间",DIM,0);
+    {
+        unsigned kb=((unsigned)propBlocks*512u+1023u)/1024u;
+        char *q=putnum(val,kb);q=putstr(q," KiB");*q=0;
+        value_row(rx,ly,val,360,INK);
+    }
+    ly+=26;
+    label(x+24,ly,"所有者",DIM,0);
+    {
+        char *q=putstr(val,propOwner);q=putstr(q,"（");q=putstr(q,role_label(propRole));q=putstr(q,"）");*q=0;
+        value_row(rx,ly,val,380,INK);
+    }
+    box(x+20,y+228,PROP_W-40,1,0,LINE);
+    // Permissions
+    int can=prop_can_chmod();
+    label(x+24,y+238,"权限",INK,1);
+    if(!can)label(x+72,y+240,propFlags&IF_PROTECTED?"受系统保护":"只读查看",DIM,0);
+    const char *cl[]={"读","写","删除"};
+    int cbx[3]={x+150,x+222,x+294};
+    int oy=y+260,ty=y+290;
+    label(x+24,oy+3,"所有者",DIM,0);
+    label(x+24,ty+3,"其他用户",DIM,0);
+    for(int col=0;col<3;col++){
+        unsigned bit=col==0?FM_READ:col==1?FM_WRITE:FM_DELETE;
+        draw_perm_check(cbx[col],oy,(propMode&bit)!=0,can);
+        label(cbx[col]+24,oy+3,cl[col],can?INK:0x8b96a8,0);
+        draw_perm_check(cbx[col],ty,(propMode&(bit<<4))!=0,can);
+        label(cbx[col]+24,ty+3,cl[col],can?INK:0x8b96a8,0);
+    }
+    if(propFlags&IF_PROTECTED)
+        label(x+24,y+320,"受系统保护：管理员需先取得所有权才能修改。",0x9a6700,0);
+    if(propMsg){
+        const char *m=propMsg==1?"已取得所有权，现在可以修改权限或删除。":
+                      propMsg==3?"权限已更新。":"操作被拒绝：权限不足。";
+        label(x+24,y+342,m,propErr?0xc32943:0x0f7b0f,0);
+    }
+    // Buttons
+    int take=prop_can_take();
+    box(x+24,y+366,172,36,10,take?BLUE:0xeef2fa);
+    if(take)label(x+24+28,y+374,"取得所有权",WHITE,1);
+    else label(x+24+ (myRole>=ROLE_ADMIN?30:22),y+374,myRole>=ROLE_ADMIN?"已拥有所有权":"需要管理员权限",myRole>=ROLE_ADMIN?DIM:0x8b96a8,0);
+    box(x+PROP_W-24-96,y+366,96,36,10,0xeef2fa);
+    int tw=text_w("关闭",16,8);label(x+PROP_W-24-96+(96-tw)/2,y+374,"关闭",INK,1);
+}
+static int prop_hit(int x,int y){
+    int px=(FW-PROP_W)/2,py=(FH-PROP_H)/2;
+    if(hit(x,y,px+PROP_W-54,py+6,48,48)||hit(x,y,px+PROP_W-24-96,py+366,96,36)){propOpen=0;return 1;}
+    if(hit(x,y,px+24,py+366,172,36)){if(prop_can_take())prop_takeown();return 1;}
+    if(prop_can_chmod()){
+        int cbx[3]={px+150,px+222,px+294};
+        for(int col=0;col<3;col++){
+            if(hit(x,y,cbx[col]-2,py+254,70,28)){prop_toggle(col,0);return 1;}
+            if(hit(x,y,cbx[col]-2,py+284,70,28)){prop_toggle(col,1);return 1;}
+        }
+    }
+    return 1;
+}
 static void draw_menu(void){
-    if(menuX>FW-160)menuX=FW-160;
-    if(menuY>FH-150)menuY=FH-150;
-    box(menuX-1,menuY-1,162,146,13,0xd6dfee);
-    box(menuX,menuY,160,144,12,WHITE);
-    const char *items[]={"编辑","打开方式...","重命名","删除"};
-    for(int k=0;k<4;k++){
-        if(k)box(menuX+10,menuY+8+k*32,140,1,0,LINE);
-        label(menuX+18,menuY+10+k*32+2,items[k],k==3?0xc32943:INK,0);
+    if(menuX>FW-MENU_W-2)menuX=FW-MENU_W-2;
+    if(menuY>FH-MENU_H-2)menuY=FH-MENU_H-2;
+    if(menuX<2)menuX=2;
+    if(menuY<2)menuY=2;
+    box(menuX-1,menuY-1,MENU_W+2,MENU_H+2,13,0xd6dfee);
+    box(menuX,menuY,MENU_W,MENU_H,12,WHITE);
+    const char *items[]={"打开","打开方式...","重命名","删除","属性"};
+    for(int k=0;k<5;k++){
+        int iy=menuY+menu_item_y(k);
+        if(k==4)box(menuX+10,menuY+MENU_TOP+4*MENU_ROW+3,MENU_W-20,1,0,LINE);
+        u32 c=k==3?0xc32943:INK;
+        if(k==1 && selected>=0 && list[selected].type==FS_DIR)c=0xa6b1c1;
+        label(menuX+18,iy+7,items[k],c,0);
     }
 }
 static void draw_openwith(void){
@@ -637,7 +863,8 @@ static void paint(void){
         int id=e->type==FS_DIR?3:app_icon(e->name);
         icon(211,y+7,id,24);
         label(245,y+8,e->name,INK,0);
-        const char *type=e->type==FS_DIR?"文件夹":"文本文档";
+        if(e->flags&IF_PROTECTED)lib_icon(714,y+10,IL_LOCK,20,0x9a6700);
+        const char *type=e->type==FS_DIR?"文件夹":(ends(e->name,".html")||ends(e->name,".htm"))?"HTML 文档":"文本文档";
         if(vol==0 && !compare(path,"/System/Drivers"))type="设备驱动";
         else if(ends(e->name,".elf"))type="Linux ELF";
         else if(ends(e->name,".stx"))type="应用程序";
@@ -659,7 +886,8 @@ static void paint(void){
         char buf[72];char *q=putnum(buf,count);
         q=putstr(q," 个项目   ·   已用 ");q=sizetext(q,used);q=putstr(q," / ");q=sizetext(q,total);*q=0;
         label(207,425,buf,DIM,0);
-        label(560,425,volume_title(vol),DIM,0);
+const char *foot=vol?volume_title(vol):myRole>=ROLE_SYSTEM?"系统盘 · 特殊权限可写":myRole>=ROLE_ADMIN?"系统盘 · 管理员可写":"系统盘 · 只读";
+        label(560,425,foot,DIM,0);
     }
     // Scrollbar: the list scrolls with the wheel instead of paging.
     if(count>ROWS){
@@ -672,7 +900,8 @@ static void paint(void){
     if(menu)draw_menu();
     if(owFor>=0)draw_openwith();
     if(dlOpen)draw_dl();
-    if(dlgActive)dialog_bar();
+if(dlgActive)dialog_bar();
+    if(propOpen)draw_props();
 }
 // 浏览会话底部条：文件名 + 打开/取消（按钮文字按字墨迹居中）。
 static void dialog_bar(void){
@@ -749,18 +978,36 @@ static void commit_path(void){
 static void click(int x,int y){
     error=searching=0;
     if(dlOpen)return;
+    if(propOpen){prop_hit(x,y);return;}
     if(pathEdit){
         if(hit(x,y,176,8,416,36))return;
         commit_path();return;
     }
     if(owFor>=0){if(openwith_hit(x,y))return;}
     if(menu){
-        if(menuX>FW-160)menuX=FW-160;
-        if(menuY>FH-150)menuY=FH-150;
-        if(hit(x,y,menuX,menuY,160,32)){menu=0;if(selected>=0)edit_file(selected);return;}
-        else if(hit(x,y,menuX,menuY+32,160,32)){menu=0;open_with(selected);return;}
-        else if(hit(x,y,menuX,menuY+64,160,32)){menu=0;if(selected>=0){copyb(editName,list[selected].name,28);editName[27]=0;copyb(origName,list[selected].name,28);origName[27]=0;editInode=(int)list[selected].inode;newKind=0;renameOnly=1;editing=1;field=0;error=confirm=0;}return;}
-        else if(hit(x,y,menuX,menuY+96,160,48)){menu=0;remove_item();return;}
+        if(menuX>FW-MENU_W-2)menuX=FW-MENU_W-2;
+        if(menuY>FH-MENU_H-2)menuY=FH-MENU_H-2;
+        if(menuX<2)menuX=2;if(menuY<2)menuY=2;
+        if(hit(x,y,menuX,menuY,MENU_W,MENU_H)){
+            for(int k=0;k<5;k++){
+                if(hit(x,y,menuX,menuY+menu_item_y(k),MENU_W,MENU_ROW)){
+                    menu=0;
+                    if(selected<0 || selected>=count)return;
+                    if(k==0)open_item(selected);
+                    else if(k==1){if(list[selected].type!=FS_DIR)open_with(selected,1);}
+                    else if(k==2){
+                        if(!entry_can_modify(&list[selected])){error=11;return;}
+                        copyb(editName,list[selected].name,28);editName[27]=0;
+                        copyb(origName,list[selected].name,28);origName[27]=0;
+                        editInode=(int)list[selected].inode;newKind=0;renameOnly=1;
+                        editing=1;field=0;error=confirm=0;
+                    }
+                    else if(k==3){if(!entry_can_delete(&list[selected])){error=11;return;}remove_item();}
+                    else if(k==4)open_prop(selected);
+                    return;
+                }
+            }
+        }
         menu=0;return;
     }
     if(editing){
@@ -837,12 +1084,16 @@ static void click(int x,int y){
         if(x>=12 && x<105)start_new(1);
         else if(x>=105 && x<222)start_new(2);
         else if(x>=222 && x<292 && selected>=0){
+            if(!entry_can_modify(&list[selected])){error=11;return;}
             copyb(editName,list[selected].name,28);editName[27]=0;
             copyb(origName,list[selected].name,28);origName[27]=0;
             editInode=(int)list[selected].inode;newKind=0;renameOnly=1;
             editing=1;field=0;error=confirm=searching=0;
         }
-        else if(x>=292 && x<481 && selected>=0){remove_item();return;}
+        else if(x>=292 && x<481 && selected>=0){
+            if(!entry_can_delete(&list[selected])){error=11;return;}
+            remove_item();return;
+        }
         confirm=0;return;
     }
     confirm=0;
@@ -872,7 +1123,7 @@ static void click(int x,int y){
     }else selected=-1;
 }
 static void right_click(int x,int y){
-    if(editing || owFor>=0 || atHome)return;
+    if(editing || owFor>=0 || atHome || propOpen || dlOpen)return;
     if(x<178 || y<140 || y>=418)return;
     int n=(y-LIST_Y)/ROW_H+scroll;
     if(n<count){selected=n;menuX=x;menuY=y+3;menu=1;}
@@ -907,6 +1158,7 @@ static void key(unsigned e){
         }
         return;
     }
+    if(propOpen){if(e&CLICK){if(!(e&RIGHT))prop_hit(e&4095,(e>>12)&4095);}return;}
     if(pathEdit){
         int n=length(pathText);
         if(e==8 && n)pathText[--n]=0;

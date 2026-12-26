@@ -6,7 +6,8 @@ enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, PO
 // Task slots: 0 Dwm (compositor), 1..3 apps, 4 Beacon, 5..7 apps, 8 Desktop shell,
 // 9 peer test, 10 Terminal, 11 Package store, 12..13 installed packages.
 // 64-bit interrupt frame as pushed by kernel/entry.S: registers then the CPU frame.
-// Applications stay 32-bit (IA-32e compatibility mode); user values fit in 32 bits.
+// System applications run as native 64-bit ring-3 PE32+ images; borrowed 32-bit
+// PE32 images may still enter through the compatibility-mode code selector.
 typedef struct {
     u64 rax,rcx,rdx,rbx,rbp,rsi,rdi,r8,r9,r10,r11,r12,r13,r14,r15;
     u64 vector,error,ip,cs,flags,usp,ss;
@@ -33,7 +34,8 @@ static unsigned current,tests,paging,instance;
 // 64-bit TSS (104 bytes): RSP0 sits at byte offset 4.
 struct tss64 { u32 reserved; u64 rsp0,rsp1,rsp2; u64 reserved2; u64 ist[7]; u64 reserved3; u16 reserved4,iomap; } __attribute__((packed));
 static struct tss64 tss;
-// 0:null, 1:64-bit kernel code, 2:kernel data, 3:32-bit user compat code, 4:user data, 5-6:TSS
+// 0:null, 1:64-bit kernel code, 2:kernel data, 3:32-bit user compat code,
+// 4:user data, 5-6:TSS, 7:64-bit user code
 unsigned long long kgdt[]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,
     0x00cffa000000ffffULL,0x00cff2000000ffffULL,0,0,0x00affa000000ffffULL};
 static unsigned long long idt[256][2];
@@ -90,6 +92,10 @@ static unsigned memScan,scanTick,scanDone,censusTick;
 // never overlap the x86-64 kernel image, the relocated drivers (0x3c0000..0x480000)
 // or the canvas/back/TM/PAD/ATLAS regions.
 static unsigned slab_base(unsigned i){return 0x4000000u+i*SIZE;}
+// Each dynamic/package slot gets a private 2 MiB window surface above the
+// 32 task slabs (128..192 MiB physical). 64-bit PE images can fill almost
+// the whole 4 MiB user slab, so the surface cannot share the upper half.
+static unsigned pkgwin_phys(unsigned i){return 0xC000000u+(i-PACK_SLOT)*0x200000u;}
 static void map_scratch(unsigned phys){
     u64 *pd=tasks[current].pd[0];
     u64 p=(u64)(phys&~0x1fffffu);
@@ -100,7 +106,7 @@ static void map_scratch(unsigned phys){
 static void map_page2m(Task *p,u64 va,u64 pa,u64 flags){
     p->pd[(va>>30)&3][(va>>21)&511]=((u64)pa&~0x1fffffULL)|flags;
 }
-static void *kmap_phys(u32 phys){
+static void * SYSV kmap_phys(u32 phys){
     map_scratch(phys);
     return (void*)(0x3000000u+(phys&0x1fffffu));
 }
@@ -165,7 +171,7 @@ static void svc_init(void){
 static struct { unsigned active,taken,owner,op,ip; } netReq;
 static unsigned netDone;
 static NetReq netReply;
-static unsigned heartbeat[COUNT],pending[COUNT];
+static unsigned heartbeat[COUNT],pending[COUNT],wakeAt[COUNT];
 static unsigned events[COUNT][64],head[COUNT],tail[COUNT],request;
 // Package processes: per-slot grant mask (copied from the store at start).
 static unsigned pkgGrant[PKG_MAX];
@@ -185,6 +191,109 @@ static char termCmd[TERM_CMD+1];
 static unsigned termCmdBusy;
 static char termReply[TERM_TEXT];
 static unsigned termReplyLen,termReplyDone;
+// ---- Accounts and roles ---------------------------------------------------
+// Local account table. Passwords are never stored in the clear: each slot
+// holds FNV-1a("StatkyOS-0.5-acct" | slot | password) folded to a non-zero
+// 32-bit value. The slot number is part of the hash, so deleting an account
+// only clears its slot and never shifts the others.
+struct account { char name[16]; u32 hash; u8 role,flags,used,uid; };
+static struct account accts[MAXACCT];
+static unsigned acctCount,sessionAcct=1,sessionRole=ROLE_ADMIN,sessionUid=2;
+static char sessionName[16]="Administrator";
+// While Terminal serves a TERMSUBMIT request it acts with the submitter's
+// role instead of its own, so the mailbox cannot be used to borrow Terminal's
+// file-system capability.
+static unsigned termApiActive,termApiRole,termApiUid;
+static unsigned authFails,authFailTick;
+static void scpy_n(char *d,const char *s,unsigned max){unsigned i=0;for(;i+1<max && s[i];i++)d[i]=s[i];if(max)d[i]=0;}
+static int lowerc(int c);
+static int str_eq_ci(const char *a,const char *b,unsigned max){
+    unsigned i=0;
+    for(;i<max;i++){
+        int x=lowerc((u8)a[i]),y=lowerc((u8)b[i]);
+        if(x!=y)return 0;
+        if(!x)return 1;
+    }
+    return 1;
+}
+static void logcat(const char *a,const char *b){
+    char buf[96];unsigned n=0;
+    while(*a && n<94)buf[n++]=*a++;
+    while(*b && n<94)buf[n++]=*b++;
+    buf[n]=0;logline(buf);
+}
+static u32 acct_hash(unsigned slot,const char *pw){
+    u32 h=2166136261u;
+    const char *tag="StatkyOS-0.5-acct";
+    for(const char *p=tag;*p;p++){h^=(u8)*p;h*=16777619u;}
+    h^=slot;h*=16777619u;
+    for(const char *p=pw;*p;p++){h^=(u8)*p;h*=16777619u;}
+    h^=h>>15;h*=2246822519u;h^=h>>13;
+    return h|1u;
+}
+static int acct_find(const char *name){
+    if(!name[0])return -1;
+    for(unsigned k=0;k<MAXACCT;k++)
+        if(accts[k].used && str_eq_ci(accts[k].name,name,15))return (int)k;
+    return -1;
+}
+static int acct_add(const char *name,const char *pw,unsigned role,unsigned flags){
+    if(acct_find(name)>=0)return -1;
+    for(unsigned k=0;k<MAXACCT;k++){
+        if(accts[k].used)continue;
+        scpy_n(accts[k].name,name,16);
+        accts[k].hash=acct_hash(k,pw);
+        accts[k].role=(u8)role;accts[k].flags=(u8)flags;accts[k].used=1;
+        // UID 0 is reserved for the built-in SYSTEM (特殊权限) account; other
+        // accounts get a stable UID derived from their slot (1 unused).
+        accts[k].uid=(u8)(k==0?0:(k+1));
+        acctCount++;
+        return (int)k;
+    }
+    return -2;
+}
+// Resolve a file owner UID to its account slot / name / role.
+static int uid_slot(unsigned uid){
+    if(uid==0)return 0;
+    unsigned k=uid-1;
+    return (k<MAXACCT && accts[k].used)?(int)k:-1;
+}
+static void uid_name(unsigned uid,char *out,unsigned max){
+    int k=uid_slot(uid);
+    if(k<0){scpy_n(out,"SYSTEM",max);return;}
+    scpy_n(out,accts[k].name,max);
+}
+static unsigned uid_role(unsigned uid){
+    int k=uid_slot(uid);
+    return k<0?ROLE_SYSTEM:(unsigned)accts[k].role;
+}
+static unsigned acct_admins(void){
+    unsigned n=0;
+    for(unsigned k=0;k<MAXACCT;k++)if(accts[k].used && !(accts[k].flags&ACCT_DISABLED) && accts[k].role>=ROLE_ADMIN)n++;
+    return n;
+}
+static void session_set(unsigned k){
+    sessionAcct=k;sessionRole=accts[k].role;sessionUid=accts[k].uid;scpy_n(sessionName,accts[k].name,16);
+}
+static void acct_init(void){
+    acct_add("SYSTEM","statky-root",ROLE_SYSTEM,ACCT_BUILTIN);
+    acct_add("Administrator","statky",ROLE_ADMIN,ACCT_BUILTIN);
+    acct_add("Yinbo","silverfox",ROLE_ADMIN,0);
+    acct_add("User","statky",ROLE_USER,0);
+    acct_add("Guest","",ROLE_GUEST,0);
+    session_set(1); // 默认会话：Administrator
+}
+// Role/UID used for permission checks: the active session, or the caller on
+// whose behalf Terminal is currently executing a mailbox command.
+static unsigned effective_role(void){return termApiActive?termApiRole:sessionRole;}
+static unsigned effective_uid(void){return termApiActive?termApiUid:sessionUid;}
+static int can_write_vol(unsigned vol){
+    unsigned r=effective_role();
+    return vol?r>=ROLE_USER:r>=ROLE_ADMIN;
+}
+static int can_perm(int vol,u32 inode,unsigned op){
+    return fs_perm(vol,inode,effective_uid(),effective_role(),op);
+}
 static int lowerc(int c){return c>='A'&&c<='Z'?c+32:c;}
 static void copyreg_ext(char *d,const char *s){
     int i=0;if(!s[0])return;
@@ -297,7 +406,16 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(net.mmio)map_page2m(p,net.mmio,net.mmio,0x9b);
     map_page2m(p,video.base,video.base,video.wc?0x83:0x9b); // MTRR WC 写合并，失败则回退未缓存
     map_page2m(p,video.base+0x200000,video.base+0x200000,video.wc?0x83:0x9b);
-    {
+    if(*(volatile u32*)0x500==0x314f5349u){
+        // ISO boot: the El Torito loader leaves the disk 0 image (vol.img) at
+        // payload_base. Map 64 MiB at 0x10000000 in every address space; fs.c
+        // reads ISO sectors straight from this window. Keep this window clear
+        // of APPBUF (0x7800000..0x9A00000) or the compositor's app surfaces
+        // overwrite the volume mapping and dynamically launched apps fail.
+        unsigned pb=payload_base();
+        for(unsigned k=0;k<32;k++)
+            map_page2m(p,0x10000000u+k*0x200000u,pb+(u64)k*0x200000u,0x83);
+    }else{
         unsigned pb=payload_base();
         for(unsigned k=0;k<4;k++)
             map_page2m(p,0x3800000u+k*0x200000u,pb+(u64)k*0x200000u,0x83); // ISO 引导时的模块镜像区
@@ -320,13 +438,15 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,0x6200000,0x3200000,0x87);
         map_page2m(p,0x6400000,0x3c00000,0x87); // 截屏缓冲 2（60MB）
         map_page2m(p,0x6600000,0x3e00000,0x87);
+        map_page2m(p,0x6800000,0x3800000,0x87); // GPU 3D 暂存区（4MB 空闲物理区）
+        map_page2m(p,0x6a00000,0x3a00000,0x87);
         map_page2m(p,TERMBUF,TERMPHYS,0x87); // 终端窗口缓冲区（48MB 空闲区）
         map_page2m(p,TERMBUF+0x200000,TERMPHYS+0x200000,0x87);
         // Package windows: the compositor reads the tail of each package slab,
         // where the package process drew at PKGSURF inside its own address space.
         for(unsigned j=PACK_SLOT;j<COUNT;j++){
             unsigned buf=j==PACK_SLOT?PACKBUF:j<APP_FIRST?PKGBUF0+(j-PKG_SLOT0)*0x200000:APPBUF(j);
-            map_page2m(p,buf,slab_base(j)+0x200000,0x85);
+            map_page2m(p,buf,pkgwin_phys(j),0x85);
         }
     }else if(i>=1 && i<=3){
         map_page2m(p,(8+i)*SIZE,(8+i)*SIZE,0x83);
@@ -345,6 +465,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,TERMPHYS,TERMPHYS,0x83);  // 终端输出缓冲区（COMMIT 目标）
         map_page2m(p,TERMPHYS+0x200000,TERMPHYS+0x200000,0x83);
     }
+    // Every dynamic/package slot owns a private 2 MiB window surface at PKGSURF.
+    if(i>=PACK_SLOT)map_page2m(p,PKGSURF,pkgwin_phys(i),0x87);
     Frame *f=(Frame*)(p->stack+sizeof p->stack)-1;
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
     if(image){copy((void*)dst,image,bytes);p->pt[0]&=~2ULL;f->ip=BASE;}
@@ -374,12 +496,12 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             pkgPath[n]=0;
             path=pkgPath;
         }
-        if(i<APP_FIRST || i==SVC_SLOT){
+        if(i<APP_FIRST || i==SVC_SLOT || i==BROWSER_SLOT){
             const char *name=path;
             for(unsigned j=0;path[j];j++)if(path[j]=='/')name=path+j+1;
             message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
         }
-        f->ip=load_volume(vol,path,dst,BASE,i>=PACK_SLOT?0x200000:0x3e0000,p->pt);
+        f->ip=load_volume(vol,path,dst,BASE,0x3e0000,p->pt);
         if(loaded_linux && (i==SVC_SLOT || i<APP_FIRST))f->ip=0;
         if(!f->ip){
             const char *why=load_error==3?"仅支持静态链接的 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
@@ -393,7 +515,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             return;
         }
         if(i<4 || i>=5)head[i]=tail[i]=0;
-        heartbeat[i]=ticks;pending[i]=0;
+        if(i==10){termCmdBusy=0;termApiActive=0;termReplyLen=termReplyDone=0;}
+        heartbeat[i]=ticks;pending[i]=0;wakeAt[i]=0;
         {
             // Report the module's own mapped size: PE image + stack + private
             // framebuffer regions that only this process owns.
@@ -456,6 +579,8 @@ static Frame *schedule(void){
     }
 }
 static int valid(unsigned a,unsigned n,int write){
+    // Dynamic/package slots draw into a private 2 MiB window mapped at PKGSURF.
+    if(a>=PKGSURF && n<=0x200000 && a<=PKGSURF+0x200000-n)return current>=PACK_SLOT;
     if(a<BASE || n>SIZE || a>BASE+SIZE-n)return 0;
     for(unsigned j=(a-BASE)>>12;j<=(a-BASE+n-1)>>12;j++){
         unsigned mask=write?7:5;
@@ -546,7 +671,13 @@ static int spawn_file(const SpawnReq *r,const char *args){
         if(!message_string(apps.slot[i].name,name,sizeof name)){
             post_box(0,MSG_ERROR,"启动失败","文件名编码无效。");return -1;
         }
-        create(i,CLIENT,0,0);
+        int isbrowser=0;
+        {
+            const char *bn="Browser.stx";int bl=0,wl=0;
+            while(bn[bl])bl++;while(path[wl])wl++;
+            if(wl>=bl){isbrowser=1;for(int t=0;t<bl;t++)if(path[wl-bl+t]!=bn[t]){isbrowser=0;break;}}
+        }
+        create(i,isbrowser?CLIENT|FILES:CLIENT,0,0);
         return tasks[i].alive?(int)stats.proc[i].instance:-1;
     }
     post_box(0,MSG_ERROR,name,"进程表或可用内存已满，请先关闭一个程序。");
@@ -573,7 +704,18 @@ static int syscall(Task *p,unsigned op,u32 a){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
         case CREATEWINDOW:case DIALOG:case CLOCK:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
+        case FSTABLE:case FSATTR:break;
+        case GETOPEN:
+            if(current!=BROWSER_SLOT)return -1;
+            break;
         case TEMP_CREATE:case FSREAD:case FSWRITE:case FSDELETE:{
+            // The WebDeck Browser host is an ordinary user app with a FILES
+            // grant, so its FSREAD uses the real filesystem instead of the
+            // temp-file scratch mailbox. Other dynamic apps keep temp only.
+            if(op==FSREAD && current==SVC_SLOT+1){
+                if(!(caps&FILES))return -1;
+                break;
+            }
             if(!valid(a,sizeof(FsReq),1)){
                 static unsigned badLog;
                 if(!badLog++)logline("temp io buffer rejected");
@@ -616,7 +758,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     case CREATEWINDOW:{
         if(current<APP_FIRST || stats.proc[current].updates || !valid(a,sizeof(WindowSpec),0))break;
         WindowSpec *w=(WindowSpec*)a;
-        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>10 || w->title[39])break;
+        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>21 || w->title[39])break;
         WindowSpec spec={w->w,w->h,w->icon,{0}};
         if(!message_string(spec.title,w->title,sizeof spec.title))break;
         copy(&apps.slot[current].window,&spec,sizeof spec);return 0;
@@ -710,6 +852,13 @@ static int syscall(Task *p,unsigned op,u32 a){
         stats.has3d=gpu_ready;stats.frames3d=gpu_frames;stats.triangles3d=gpu_triangles;
         stats.gpuVramUsedKB=video.vramUsedKB;stats.gpuSharedTotalKB=video.sharedTotalKB;
         stats.gpuSharedUsedKB=video.sharedUsedKB;stats.gpuCmds=video.commands;
+        stats.gpu3dCap=video.caps3d;
+        {
+            static unsigned g3dLogged;
+            if(!g3dLogged && (video.caps3d&4u)){g3dLogged=1;logline("GPU 3D active");}
+        }
+        stats.sessionRole=sessionRole;stats.acctCount=acctCount;stats.acctAdmins=acct_admins();
+        for(unsigned k=0;k<16;k++)stats.sessionName[k]=sessionName[k];
         stats.memTotalKB=mem_total_kb;
         // QUERY is called on every pointer wake-up by several tasks, so the
         // expensive probes are throttled: one resident slab scan every 10
@@ -817,6 +966,7 @@ static int syscall(Task *p,unsigned op,u32 a){
                 return 0;
             }
         }
+        if(!can_perm(r->vol,r->parent,FM_READ)){r->result=-5;logline("Permission denied: FS list");return 0;}
         r->result=fs_table(r->vol,r->parent,r);
         return 0;
     }
@@ -825,6 +975,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         FsReq *r=(FsReq*)a;
         if(r->vol>=IDE_SLOTS)break;
         if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(!can_perm(r->vol,r->inode,FM_READ)){r->result=-5;logline("Permission denied: FS read");return 0;}
         r->result=fs_read(r->vol,r->inode,r->data,sizeof r->data);
         if(r->result>0)r->size=r->result;
         return 0;
@@ -834,6 +985,8 @@ static int syscall(Task *p,unsigned op,u32 a){
         FsReq *r=(FsReq*)a;
         if(r->vol>=IDE_SLOTS || r->size>sizeof r->data)break;
         if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS write");return 0;}
+        if(!can_perm(r->vol,r->inode,FM_WRITE)){r->result=-5;logline("Permission denied: FS write");return 0;}
         r->result=fs_write(r->vol,r->inode,r->data,r->size);
         return 0;
     }
@@ -843,7 +996,9 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(r->vol>=IDE_SLOTS)break;
         if(!fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
-        r->result=fs_create(r->vol,r->parent,r->name,r->type==FS_DIR?2:1);
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS mkdir");return 0;}
+        if(!can_perm(r->vol,r->parent,FM_WRITE)){r->result=-5;logline("Permission denied: FS mkdir");return 0;}
+        r->result=fs_create(r->vol,r->parent,r->name,r->type==FS_DIR?2:1,effective_uid());
         return 0;
     }
     case FSDELETE:{
@@ -851,6 +1006,8 @@ static int syscall(Task *p,unsigned op,u32 a){
         FsReq *r=(FsReq*)a;
         if(r->vol>=IDE_SLOTS)break;
         if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS delete");return 0;}
+        if(!can_perm(r->vol,r->inode,FM_DELETE)){r->result=-5;logline("Permission denied: FS delete");return 0;}
         r->result=fs_delete(r->vol,r->inode);
         return 0;
     }
@@ -860,9 +1017,67 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(r->vol>=IDE_SLOTS)break;
         if(!fs_ok((int)r->vol,(int)r->inode) || !fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS rename");return 0;}
+        if(!can_perm(r->vol,r->inode,FM_WRITE)){r->result=-5;logline("Permission denied: FS rename");return 0;}
+        if(r->type==2 && !can_perm(r->vol,r->parent,FM_WRITE)){r->result=-5;logline("Permission denied: FS rename");return 0;}
         // type==2 asks for a move to req.parent (rename + reparent in one step).
         if(r->type==2)r->result=fs_move(r->vol,r->inode,r->parent,r->name);
         else r->result=fs_rename(r->vol,r->inode,r->name);
+        return 0;
+    }
+    case FSATTR:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>=IDE_SLOTS)break;
+        r->result=fs_attr(r->vol,r->inode,r);
+        if(r->result==0){
+            uid_name(r->ownerUid,r->ownerName,sizeof r->ownerName);
+            r->ownerRole=uid_role(r->ownerUid);
+        }
+        return 0;
+    }
+    case FSCHMOD:{
+        // Owner or SYSTEM may change the ACL; administrators must take
+        // ownership first. Execute bits are preserved by fs_chmod.
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>=IDE_SLOTS)break;
+        unsigned newMode=r->mode;
+        r->result=fs_attr(r->vol,r->inode,r);
+        if(r->result<0)break;
+        unsigned uid=effective_uid(),role=effective_role();
+        int allowed=(role==ROLE_SYSTEM) || (uid!=0 && r->ownerUid==uid && !(r->flags&IF_PROTECTED));
+        if(!allowed){
+            r->result=-5;logline("Permission denied: FS chmod");
+        }else{
+            int rc=fs_chmod(r->vol,r->inode,newMode);
+            fs_attr(r->vol,r->inode,r);
+            uid_name(r->ownerUid,r->ownerName,sizeof r->ownerName);
+            r->ownerRole=uid_role(r->ownerUid);
+            r->result=rc;
+            if(rc==0)logcat("Permissions changed: ",r->name);
+        }
+        return 0;
+    }
+    case FSTAKEOVER:{
+        // Take ownership: only administrators or SYSTEM. Protected system
+        // entries reject direct writes until an administrator takes them over.
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>=IDE_SLOTS)break;
+        unsigned uid=effective_uid(),role=effective_role();
+        if(role<ROLE_ADMIN){
+            r->result=-5;logline("Permission denied: take ownership");return 0;
+        }
+        if(fs_attr(r->vol,r->inode,r)<0){r->result=-1;return 0;}
+        int rc=fs_takeover(r->vol,r->inode,uid);
+        if(rc==0){
+            logcat("Ownership taken: ",r->name);
+            fs_attr(r->vol,r->inode,r);
+            uid_name(r->ownerUid,r->ownerName,sizeof r->ownerName);
+            r->ownerRole=uid_role(r->ownerUid);
+            r->result=0;
+        }else r->result=rc;
         return 0;
     }
     case STYLE:{
@@ -883,9 +1098,10 @@ static int syscall(Task *p,unsigned op,u32 a){
         // Launching asks the compositor to open a window. A package process may
         // only launch itself or the package manager.
         if(!(caps&FILES))break;
-        if(a<1 || a>=APP_FIRST || a==4 || a==8 || a==9)break;
+        if((a<1 || a>=APP_FIRST) && a!=BROWSER_SLOT)break;
+        if(a==4 || a==8 || a==9)break;
         if(current>=PKG_SLOT0 && a!=current && a!=PACK_SLOT)break;
-        if(a>=PKG_SLOT0 && !pkg_id(a-PKG_SLOT0)[0])break;
+        if(a>=PKG_SLOT0 && a!=BROWSER_SLOT && !pkg_id(a-PKG_SLOT0)[0])break;
         request=a;return 0;
         break;
     }
@@ -904,15 +1120,15 @@ static int syscall(Task *p,unsigned op,u32 a){
         msgHead=(msgHead+1)%MSG_CAP;msgCount--;return 0;
     case LOADERACK:break;
     case TERMSUBMIT:{
-        // Any client program may ask Terminal to run a command line.
-        if(!current || current==9)break;
+if(current==9)break;
+        if(!(caps&CLIENT) || current==9)break;
         if(termCmdBusy || (stats.ask&(1u<<10)))break;
         if(!valid(a,1,0))break;
         unsigned n=0;
         while(n<TERM_CMD && valid(a+n,1,0) && *(const char*)(u64)(a+n)){termCmd[n]=*(const char*)(u64)(a+n);n++;}
         if(n>=TERM_CMD)break;
         termCmd[n]=0;
-        termCmdBusy=1;termReplyLen=0;termReplyDone=0;
+        termCmdBusy=1;termReplyLen=0;termReplyDone=0;termApiRole=sessionRole;termApiUid=sessionUid;
         if(!tasks[10].alive)create(10,CLIENT|FILES,0,0);
         tasks[10].sleeping=0;
         return 0;
@@ -924,6 +1140,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!valid(a,n+1,1))break;
         for(unsigned k=0;k<=n;k++)((char*)(u64)a)[k]=termCmd[k];
         termCmdBusy=0;termReplyLen=0;termReplyDone=0;
+        termApiActive=1;
         return n;
     }
     case TERMPUT:{
@@ -937,7 +1154,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     }
     case TERMDONE:
         if(current!=10)break;
-        termReplyDone=1;
+        termReplyDone=1;termApiActive=0;
         return 0;
     case TERMREAD:{
         if(!current || current==9)break;
@@ -1024,7 +1241,18 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(current==10 && ready_pos!=out_pos)return 0;
         if(!current && pointerTick!=ticks){pointerTick=ticks;return 0;}
         // An input IRQ can preempt a client between its last EVENT and WAIT.
-        p->sleeping=!(caps&CLIENT) || head[current]==tail[current];
+        if(head[current]!=tail[current]){
+            wakeAt[current]=0;
+            p->sleeping=0;
+        }else if(a && (caps&CLIENT)){
+            // Optional timeout in ticks (10 ms units) for smooth animation pacing.
+            unsigned delay=a>100?100:a;
+            wakeAt[current]=ticks+delay;
+            p->sleeping=1;
+        }else{
+            wakeAt[current]=0;
+            p->sleeping=1;
+        }
         if(current==4){heartbeat[4]=ticks;stats.late&=~(1u<<4);stats.ask&=~(1u<<4);}
         return 0;
     case WHEELDELTA:{
@@ -1065,7 +1293,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         RegReq *r=(RegReq*)a;
         char ext[8];ext[0]=0;copyreg_ext(ext,r->ext);
         unsigned app=r->app;
-        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7 || app==10)){
+        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7 || app==10 || app==BROWSER_SLOT) && effective_role()>=ROLE_USER){
             regset(ext,app);r->result=0;
         }else r->result=-1;
         return 0;
@@ -1083,10 +1311,11 @@ static int syscall(Task *p,unsigned op,u32 a){
         // A file manager hands a document to the application the user chose.
         if(!(caps&FILES) || !valid(a,sizeof(OpenReq),0))break;
         OpenReq *o=(OpenReq*)a;
-        if(o->vol>=IDE_SLOTS || o->app<1 || o->app>=APP_FIRST || o->app==4 || o->app==8 || o->app==9)break;
+        if(o->vol>=IDE_SLOTS || o->app<1 || (o->app>=APP_FIRST && o->app!=BROWSER_SLOT) || o->app==4 || o->app==8 || o->app==9)break;
         openPending.valid=1;openPending.vol=o->vol;openPending.inode=o->inode;openPending.app=o->app;
         for(int i=0;i<27 && o->name[i];i++)openPending.name[i]=o->name[i];
         openPending.name[27]=0;
+        if(o->app<COUNT && tasks[o->app].alive)tasks[o->app].sleeping=0;
         o->result=0;
         return 0;
     }
@@ -1273,6 +1502,96 @@ static int syscall(Task *p,unsigned op,u32 a){
         tasks[i].priv=level;
         return 0;
     }
+    case WHOAMI:{
+        if(!valid(a,sizeof(AccountInfo),1))break;
+        AccountInfo *i=(AccountInfo*)a;
+        for(int k=0;k<16;k++)i->name[k]=sessionName[k];
+        i->role=sessionRole;i->flags=0;i->uid=sessionUid;
+        return (int)sessionRole;
+    }
+    case AUTH:{
+        // Starting a session is reserved to the compositor (lock screen),
+        // Settings and Terminal's interactive prompt; a mailbox command served
+        // by Terminal may not change the session.
+        if(current!=0 && current!=5 && current!=10)break;
+        if(termApiActive)break;
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.password[ACCT_MAX_PASS-1]=0;r.result=-1;
+        if(authFails>=5 && ticks-authFailTick<3000){
+            r.result=-3;
+        }else{
+            int k=acct_find(r.name);
+            if(k>=0 && !(accts[k].flags&ACCT_DISABLED) && accts[k].hash==acct_hash((unsigned)k,r.password)){
+                authFails=0;session_set((unsigned)k);r.result=(int)accts[k].role;
+                logcat("Account session: ",sessionName);
+            }else{
+                authFails++;authFailTick=ticks;r.result=-1;
+                logline("Account login failed");
+            }
+        }
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
+    case USERS:{
+        if(!valid(a,sizeof(AccountList),1))break;
+        AccountList *l=(AccountList*)a;
+        for(unsigned k=0;k<MAXACCT;k++){
+            if(accts[k].used){
+                scpy_n(l->item[k].name,accts[k].name,16);
+                l->item[k].role=accts[k].role;l->item[k].flags=accts[k].flags;
+                l->item[k].uid=accts[k].uid;
+            }
+            else{l->item[k].name[0]=0;l->item[k].role=0;l->item[k].flags=0;l->item[k].uid=0;}
+        }
+        l->count=(int)acctCount;
+        return 0;
+    }
+    case USERADD:{
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.password[ACCT_MAX_PASS-1]=0;r.result=-1;
+        unsigned actor=effective_role();
+        int okrole = r.role<=ROLE_SYSTEM && (r.role<ROLE_SYSTEM || actor==ROLE_SYSTEM);
+        if(actor>=ROLE_ADMIN && r.name[0] && okrole){
+            unsigned role=r.role;
+            int k=acct_add(r.name,r.password,role,0);
+            r.result=k>=0?0:(k==-2?-2:-1);
+            if(k>=0)logcat("Account added: ",r.name);
+        }else logline("Permission denied: USERADD");
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
+    case USERDEL:{
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.result=-1;
+        int k=acct_find(r.name);
+        if(effective_role()>=ROLE_ADMIN && k>=0 && !(accts[k].flags&ACCT_BUILTIN) &&
+           (unsigned)k!=sessionAcct && !(accts[k].role>=ROLE_ADMIN && acct_admins()<=1)){
+            accts[k].used=0;acctCount--;r.result=0;
+            logcat("Account deleted: ",r.name);
+        }else logline("Permission denied: USERDEL");
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
+    case PASSWD:{
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.password[ACCT_MAX_PASS-1]=0;r.old[ACCT_MAX_PASS-1]=0;r.result=-1;
+        int k=acct_find(r.name[0]?r.name:sessionName);
+        if(k>=0 && !(accts[k].flags&ACCT_DISABLED)){
+            unsigned role=effective_role();
+            int self=(unsigned)k==sessionAcct && accts[k].hash==acct_hash((unsigned)k,r.old);
+            if(role>=ROLE_ADMIN || self){
+                accts[k].hash=acct_hash((unsigned)k,r.password);r.result=0;
+                logcat("Account password changed: ",accts[k].name);
+            }
+        }
+        if(r.result<0)logline("Permission denied: PASSWD");
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
     }
     return -1;
 }
@@ -1332,6 +1651,10 @@ Frame *dispatch(Frame *f){
             if(f->cs&3)charge();
             if(ticks%100==0){sample();gpu_sample();}
             tasks[0].sleeping=0;
+            for(unsigned i=1;i<COUNT;i++)if(wakeAt[i] && (int)(ticks-wakeAt[i])>=0){
+                wakeAt[i]=0;
+                if(tasks[i].alive)tasks[i].sleeping=0;
+            }
             if(ticks%50==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
             if(ticks%25==0)tick_housekeeping();
         }
@@ -1357,15 +1680,15 @@ Frame *dispatch(Frame *f){
 void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     serial_init();logline("Statky 64-bit protected mode");
-    tables();devices_init();svc_init();
+tables();acct_init();devices_init();svc_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
     create(1,CLIENT|MANAGE,0,0);create(2,CLIENT,0,0);
     // int 48(KEY), require -1, then attempt OUT. Unexpected success hits UD2.
     static const u8 io[]={0xb8,KEY,0,0,0,0xcd,48,0x83,0xf8,0xff,0x74,2,0x0f,0x0b,0xe6,0x80,0x0f,0x0b};
-    static const u8 ro[]={0xc6,5,0,0,0,4,0,0x0f,0x0b};
-    static const u8 peer[]={0xa1,0,0,0x40,0,0x0f,0x0b};
+    static const u8 ro[]={0xc6,0x04,0x25,0,0,0,4,0,0x0f,0x0b};
+    static const u8 peer[]={0x8b,0x04,0x25,0,0,0x40,0,0x0f,0x0b};
     create(3,CLIENT|FILES,0,0);
     create(4,SUPERVISE,0,0);
     create(5,CLIENT|MODE,0,0);
@@ -1377,6 +1700,18 @@ void kmain(void){
     // Auto-start the user-mode network service host (SYSTEM level). It syncs
     // the Internet clock on startup and serves NETREQ clients afterwards.
     create(SVC_SLOT,CLIENT|FILES,0,0);
+    // WebDeck Browser host: starts with the desktop so its dock entry is
+    // available immediately. It is an ordinary user-mode app; the kernel adds
+    // no WebDeck logic. Slot SVC_SLOT+1 is reserved for it.
+    {
+        const unsigned bs=SVC_SLOT+1;
+        const char *bp="/System/Apps/Browser.stx";
+        unsigned j=0;while(bp[j] && j<127){images[bs].path[j]=bp[j];j++;}
+        images[bs].path[j]=0;images[bs].vol=0;
+        create(bs,CLIENT|FILES,0,0);
+        if(!tasks[bs].alive)logline("WebDeck Browser failed");
+        else logline("WebDeck Browser ready");
+    }
     // Read the installed package store from /Apps so a reboot restores every
     // installed program and its granted permissions.
     stats.pkgGen=(unsigned)pkg_scan();
@@ -1389,7 +1724,11 @@ void kmain(void){
     registry[2].app=10;regChosen[2]=1; // .sh 脚本由终端直接运行
     registry[3].ext[0]='.';registry[3].ext[1]='p';registry[3].ext[2]='k';registry[3].ext[3]='g';registry[3].ext[4]=0;
     registry[3].app=PACK_SLOT;regChosen[3]=1; // .pkg 由包管理中心安装
-    regCount=4;
+    registry[4].ext[0]='.';registry[4].ext[1]='h';registry[4].ext[2]='t';registry[4].ext[3]='m';registry[4].ext[4]='l';registry[4].ext[5]=0;
+    registry[4].app=BROWSER_SLOT;regChosen[4]=1; // .html 由 StatkyOS WebDeck 打开
+    registry[5].ext[0]='.';registry[5].ext[1]='h';registry[5].ext[2]='t';registry[5].ext[3]='m';registry[5].ext[4]=0;
+    registry[5].app=BROWSER_SLOT;regChosen[5]=1; // .htm 由 StatkyOS WebDeck 打开
+    regCount=6;
     period=clock_now();
     Frame *f=activate(0);
     paging=1;
