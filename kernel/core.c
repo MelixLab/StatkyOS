@@ -71,6 +71,10 @@ static unsigned memScan,scanTick,scanDone,censusTick;
 // never overlap the x86-64 kernel image, the relocated drivers (0x3c0000..0x480000)
 // or the canvas/back/TM/PAD/ATLAS regions.
 static unsigned slab_base(unsigned i){return 0x4000000u+i*SIZE;}
+// Each dynamic/package slot gets a private 2 MiB window surface above the
+// 32 task slabs (128..192 MiB physical). 64-bit PE images can fill almost
+// the whole 4 MiB user slab, so the surface cannot share the upper half.
+static unsigned pkgwin_phys(unsigned i){return 0xC000000u+(i-PACK_SLOT)*0x200000u;}
 static void map_scratch(unsigned phys){
     u64 *pd=tasks[current].pd[0];
     u64 p=(u64)(phys&~0x1fffffu);
@@ -415,7 +419,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         // where the package process drew at PKGSURF inside its own address space.
         for(unsigned j=PACK_SLOT;j<COUNT;j++){
             unsigned buf=j==PACK_SLOT?PACKBUF:j<APP_FIRST?PKGBUF0+(j-PKG_SLOT0)*0x200000:APPBUF(j);
-            map_page2m(p,buf,slab_base(j)+0x200000,0x85);
+            map_page2m(p,buf,pkgwin_phys(j),0x85);
         }
     }else if(i>=1 && i<=3){
         map_page2m(p,(8+i)*SIZE,(8+i)*SIZE,0x83);
@@ -434,6 +438,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,TERMPHYS,TERMPHYS,0x83);  // 终端输出缓冲区（COMMIT 目标）
         map_page2m(p,TERMPHYS+0x200000,TERMPHYS+0x200000,0x83);
     }
+    // Every dynamic/package slot owns a private 2 MiB window surface at PKGSURF.
+    if(i>=PACK_SLOT)map_page2m(p,PKGSURF,pkgwin_phys(i),0x87);
     Frame *f=(Frame*)(p->stack+sizeof p->stack)-1;
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
     int pe32=0;
@@ -469,7 +475,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             for(unsigned j=0;path[j];j++)if(path[j]=='/')name=path+j+1;
             message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
         }
-        f->ip=load_volume(vol,path,dst,BASE,i>=PACK_SLOT?0x200000:0x3e0000,p->pt);
+        f->ip=load_volume(vol,path,dst,BASE,0x3e0000,p->pt);
         if(!f->ip){
             const char *why=load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
             if(post_box(0,MSG_ERROR,path,why))post_box(0,MSG_ERROR,"加载失败",why);
@@ -544,6 +550,8 @@ static Frame *schedule(void){
     }
 }
 static int valid(unsigned a,unsigned n,int write){
+    // Dynamic/package slots draw into a private 2 MiB window mapped at PKGSURF.
+    if(a>=PKGSURF && n<=0x200000 && a<=PKGSURF+0x200000-n)return current>=PACK_SLOT;
     if(a<BASE || n>SIZE || a>BASE+SIZE-n)return 0;
     for(unsigned j=(a-BASE)>>12;j<=(a-BASE+n-1)>>12;j++){
         unsigned mask=write?7:5;
@@ -625,7 +633,13 @@ static int spawn_file(const SpawnReq *r){
         if(!message_string(apps.slot[i].name,name,sizeof name)){
             post_box(0,MSG_ERROR,"启动失败","文件名编码无效。");return -1;
         }
-        create(i,CLIENT,0,0);
+        int isbrowser=0;
+        {
+            const char *bn="Browser.exe";int bl=0,wl=0;
+            while(bn[bl])bl++;while(path[wl])wl++;
+            if(wl>=bl){isbrowser=1;for(int t=0;t<bl;t++)if(path[wl-bl+t]!=bn[t]){isbrowser=0;break;}}
+        }
+        create(i,isbrowser?CLIENT|FILES:CLIENT,0,0);
         return tasks[i].alive?(int)stats.proc[i].instance:-1;
     }
     post_box(0,MSG_ERROR,name,"进程表或可用内存已满，请先关闭一个程序。");
@@ -652,7 +666,15 @@ static int syscall(Task *p,unsigned op,u32 a){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
         case CREATEWINDOW:case MSGBOX:case CLOCK:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
+        case FSTABLE:case FSATTR:break;
         case TEMP_CREATE:case FSREAD:case FSWRITE:case FSDELETE:{
+            // The WebDeck Browser host is an ordinary user app with a FILES
+            // grant, so its FSREAD uses the real filesystem instead of the
+            // temp-file scratch mailbox. Other dynamic apps keep temp only.
+            if(op==FSREAD && current==SVC_SLOT+1){
+                if(!(caps&FILES))return -1;
+                break;
+            }
             if(!valid(a,sizeof(FsReq),1))return -1;
             FsReq *r=(FsReq*)a;
             r->result=temp_io(current,op,r);
@@ -1641,6 +1663,18 @@ tables();acct_init();devices_init();svc_init();
     // Auto-start the user-mode network service host (SYSTEM level). It syncs
     // the Internet clock on startup and serves NETREQ clients afterwards.
     create(SVC_SLOT,CLIENT|FILES,0,0);
+    // WebDeck Browser host: starts with the desktop so its dock entry is
+    // available immediately. It is an ordinary user-mode app; the kernel adds
+    // no WebDeck logic. Slot SVC_SLOT+1 is reserved for it.
+    {
+        const unsigned bs=SVC_SLOT+1;
+        const char *bp="/System/Apps/Browser.exe";
+        unsigned j=0;while(bp[j] && j<127){images[bs].path[j]=bp[j];j++;}
+        images[bs].path[j]=0;images[bs].vol=0;
+        create(bs,CLIENT|FILES,0,0);
+        if(!tasks[bs].alive)logline("WebDeck Browser failed");
+        else logline("WebDeck Browser ready");
+    }
     // Read the installed package store from /Apps so a reboot restores every
     // installed program and its granted permissions.
     stats.pkgGen=(unsigned)pkg_scan();

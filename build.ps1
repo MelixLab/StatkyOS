@@ -62,6 +62,7 @@ New-PE Viewer.exe user/viewer.c 0x4000000 app
 New-PE Terminal.exe user/terminal.c 0x4000000 app
 New-PE Bench.exe user/bench.c 0x4000000 app
 New-PE Package.exe user/package.c 0x4000000 app
+New-PE Browser.exe user/browser.c 0x4000000 app
 New-PE NetSvc.exe user/netsvc.c 0x4000000 app
 New-PE Hello.exe user/hello.c 0x4000000 app
 $atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
@@ -89,7 +90,12 @@ $payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")
 if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 262144) {throw 'Invalid image layout'}
 function New-Volume($offsetSectors,$mods){
     $vol="$PWD\build\vol.img"
-    & node tools/mkfs.js $vol 19 "--mbr=1024" @($mods | ForEach-Object { "$($_[0])=$($_[1])" }) | Out-Host
+    $rel=@($mods | ForEach-Object {
+        $p=$_[0]
+        if($p.StartsWith($PWD.Path+'\')){$p=$p.Substring($PWD.Path.Length+1)}
+        "$p=$($_[1])"
+    })
+    & node tools/mkfs.js $vol 25 "--mbr=1024" @rel | Out-Host
     if ($LASTEXITCODE) {throw "mkfs failed"}
     $bytes=[IO.File]::ReadAllBytes($vol)
     $off=$offsetSectors*512
@@ -97,7 +103,7 @@ function New-Volume($offsetSectors,$mods){
     [Array]::Copy($bytes,446,$image,446,16)
 }
 function New-DiskImage($mods){
-    $img=[byte[]]::new(20MB)
+    $img=[byte[]]::new(26MB)
     $boot.CopyTo($img,0)
     $payload.CopyTo($img,512)
     $script:image=$img
@@ -120,6 +126,8 @@ $mods=@(
     @("$PWD\build\system\Terminal.exe",'/System/Apps/Terminal.exe'),
     @("$PWD\build\system\Bench.exe",'/System/Apps/Bench.exe'),
     @("$PWD\build\system\Package.exe",'/System/Apps/Package.exe'),
+    @("$PWD\build\system\Browser.exe",'/System/Apps/Browser.exe'),
+    @("$PWD\docs\demo.html",'/System/Docs/demo.html'),
     @("$PWD\build\system\NetSvc.exe",'/System/Apps/NetSvc.exe'),
     @("$PWD\build\system\Hello.exe",'/System/Apps/Hello.exe')
 )

@@ -44,7 +44,7 @@ u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *p
     unsigned opt=pe+24,magic=*(u16*)(buf+opt);
     int pe64=magic==0x20b;
     unsigned optional=*(u16*)(buf+pe+20);
-    if((pt && pe64) || optional<(pe64?128u:112u) || optional>head-opt)return 0;
+    if(optional<(pe64?128u:112u) || optional>head-opt)return 0;
     if(pe64!=(mach==0x8664) || (mach!=0x14c && mach!=0x8664) || !(magic==0x10b || pe64))return 0;
     if(*(u32*)(buf+opt+(pe64?24:28))!=base || *(u32*)(buf+opt+32)!=4096 ||
        *(u32*)(buf+opt+56)>limit || *(u32*)(buf+opt+60)<2 ||

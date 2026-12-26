@@ -104,7 +104,10 @@ typedef struct { unsigned vol,inode; } SpawnReq;
 #define DLGH 460
 #define PACKW 720
 #define PACKH 464
-#define PKGSURF (BASE+0x200000)
+// 64-bit app images exceed 2 MiB, so the window surface must live outside the
+// 4 MiB image/stack window. It is mapped per slot to a private 2 MiB physical
+// window region above the task slabs; the compositor reads it zero-copy.
+#define PKGSURF 0x4800000u
 #define PACKBUF 0x6e00000u
 #define PKGBUF0 0x7000000u
 #define PKGBUF1 0x7200000u

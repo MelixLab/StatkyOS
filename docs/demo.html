@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+<title>本地 HTML 示例</title>
+<style>body{color:red}</style>
+</head>
+<body>
+<h1>StatkyWeb 本地页面</h1>
+<p>这个页面来自 StatkyOS 的 <b>StatkyFS</b>，路径是 <code>/System/Docs/demo.html</code>。它不是硬编码在浏览器里的界面，而是由 WebDeck 的 <a href="statky://about">StatkyWeb 轻量内核</a>解析并排版。</p>
+<h2>已支持的 HTML 子集</h2>
+<ul>
+<li>标题：h1 / h2 / h3</li>
+<li>段落、换行与水平线</li>
+<li>列表项与可点击链接</li>
+<li>常用实体：&lt; &gt; &amp; &quot;</li>
+</ul>
+<hr>
+<h2>链接测试</h2>
+<p>点击下面的链接可以跳转到系统页面，或查看外部网页的兼容策略：</p>
+<ul>
+<li><a href="statky://settings">WebDeck 设置</a></li>
+<li><a href="statky://downloads">下载管理</a></li>
+<li><a href="https://example.com/">example.com（外部网页）</a></li>
+<li><a href="statky://home">返回浏览器主页</a></li>
+</ul>
+<p>如果页面很长，可以使用鼠标滚轮或右侧滚动条浏览。浏览器地址栏支持直接输入 statky://home、settings、本地 file:///C:/... 和 http/https 地址。</p>
+</body>
+</html>
