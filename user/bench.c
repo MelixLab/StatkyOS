@@ -1,20 +1,31 @@
 // Statky Bench: all rates use completed work and the guest monotonic clock.
 #include "ui.h"
 enum { W=744,H=472,CPU=0,IPC,MEM,DISK,GPU };
-// Five independent workloads. Two hundred and fifty 10 ms ticks per sample.
+// Five independent tests. Two hundred and fifty 10 ms ticks per timed sample.
 enum { NTEST=5, DURATION=250 };
+// Disk sub-tests share one bounded 64 KiB temp file on D: and are deleted after.
+// The total I/O for a whole run is fixed: 3 MiB, never an endless rewrite loop.
+#define DISK_KB 64
+#define DISK_SLOTS (DISK_KB/4)          // number of 4 KiB blocks in the file
+static const u32 disk_total[4]={8*DISK_SLOTS,8*DISK_SLOTS,256,256};
+enum { SEQW=0,SEQR,RNDW,RNDR };
+static const char *disk_names[4]={"顺序写入","顺序读取","4K 随机写","4K 随机读"};
 static const char *titles[]={"处理器","系统调用","内存复制","磁盘读写","3D 渲染"};
-static const char *detail[]={"32 位整数混合运算","读取系统时钟的调用开销","128 KiB 顺序缓冲区复制","个人盘临时文件，4 KiB 写入与读回校验","VirGL  •  320 × 192  •  深度测试与图像读回"};
+static const char *detail[]={"32 位整数混合运算","读取系统时钟的调用开销","128 KiB 顺序复制 + 4 KiB 随机访问",
+    "个人盘 64 KiB 临时文件：顺序写读 + 4K 随机写读（共 3 MiB，测完删除）",
+    "VirGL  •  320 × 192  •  深度测试与图像读回"};
 static const char *units[]={" 千次/秒"," 千次/秒"," MiB/s"," KiB/s"," FPS"};
 static const u32 accents[]={0x0067c0,0x6251ba,0x087f78,0xb05f08,0x1566bf};
 static Stats st;
 static Scene3D scene;
 static u32 preview[G3H*G3W],*const surface=(void*)PKGSURF;
-static u32 src[32768],dst[32768],rate[NTEST],samples[64],total,started,progress,completed;
+static u32 src[32768],dst[32768],rndDst[1024],rate[NTEST],samples[64],total,started,progress,completed;
+static u32 memSeq,memRand,randOps,rndState=0x1234567;
 static volatile u32 sink;
 static int phase,running,done,skipped[NTEST],sampleCount;
 static FsReq io;
-static int diskOpen;
+static int diskOpen,diskSub;
+static u32 diskDone[4],diskRate[4],subStart,diskTotalOps;
 static const int sine[17]={0,25,50,74,98,121,142,162,181,198,213,226,237,245,251,255,256};
 static int sn(int a){
     unsigned x=(unsigned)a&63;
@@ -49,18 +60,38 @@ static void close_disk(void){
     if(diskOpen)call(FSDELETE,(u32)&io);
     diskOpen=0;
 }
-static int disk_round(void){
+static unsigned rnd(void){rndState=rndState*1103515245u+12345u;return rndState>>16;}
+// One 4 KiB op of the current disk sub-test.
+static int disk_work(void){
     if(!diskOpen){
-        io.vol=1;io.parent=0;io.type=FS_FILE;
+        io.vol=1;io.parent=0;io.type=FS_FILE;io.count=0;io.size=DISK_KB*1024;
         if(call(TEMP_CREATE,(u32)&io) || io.result<=0)return 0;
-        diskOpen=1;io.inode=io.result;
+        diskOpen=1;io.inode=io.result;diskSub=0;
+        for(int i=0;i<4;i++){diskDone[i]=0;diskRate[i]=0;}
+        diskTotalOps=disk_total[0]+disk_total[1]+disk_total[2]+disk_total[3];
+        subStart=call(TIME,0);
     }
-    io.size=sizeof io.data;
-    for(unsigned i=0;i<io.size;i++)io.data[i]=(char)(i+completed);
-    if(call(FSWRITE,(u32)&io) || io.result<0)return 0;
-    memset(io.data,0,sizeof io.data);
-    if(call(FSREAD,(u32)&io) || io.result!=(int)sizeof io.data)return 0;
-    for(unsigned i=0;i<sizeof io.data;i++)if(io.data[i]!=(char)(i+completed))return 0;
+    if(diskSub>=4)return 1;                  // finished: not a failure
+    if(diskDone[diskSub]==0)subStart=call(TIME,0);
+    u32 slot=diskSub==SEQW?(diskDone[0]%DISK_SLOTS):diskSub==SEQR?(diskDone[1]%DISK_SLOTS):(rnd()%DISK_SLOTS);
+    u32 off=slot*4096;
+    int ok;
+    if(diskSub==SEQW || diskSub==RNDW){
+        io.count=off;io.size=4096;
+        for(int i=0;i<4096;i++)io.data[i]=(char)(slot+i);
+        ok=!call(FSWRITE,(u32)&io) && io.result>=0;
+    }else{
+        io.count=off;io.size=4096;io.result=0;
+        ok=!call(FSREAD,(u32)&io) && io.result==4096 && io.data[0]==(char)slot && io.data[2048]==(char)(slot+2048);
+    }
+    if(!ok)return 0;
+    diskDone[diskSub]++;
+    if(diskDone[diskSub]>=disk_total[diskSub]){
+        unsigned span=call(TIME,0)-subStart;if(!span)span=1;
+        diskRate[diskSub]=diskDone[diskSub]*4*100/span;   // KiB/s
+        diskSub++;
+        if(diskSub<4)subStart=call(TIME,0);
+    }
     return 1;
 }
 static int work(void){
@@ -76,9 +107,12 @@ static int work(void){
         void *d=dst,*s=src;unsigned n=32768;
         asm volatile("rep movsl":"+S"(s),"+D"(d),"+c"(n)::"memory");
         sink=dst[completed&32767];completed++;
+        // 4 KiB random scatter/gather inside the same buffer.
+        u32 k=rnd();u32 a=(k>>7)&8191;
+        for(int i=0;i<1024;i++)rndDst[i]=src[(a+i)&32767];
+        sink+=rndDst[k&1023];randOps++;
     }else if(phase==DISK){
-        if(!disk_round())return 0;
-        completed+=8;
+        if(!disk_work())return 0;
     }else{
         if(!st.has3d || !render((call(TIME,0)-started)/3))return 0;
         completed++;
@@ -87,11 +121,13 @@ static int work(void){
 }
 static void reset_phase(void){
     completed=progress=sampleCount=0;
+    if(phase==MEM){memSeq=memRand=randOps=0;}
     started=call(TIME,0);
 }
 static void start(void){
     total=done=phase=0;running=1;
     for(int i=0;i<NTEST;i++)rate[i]=skipped[i]=0;
+    close_disk();
     reset_phase();
 }
 static const unsigned scale[]={100,10,4,10,1};
@@ -99,15 +135,35 @@ static void step(void){
     unsigned slice=call(TIME,0);
     do{
         if(!work()){skipped[phase]=1;break;}
+        if(phase==DISK && diskSub>=4)break;
     }while(call(TIME,0)-slice<4);
+    if(phase==DISK){
+        unsigned elapsed=call(TIME,0)-started;
+        unsigned d=diskDone[0]+diskDone[1]+diskDone[2]+diskDone[3];
+        progress=elapsed>DURATION?DURATION:elapsed;
+        if(diskSub<4 && diskTotalOps)progress=d*DURATION/diskTotalOps;
+        if(progress>DURATION)progress=DURATION;
+        unsigned sum=0;for(int i=0;i<4;i++)sum+=diskRate[i];
+        rate[DISK]=sum/4;
+        if(sampleCount<64)samples[sampleCount++]=diskRate[diskSub<4?diskSub:3];
+        if(diskSub<4 && !skipped[phase])return;
+        close_disk();
+        if(!skipped[phase])total+=rate[DISK]/scale[DISK];
+        if(++phase==NTEST){done=1;running=0;}
+        else reset_phase();
+        return;
+    }
     unsigned elapsed=call(TIME,0)-started;
     progress=elapsed>DURATION?DURATION:elapsed;
     if(elapsed && !skipped[phase]){
-        rate[phase]=completed*100/elapsed/(phase==MEM?8:1);
+        if(phase==MEM){
+            memSeq=completed*100/elapsed/8;                 // MiB/s
+            memRand=randOps*100/elapsed/256;                // 4 KiB ops -> MiB/s
+            rate[MEM]=(memSeq+memRand)/2;
+        }else rate[phase]=completed*100/elapsed/(phase==MEM?8:1);
         if(sampleCount<64)samples[sampleCount++]=rate[phase];
     }
     if(progress<DURATION && !skipped[phase])return;
-    close_disk();
     // One point per unit of the reference rate. Missing measurements stay unscored.
     if(!skipped[phase])total+=rate[phase]/scale[phase];
     if(++phase==NTEST){done=1;running=0;}
@@ -131,6 +187,20 @@ static void chart(void){
     }
     label(x,334,"累计平均值",DIM,0);
 }
+// Disk detail: four sub-tests with their own progress and rate.
+static void disk_panel(void){
+    for(int i=0;i<4;i++){
+        int y=124+i*62;
+        label(283,y,disk_names[i],INK,1);
+        number(400,y,diskRate[i]<100000u?diskRate[i]:99999u," KiB/s",i==diskSub&&diskSub<4?BLUE:DIM,0);
+        unsigned v=diskSub>i?disk_total[i]:diskSub==i?diskDone[i]:0;
+        bar(283,y+26,416,7,v,disk_total[i],accents[DISK]);
+        if(diskSub==i)label(640,y,"进行中",BLUE,0);
+        else if(diskSub>i)label(640,y,"完成",GREEN,0);
+    }
+    label(283,378,"4K 随机在 64 KiB 文件内按 4 KiB 对齐跳转；",DIM,0);
+    label(283,398,"整个磁盘测试固定 3 MiB 读写，结束后删除临时文件。",DIM,0);
+}
 static int measure(const char *s,int size){
     static const int heights[]={14,16,22,30};
     unsigned count=*(const u32*)font,n=0;
@@ -139,6 +209,12 @@ static int measure(const char *s,int size){
     unsigned stride=1+(heights[size]+4)*(heights[size]+8)/2;
     while(*s)n+=p[glyph(&s)*stride];
     return n;
+}
+static int catstr(char *b,int n,const char *s){while(*s)b[n++]=*s++;b[n]=0;return n;}
+static int catnum(char *b,int n,unsigned v){
+    char t[11];int k=11;t[k]=0;
+    do{t[--k]='0'+v%10;v/=10;}while(v);
+    return catstr(b,n,t+k);
 }
 static void points(int right,int y,unsigned value){
     char text[12];int k=11;text[k]=0;
@@ -158,8 +234,9 @@ static void overview(void){
         label(282,190,"单项得分",DIM,0);
         unsigned peak=1;
         for(int i=0;i<NTEST;i++)if(!skipped[i] && rate[i]/scale[i]>peak)peak=rate[i]/scale[i];
+        static const int rowY[5]={212,238,264,300,352};
         for(int i=0;i<NTEST;i++){
-            int y=224+i*35;
+            int y=rowY[i];
             label(282,y,titles[i],INK,0);
             if(skipped[i])label(390,y,i==GPU?"3D 渲染器不可用":"个人盘不可用",DIM,0);
             else{
@@ -167,6 +244,23 @@ static void overview(void){
                 bar(390,y+8,222,7,score,peak,accents[i]);
                 points(700,y-1,score);
             }
+        }
+        // Sub-metrics: memory (sequential + random) and the four disk rates.
+        if(!skipped[MEM]){
+            char b[80];int n=0;
+            n=catstr(b,n,"顺序 ");n=catnum(b,n,memSeq);
+            n=catstr(b,n," · 4K 随机 ");n=catnum(b,n,memRand);
+            catstr(b,n," MiB/s");
+            label(390,276,b,DIM,0);
+        }
+        if(!skipped[DISK]){
+            char b[120];int n=0;
+            n=catstr(b,n,"顺序 写 ");n=catnum(b,n,diskRate[SEQW]);
+            n=catstr(b,n," 读 ");n=catnum(b,n,diskRate[SEQR]);
+            n=catstr(b,n," KiB/s · 4K 随机 写 ");n=catnum(b,n,diskRate[RNDW]);
+            n=catstr(b,n," 读 ");n=catnum(b,n,diskRate[RNDR]);
+            catstr(b,n," KiB/s");
+            label(390,312,b,DIM,0);
         }
     }else{
         const char *keys[]={"处理器","系统内存","显示设备","3D 渲染器","测试磁盘"};
@@ -178,7 +272,7 @@ static void overview(void){
             if(i<4)box(282,y+36,422,1,0,LINE);
         }
     }
-    label(280,408,done?"仅建议比较相同虚拟机配置下的得分。":"每项约 2.5 秒，缺少设备的项目会跳过。",DIM,0);
+    label(280,432,done?"仅建议比较相同虚拟机配置下的得分。":"每项约 2.5 秒，缺少设备的项目会跳过。",DIM,0);
 }
 static void paint(void){
     box(0,0,W,H,0,WHITE);box(0,0,246,H,0,0xf5f7fa);
@@ -188,7 +282,7 @@ static void paint(void){
         if(active){box(12,y,222,59,7,0xe3effc);box(12,y+15,3,28,1,BLUE);}
         box(27,y+14,9,9,4,accents[i]);label(47,y+6,titles[i],INK,1);
         if(skipped[i])label(47,y+31,"未完成",DIM,0);
-        else if(i<phase || (active && sampleCount))number(47,y+31,rate[i],units[i],active?BLUE:DIM,0);
+        else if(i<phase || (active && (sampleCount || i==DISK)))number(47,y+31,rate[i],units[i],active?BLUE:DIM,0);
         else label(47,y+31,"等待测试",DIM,0);
     }
     box(22,401,202,46,7,running?0xe4e9ef:BLUE);
@@ -202,7 +296,8 @@ static void paint(void){
             surface[(104+y)*W+x+292]=preview[y*4/5*G3W+x*4/5];
         number(283,354,completed," 帧已读回",DIM,0);
         number(522,354,completed*512," 个三角形",DIM,0);
-    }else chart();
+    }else if(phase==DISK)disk_panel();
+    else chart();
     label(282,397,"总进度",DIM,0);
     unsigned pos=phase*DURATION+progress;
     number(647,397,pos*100/(DURATION*NTEST),"%",BLUE,0);

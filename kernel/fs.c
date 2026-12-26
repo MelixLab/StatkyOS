@@ -482,7 +482,55 @@ int fs_read_at(int vol,u32 inode,u32 off,u8 *dst,u32 n){
 // Module image access for the PE loader: fs_read_at streams a byte range
 // straight into the destination, so no kernel-wide staging buffer is needed.
 
+// Byte-offset I/O inside a temp file. Blocks are addressed directly; a full
+// aligned sector is transferred straight into the caller buffer, while a
+// partial sector is read-modify-written so neighbouring bytes survive.
+static int temp_read_at(int vol,u32 inode,u32 off,void *dst,u32 max){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(n->type!=TYPE_FILE)return -1;
+    if(off>=n->size)return 0;
+    u32 len=n->size-off;if(len>max)len=max;
+    u32 left=len;u8 *out=dst;
+    while(left){
+        u32 blk=off/512,o=off%512,chunk=512-o;if(chunk>left)chunk=left;
+        if(o==0 && chunk==512){
+            if(!vol_read(vol,n->first+blk,out))return -1;
+        }else{
+            u8 sec[512];
+            if(!vol_read(vol,n->first+blk,sec))return -1;
+            copyb(out,sec+o,chunk);
+        }
+        out+=chunk;off+=chunk;left-=chunk;
+    }
+    return (int)len;
+}
+static int temp_write_at(int vol,u32 inode,u32 off,const void *src,u32 len){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(n->type!=TYPE_FILE)return -1;
+    if(off>n->size || len>n->size-off)return -1;
+    u32 left=len;const u8 *in=src;
+    while(left){
+        u32 blk=off/512,o=off%512,chunk=512-o;if(chunk>left)chunk=left;
+        if(o==0 && chunk==512){
+            if(!vol_write(vol,n->first+blk,in))return -1;
+        }else{
+            u8 sec[512];
+            if(!vol_read(vol,n->first+blk,sec))return -1;
+            copyb(sec+o,in,chunk);
+            if(!vol_write(vol,n->first+blk,sec))return -1;
+        }
+        in+=chunk;off+=chunk;left-=chunk;
+    }
+    return (int)len;
+}
 // Standalone applications have one temporary file each, no general file access.
+// FsReq.count carries the byte offset for FSWRITE/FSREAD here; TEMP_CREATE
+// with size>0 reserves a fixed-size file so offset writes never change its
+// extent (and therefore never touch filesystem metadata).
 void drop_temp(unsigned i){
     if(scratch[i])fs_delete(1,scratch[i]);
     scratch[i]=0;
@@ -494,12 +542,34 @@ int temp_io(unsigned i,unsigned op,FsReq *r){
         char name[]="Statky-00.tmp";
         name[7]+=(char)(i/10);name[8]+=(char)(i%10);
         int n=fs_create(1,0,name,FS_FILE);
-        if(n>0)scratch[i]=n;
+        if(n<=0)return n;
+        scratch[i]=(unsigned)n;
+        // A non-zero size reserves the whole extent up front: later offset
+        // writes stay inside it and need no metadata flush per call.
+        u32 size=r->size;
+        if(size){
+            if(size>8u*1024*1024){fs_delete(1,(u32)n);scratch[i]=0;return -1;}
+            VolumeState *v=&vols[1];
+            u32 need=(size+511)/512,first=0;
+            if(!alloc_run(1,need,&first)){fs_delete(1,(u32)n);scratch[i]=0;return -1;}
+            mark_run(1,first,need,1);
+            Inode *in=&v->inode[n];
+            in->first=first;in->blocks=need;in->size=size;
+            if(!write_inode_block(1,n) || !flush_meta(1)){fs_delete(1,(u32)n);scratch[i]=0;return -1;}
+        }
+        r->result=n;
         return n;
     }
     if(!scratch[i] || scratch[i]!=r->inode)return -1;
     if(op==FSDELETE)return fs_delete(1,r->inode);
-    if(op==FSWRITE && r->size<=sizeof r->data)return fs_write(1,r->inode,r->data,r->size);
-    if(op==FSREAD)return fs_read(1,r->inode,r->data,sizeof r->data);
+    if(op==FSWRITE){
+        u32 len=r->size;if(len>sizeof r->data)len=sizeof r->data;
+        return temp_write_at(1,r->inode,r->count,r->data,len);
+    }
+    if(op==FSREAD){
+        u32 max=r->size?r->size:sizeof r->data;
+        if(max>sizeof r->data)max=sizeof r->data;
+        return temp_read_at(1,r->inode,r->count,r->data,max);
+    }
     return -1;
 }

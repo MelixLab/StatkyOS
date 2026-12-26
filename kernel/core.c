@@ -15,8 +15,17 @@ typedef struct {
     u64 pml4[512],pdpt[512],pd[4][512],pt[1024];
     u8 stack[12288];
     Frame *saved;
-    unsigned caps,alive,sleeping;
+    unsigned caps,alive,sleeping,priv;
 } __attribute__((aligned(4096))) Task;
+// Privilege level a slot starts with (selinux-style labels). Only the SYSTEM
+// level may run the network stack, power ops and stop/start other services.
+static unsigned default_priv(unsigned i){
+    if(i<=4 || i==8 || i==SVC_SLOT)return PRIV_SYSTEM;
+    if(i==5 || i==6 || i==7 || i==10 || i==11)return PRIV_ADMIN;
+    return PRIV_USER;
+}
+static void svc_init(void);
+static int svc_critical(unsigned i);
 static Task tasks[COUNT] __attribute__((section(".tasks")));
 static unsigned current,tests,paging,instance;
 
@@ -95,6 +104,52 @@ static unsigned resident_kb(unsigned i){
     unmap_scratch();
     return kb;
 }
+// ---- Service registry -----------------------------------------------------
+// Every kernel driver is a driver service; each privileged system process is a
+// process service. The task manager lists them (like Windows 服务主机).
+static ServiceInfo svcReg[SVC_MAX];
+static unsigned svcN;
+static int svc_critical(unsigned i){
+    for(unsigned k=0;k<svcN;k++)
+        if(svcReg[k].kind==SVC_PROCESS && svcReg[k].slot==i && svcReg[k].critical)return 1;
+    return 0;
+}
+static void svc_add(const char *id,const char *name,unsigned kind,unsigned slot,unsigned autoStart,unsigned critical){
+    if(svcN>=SVC_MAX)return;
+    ServiceInfo *s=&svcReg[svcN++];
+    unsigned i=0;for(;i+1<sizeof s->id && id[i];i++)s->id[i]=id[i];s->id[i]=0;
+    i=0;for(;i+1<sizeof s->name && name[i];i++)s->name[i]=name[i];s->name[i]=0;
+    s->kind=kind;s->slot=slot;s->autoStart=autoStart;s->critical=critical;s->running=0;
+}
+static void svc_at(ServiceInfo *d,const ServiceInfo *s){
+    unsigned i=0;for(;i<sizeof d->id;i++)d->id[i]=s->id[i];
+    for(i=0;i<sizeof d->name;i++)d->name[i]=s->name[i];
+    d->kind=s->kind;d->slot=s->slot;d->autoStart=s->autoStart;d->critical=s->critical;d->running=s->running;
+}
+// Service registry setup: kernel drivers are always driver services; system
+// processes host one or more named services with an explicit privilege label.
+static void svc_init(void){
+    svcN=0;
+    svc_add("display","Canvas.sys",SVC_DRIVER,0,1,0);
+    svc_add("input","Pointer.sys",SVC_DRIVER,0,1,0);
+    svc_add("netdrv","Net.sys",SVC_DRIVER,0,1,0);
+    // Dwm/Beacon keep their existing user-confirmed recovery flow; the network
+    // service host cannot be relaunched by the kernel, so stopping it is fatal.
+    svc_add("dwm","窗口管理器",SVC_PROCESS,0,1,0);
+    svc_add("pulse","活动监视器",SVC_PROCESS,1,1,0);
+    svc_add("atlas","文件管理器",SVC_PROCESS,3,1,0);
+    svc_add("beacon","看门狗",SVC_PROCESS,4,1,0);
+    svc_add("netsvc","网络服务",SVC_PROCESS,SVC_SLOT,1,1);
+    svc_add("desktop","桌面外壳",SVC_PROCESS,8,1,0);
+    svc_add("terminal","终端服务",SVC_PROCESS,10,1,0);
+    svc_add("package","包管理服务",SVC_PROCESS,11,1,0);
+}
+// ---- User-mode network service mailbox ------------------------------------
+// Applications may call NETREQ/NETPOLL/NETREPLY. The kernel brokers the request
+// to the NetSvc process (slot SVC_SLOT), which owns the only path to drivers.
+static struct { unsigned active,taken,owner,op,ip; } netReq;
+static unsigned netDone;
+static NetReq netReply;
 static unsigned heartbeat[COUNT],pending[COUNT];
 static unsigned events[COUNT][64],head[COUNT],tail[COUNT],request;
 // Package processes: per-slot grant mask (copied from the store at start).
@@ -107,9 +162,9 @@ static struct { char ext[8]; unsigned app; } registry[MAXREG];
 static unsigned regChosen[MAXREG];
 static unsigned regCount;
 static struct { unsigned valid,vol,inode,app; char name[28]; } openPending;
-// 文件浏览对话框会话：由调用方发起，Atlas（slot 3）提供服务。内核只保存这
-// 一份会话并在两侧之间转发，不参与任何浏览/文件选择逻辑。
-static struct { unsigned active,mode,vol,owner,taken; char path[64]; } filedlg;
+// 文件浏览对话框会话：由调用方发起，文件管理器开一个独立进程/窗口提供服务。
+// 内核只保存这份会话并在两侧之间转发，不参与任何浏览/文件选择逻辑。
+static struct { unsigned active,mode,vol,owner,taken,slot; char path[64]; } filedlg;
 // Terminal service mailbox: a program submits one command, Terminal executes
 // it and fills the reply. See TermReply in abi.h.
 static char termCmd[TERM_CMD+1];
@@ -272,7 +327,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         char pkgPath[64];
         unsigned vol=0;
         const char *path=0;
-        if(i<PKG_SLOT0)path=systemImages[i];
+        if(i==SVC_SLOT)path="/System/Apps/NetSvc.exe";
+        else if(i<PKG_SLOT0)path=systemImages[i];
         else if(i>=APP_FIRST){
             path=images[i].path;vol=images[i].vol;
             apps.slot[i].window=(WindowSpec){PKGW,PKGH,5,{0}};
@@ -293,7 +349,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             pkgPath[n]=0;
             path=pkgPath;
         }
-        if(i<APP_FIRST){
+        if(i<APP_FIRST || i==SVC_SLOT){
             const char *name=path;
             for(unsigned j=0;path[j];j++)if(path[j]=='/')name=path+j+1;
             message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
@@ -322,6 +378,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(paging)unmap_scratch();
     f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
+            p->priv=default_priv(i);
+            if(i==SVC_SLOT)stats.netSvcAlive=1;
         if(i<COUNT){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
         if(i>=1 && i<8 && !wm.init)wm.visible[i]=0;
 }
@@ -439,6 +497,7 @@ static int spawn_file(const SpawnReq *r){
         request=i;tasks[0].sleeping=0;return 0;
     }
     for(unsigned i=APP_FIRST;i<COUNT;i++){
+        if(i==SVC_SLOT)continue; // reserved for the network service host
         if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
         if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))continue;
         images[i].vol=r->vol;
@@ -472,6 +531,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         switch(op){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
         case CREATEWINDOW:case MSGBOX:case CLOCK:break;
+        case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
         case TEMP_CREATE:case FSREAD:case FSWRITE:case FSDELETE:{
             if(!valid(a,sizeof(FsReq),1))return -1;
             FsReq *r=(FsReq*)a;
@@ -649,6 +709,21 @@ static int syscall(Task *p,unsigned op,u32 a){
             for(;i<sizeof stats.netName;i++)stats.netName[i]=0;
         }
         copy(&stats.wm,&wm,sizeof wm);stats.focusApp=wm.focus;stats.theme=wm.theme;
+        // Service registry + privilege labels for the task manager.
+        stats.svcCount=0;
+        for(unsigned k=0;k<svcN && stats.svcCount<SVC_MAX;k++){
+            ServiceInfo *si=&svcReg[k];
+            if(si->kind==SVC_PROCESS)si->running=si->slot<COUNT && tasks[si->slot].alive;
+            else si->running=si->slot==0?video.width?1u:0u:1u;
+            svc_at(&stats.svc[stats.svcCount++],si);
+        }
+        stats.netSvcAlive=tasks[SVC_SLOT].alive;
+        for(unsigned k=0;k<COUNT;k++)stats.priv[k]=tasks[k].priv;
+        for(unsigned k=0;k<COUNT;k++){
+            const char *nm=apps.slot[k].name;
+            unsigned c=0;for(;c+1<28 && nm[c];c++)stats.procTitle[k][c]=nm[c];
+            for(;c<28;c++)stats.procTitle[k][c]=0;
+        }
         if(op==QUERY_V1)legacy_stats((u8*)a);
         else copy((void*)a,&stats,sizeof stats);
         return 0;
@@ -836,6 +911,12 @@ static int syscall(Task *p,unsigned op,u32 a){
         }
         if(!tasks[i].alive || expected!=(q->instance&65535))break;
         if(action==STOP){
+            // A critical service cannot be brought back by the kernel alone,
+            // so ending it is a system failure: show the blue screen.
+            if(svc_critical(i)){
+                logline("Critical service stopped");
+                fatal("CRITICAL SERVICE STOPPED",0x43524954,0,0,0,i);
+            }
             static const char *reason[COUNT]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped","Package stopped","Package stopped","Package stopped"};
             logline(i>=APP_FIRST?"Application stopped":reason[i]);
             if(i>=APP_FIRST)drop_temp(i);
@@ -1020,22 +1101,32 @@ static int syscall(Task *p,unsigned op,u32 a){
         return 0;
     }
     case FILEDLGOPEN:{
-        // 调用方请求一次文件浏览：记录 owner，唤醒文件管理器作为服务。
+        // 调用方请求一次文件浏览：内核另开一个文件管理器进程当浏览窗口。
         if(!(caps&FILES) || !valid(a,sizeof(FileDlg),1))break;
         if(current==3 || current>=PKG_SLOT0)break;   // 服务方与包进程不得发起
         FileDlg *r=(FileDlg*)a;
         if(filedlg.active)break;                     // 同一时间只允许一个会话
+        // 在应用槽里找一个空位，让它跑 Atlas.exe（它自己会建独立窗口）。
+        unsigned slot=0;
+        for(unsigned i=APP_FIRST;i<COUNT;i++){
+            if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
+            if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))continue;
+            slot=i;break;
+        }
+        if(!slot){post_box(0,MSG_ERROR,"文件浏览","窗口或内存已满，请先关闭一个程序。");break;}
         filedlg.active=1;filedlg.mode=r->mode;filedlg.vol=r->vol;
-        filedlg.owner=current;filedlg.taken=0;filedlg.path[0]=0;
-        stats.dlgOwner=current;
-        if(!tasks[3].alive)create(3,CLIENT|FILES,0,0);
-        tasks[3].sleeping=0;tasks[0].sleeping=0;
+        filedlg.owner=current;filedlg.taken=0;filedlg.slot=slot;filedlg.path[0]=0;
+        images[slot].vol=0;
+        {const char *p=systemImages[3];unsigned j=0;while(p[j]&&j<127){images[slot].path[j]=p[j];j++;}images[slot].path[j]=0;}
+        create(slot,CLIENT|FILES,0,0);
+        if(!tasks[slot].alive){filedlg.active=0;post_box(0,MSG_ERROR,"文件浏览","无法启动文件管理器。");break;}
+        request=slot;                                // 把浏览窗口抬到最前
         r->owner=current;r->state=FILEDLG_WAIT;
         return 0;
     }
     case FILEDLGREQ:{
         // Atlas 取请求：有会话就返回 1 并把参数交给它绘制子窗口。
-        if(current!=3 || !valid(a,sizeof(FileDlg),1))break;
+        if(current!=3 && current<APP_FIRST)break;
         if(!filedlg.active || filedlg.taken)return 0;
         FileDlg *r=(FileDlg*)a;
         r->mode=filedlg.mode;r->vol=filedlg.vol;r->owner=filedlg.owner;
@@ -1044,8 +1135,8 @@ static int syscall(Task *p,unsigned op,u32 a){
         return 1;
     }
     case FILEDLGREPLY:{
-        // Atlas 回复结果：path 为空表示用户取消。
-        if(current!=3 || !valid(a,sizeof(FileDlg),0))break;
+        // 服务进程回复结果：path 为空表示用户取消，随后它自己退出。
+        if((current!=3 && current<APP_FIRST) || !valid(a,sizeof(FileDlg),0))break;
         if(!filedlg.active)break;
         FileDlg *r=(FileDlg*)a;
         r->path[63]=0;
@@ -1053,7 +1144,17 @@ static int syscall(Task *p,unsigned op,u32 a){
         for(int i=0;i<64;i++){filedlg.path[i]=r->path[i];if(r->path[i])n++;}
         filedlg.active=0;filedlg.taken=0;
         filedlg.mode=n?FILEDLG_CHOSEN:FILEDLG_CANCELLED;
-        stats.dlgOwner=0;tasks[0].sleeping=0;
+        stats.dlgOwner=0;
+        // 服务进程回完结果就该退出：它只是这次的浏览窗口，不是常驻应用。
+        if(filedlg.slot>=APP_FIRST && filedlg.slot<COUNT){
+            unsigned sv=filedlg.slot;
+            tasks[sv].alive=stats.proc[sv].alive=stats.proc[sv].paused=0;
+            pending[sv]=0;if(request==sv)request=0;
+        }
+        filedlg.slot=0;
+        // 服务结束：把发起方的窗口抬回前台，让它显示结果/确认框。
+        if(filedlg.owner)request=filedlg.owner;
+        tasks[0].sleeping=0;
         return 0;
     }
     case FILEDLGRESULT:{
@@ -1068,6 +1169,95 @@ static int syscall(Task *p,unsigned op,u32 a){
             for(int i=0;i<64;i++)r->path[i]=filedlg.path[i];
         // 结果被取走一次后回到空闲。
         if(filedlg.mode!=FILEDLG_IDLE&&!filedlg.active)filedlg.mode=FILEDLG_IDLE;
+        return 0;
+    }
+    case NETREQ:{
+        // A client asks the user-mode network service (NetSvc.exe) for a job.
+        // Only one request is in flight at a time, like the terminal mailbox.
+        if(current==9 || current==SVC_SLOT || !perm_ok(PERM_NET))break;
+        if(!valid(a,sizeof(NetReq),0))break;
+        if(netReq.active || netDone)break;
+        NetReq *r=(NetReq*)a;
+        if(!r->op)break;
+        netReq.active=1;netReq.taken=0;netReq.owner=current;netReq.op=r->op;netReq.ip=r->ip;
+        if(!tasks[SVC_SLOT].alive)create(SVC_SLOT,CLIENT|FILES,0,0);
+        if(tasks[SVC_SLOT].alive)tasks[SVC_SLOT].sleeping=0;
+        return 0;
+    }
+    case NETPOLL:{
+        // NetSvc fetches the pending request (returns 1 + fields). The owner
+        // polls for the finished reply (returns 1 + NetReq) and clears it.
+        if(!valid(a,sizeof(NetReq),1))break;
+        NetReq *r=(NetReq*)a;
+        if(current==SVC_SLOT){
+            if(!netReq.active || netReq.taken)return 0;
+            r->op=netReq.op;r->ip=netReq.ip;r->result=0;r->value=0;r->text[0]=0;
+            netReq.taken=1;
+            return 1;
+        }
+        if(netDone && netReq.owner==current){
+            *r=netReply;netDone=0;tasks[SVC_SLOT].sleeping=0;
+            return 1;
+        }
+        return 0;
+    }
+    case NETREPLY:{
+        // NetSvc answers the outstanding request.
+        if(current!=SVC_SLOT || !valid(a,sizeof(NetReq),0))break;
+        if(!netReq.active)break;
+        NetReq *r=(NetReq*)a;
+        netReply=*r;netReply.op=netReq.op;netReply.ip=netReq.ip;
+        netReq.active=0;netDone=1;
+        if(netReq.owner<COUNT)tasks[netReq.owner].sleeping=0;
+        return 0;
+    }
+    case NETSETTIME:{
+        // Only the network service may publish the Internet clock.
+        if(current!=SVC_SLOT)break;
+        netSynced=1;netBase=a-ticks/100;
+        logline("NTP time synced");
+        return 0;
+    }
+    case NETINFO:{
+        // Read-only adapter state for the user-mode network service.
+        if(current!=SVC_SLOT || !valid(a,sizeof(NetInfo),1))break;
+        NetInfo *ni=(NetInfo*)a;
+        ni->present=net.present;ni->link=net.link;ni->speed=net.speed;
+        ni->timeOk=netSynced;ni->localTime=netSynced?netBase+ticks/100+8u*3600u:0;
+        ni->ip=0x0a00020fu;ni->gw=0x0a000202u;
+        for(int k=0;k<6;k++)ni->mac[k]=net.mac[k];
+        return 0;
+    }
+    case NETTX:{
+        // The network service asks the kernel driver to run a privileged job
+        // (NTP fetch). The driver call runs here, in the service's syscall.
+        if(current!=SVC_SLOT || !valid(a,sizeof(NetReq),1))break;
+        NetReq *r=(NetReq*)a;
+        r->result=0;
+        if(r->op==NET_OP_TIME && net.ntp && net.link){
+            unsigned utc=0;
+            if(net.ntp(&utc)){r->value=utc;r->result=1;logline("NetSvc NTP ok");}
+            else logline("NetSvc NTP fail");
+        }else if(r->op==NET_OP_TIME){
+            logline("NetSvc link down");
+        }else if(r->op==NET_OP_PING){
+            r->result=net.link?1:0;
+            r->value=net.speed;
+        }
+        return 0;
+    }
+    case PRIVQUERY:{
+        return tasks[current].priv;
+    }
+    case PRIVSET:{
+        // Only SYSTEM-level callers may hand out privileges, and an
+        // administrator can never raise anyone (itself included) to SYSTEM.
+        if(tasks[current].priv!=PRIV_SYSTEM)break;
+        unsigned i=a&0xffff,level=(a>>16)&0xff;
+        if(i>=COUNT || i==9 || level>PRIV_SYSTEM)break;
+        if(i==0 || i==4 || i==8 || i==SVC_SLOT)break; // core services are pinned
+        if(level>=tasks[i].priv)break;                // no self-promotion
+        tasks[i].priv=level;
         return 0;
     }
     }
@@ -1147,7 +1337,7 @@ Frame *dispatch(Frame *f){
 void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     serial_init();logline("Statky 64-bit protected mode");
-    tables();devices_init();
+    tables();devices_init();svc_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
@@ -1164,6 +1354,9 @@ void kmain(void){
     create(10,CLIENT|FILES,0,0);
     // The package manager (store + installer) is a system application.
     create(PACK_SLOT,CLIENT|FILES,0,0);
+    // Auto-start the user-mode network service host (SYSTEM level). It syncs
+    // the Internet clock on startup and serves NETREQ clients afterwards.
+    create(SVC_SLOT,CLIENT|FILES,0,0);
     // Read the installed package store from /Apps so a reboot restores every
     // installed program and its granted permissions.
     stats.pkgGen=(unsigned)pkg_scan();
@@ -1182,14 +1375,9 @@ void kmain(void){
     paging=1;
     // Fetch the internet clock before any task runs. The driver only touches
     // its own identity-mapped buffers, so the kernel page directory is fine.
-    if(net.ntp && net.link){
-        unsigned utc;
-        if(net.ntp(&utc)){
-            netSynced=1;
-            netBase=utc-ticks/100;
-            logline("NTP time synced");
-        }else logline("NTP failed");
-    }
+    // The user-mode network service (NetSvc.exe, slot SVC_SLOT) performs the
+    // NTP sync by calling NETTX; the kernel no longer fetches time on its own.
+    if(net.present)logline(net.link?"Network service host ready":"Network link down");
     launch(f);
 }
 

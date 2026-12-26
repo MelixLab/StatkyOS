@@ -38,15 +38,13 @@ static char filter[21];
 static int menu,menuX,menuY;
 static int owFor=-1,owSel;
 static int alwaysOpen;
-// ---- 文件浏览服务 -------------------------------------------------------
-// 其它进程不重写一套文件管理器：它们通过内核邮箱请求一次浏览会话，本进程
-// 在自己窗口里画出浏览界面（下方多一条文件名/打开/取消），选完就通过邮箱
-// 把路径送回调用方。
+// 浏览服务的会话状态：只有在本进程被当作浏览服务拉起时才会生效。
 static int dlgActive,dlgMode;
 static void mid(int,int,int,int,const char *,u32,int);
 static void dialog_bar(void);
 static void file_dialog_reply(const char *);
 static int dialog_pick(char *,int);
+static int file_dialog_main(void);
 static struct { char ext[8]; unsigned app; unsigned chosen; } assoc[16];
 static int assocCount;
 static const char *errors[]={"","请输入有效名称","名称已存在","磁盘写入失败","目录已满","请先启动应用","请先清空该文件夹","名称过长","磁盘不可用","写入超出 4000 字节","找不到该路径"};
@@ -520,11 +518,16 @@ static int text_w(const char *s,int zh,int asc){
     return w;
 }
 // 把文字按字形实际墨迹范围垂直居中放进盒子（font.bin 基线不在格子中心）。
+// 水平方向用 label 返回的真实终点宽度反推起点，避免等宽估算造成的偏移。
 static void mid(int x,int y,int w,int h,const char *s,u32 c,int size){
     static const int inkTop[4]={3,4,6,8};
     static const int inkH[4]={13,16,19,26};
+    int ty=y+(h-inkH[size]+1)/2-inkTop[size];
     int tw=text_w(s,size==3?15:size==2?13:9,9);
-    label(x+(w-tw)/2,y+(h-inkH[size]+1)/2-inkTop[size],s,c,size);
+    int tx=x+(w-tw)/2;
+    int end=label(tx,ty,s,c,size);
+    int realW=end-tx;
+    if(realW!=tw)label(x+(w-realW)/2,ty,s,c,size);
 }
 static void draw_menu(void){
     if(menuX>FW-160)menuX=FW-160;
@@ -891,7 +894,6 @@ static void key(unsigned e){
             if(dialog_pick(p,sizeof p)==0)file_dialog_reply(p);
             return;
         }
-        key(e);
         return;
     }
     if(pathEdit){
@@ -948,16 +950,6 @@ static void file_dialog_reply(const char *path){
     r.path[n]=0;
     call(FILEDLGREPLY,(u32)&r);
     dlgActive=0;dlgMode=0;
-    atHome=1;vol=0;cur=0;selected=-1;scroll=0;error=0;searching=0;filter[0]=0;
-}
-static void file_dialog_serve(void){
-    if(dlgActive)return;                 // 正在进行中的会话由 key() 收尾
-    FileDlg r;
-    unsigned k;for(k=0;k<sizeof r;k++)((u8*)&r)[k]=0;
-    if(call(FILEDLGREQ,(u32)&r)!=1)return;
-    dlgActive=1;dlgMode=(int)r.mode;
-    atHome=0;selected=-1;scroll=0;error=0;searching=0;filter[0]=0;menu=0;owFor=-1;editing=0;
-    navigate(r.vol?1:0,0,1);
 }
 // 对话框激活时构造当前选中的绝对路径。
 static int dialog_pick(char *out,int max){
@@ -970,13 +962,58 @@ static int dialog_pick(char *out,int max){
     out[n]=0;
     return 0;
 }
+// 独立浏览窗口的入口：本进程被内核当作文件浏览服务拉起时走这条路，
+// 它自己向合成器申请一个窗口，用完就退出；不接管普通文件管理器的主窗口。
+// 返回 1 表示本次进程就是浏览服务（已处理完毕，应退出）。
+static int file_dialog_main(void){
+    FileDlg r;
+    unsigned k;for(k=0;k<sizeof r;k++)((u8*)&r)[k]=0;
+    if(call(FILEDLGREQ,(u32)&r)!=1)return 0;
+    dlgActive=1;dlgMode=(int)r.mode;
+    static u32 dlgSurf[DLGW*DLGH];
+    if(create_window(dlgMode==FILEDLG_PKG?"选择 .pkg 安装包":"浏览",DLGW,DLGH,3))return 1;
+    target(dlgSurf,DLGW,DLGH);
+    atHome=0;vol=r.vol?1:0;cur=0;index=0;top=0;histVol[0]=-1;
+    selected=-1;scroll=0;error=0;searching=0;filter[0]=0;menu=0;owFor=-1;editing=0;
+    stat_vol(0);stat_vol(1);
+    navigate(vol,0,1);
+    for(;;){
+        unsigned e;
+        while((e=call(EVENT,0))){
+            if(e&WHEEL){
+                if(e&WHEEL_UP)scroll--;else scroll++;
+                if(scroll>count-ROWS)scroll=count-ROWS;
+                if(scroll<0)scroll=0;
+                continue;
+            }
+            if(e&CLICK){
+                int x=e&4095,y=(e>>12)&4095;
+                int by=FH-58;
+                if(hit(x,y,FW-228,by+10,96,32)){file_dialog_reply(0);return 1;}
+                if(hit(x,y,FW-124,by+10,96,32)){
+                    char p[64];
+                    if(dialog_pick(p,sizeof p)==0){file_dialog_reply(p);return 1;}
+                    continue;
+                }
+                click(x,y);
+                continue;
+            }
+            if(e==27){file_dialog_reply(0);return 1;}
+            if(e==10||e==13){
+                char p[64];
+                if(dialog_pick(p,sizeof p)==0){file_dialog_reply(p);return 1;}
+            }
+        }
+        paint();call(COMMIT,(u32)dlgSurf);
+        call(WAIT,0);
+    }
+}
 void app(void){
     target(surface,FW,FH);
     stat_vol(0);stat_vol(1);
     atHome=1;vol=0;cur=0;index=0;top=0;histVol[0]=-1;
     for(;;){
-        // 文件浏览服务：有其它进程请求浏览时就接管窗口。
-        file_dialog_serve();
+        unsigned e;while((e=call(EVENT,0)))key(e);
         if(dlOpen)dl_step();
         if(error && !msgbox("文件管理器",errors[error],MSG_ERROR))error=0;
         paint();call(COMMIT,(u32)surface);

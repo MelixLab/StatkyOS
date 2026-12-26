@@ -16,7 +16,8 @@ enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIS
          TERMSUBMIT,TERMGET,TERMPUT,TERMREAD,TERMDONE,
                    PKGLIST,PKGREAD,PKGINSPECT,PKGINSTALL,PKGUNINSTALL,PKGPERMS,
                                                                                MSGBOX,MSGNEXT,MSGACK,SPAWN,CREATEWINDOW,APPINFO_V1,TEMP_CREATE,QUERY,APPINFO,POST_EVENT,DRAW3D,
-                   FILEDLGOPEN,FILEDLGREQ,FILEDLGREPLY,FILEDLGRESULT };
+                   FILEDLGOPEN,FILEDLGREQ,FILEDLGREPLY,FILEDLGRESULT,
+                   NETINFO,NETTX,NETRX,NETREQ,NETPOLL,NETREPLY,NETSETTIME,PRIVSET,PRIVQUERY };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
 // 内核邮箱请求一次会话：
@@ -69,6 +70,24 @@ typedef struct { unsigned slot,instance,event; } PostedEvent;
 #define PKG_SLOT0 12
 #define APP_FIRST (PKG_SLOT0+PKG_MAX)
 #define APPBUF(i) (0x7800000u+((i)-APP_FIRST)*0x200000u)
+// Privilege levels: normal user < administrator < system (SELinux / Windows
+// style). A process never changes its own level; only SYSTEM may assign
+// levels, and an administrator cannot promote itself to SYSTEM.
+enum { PRIV_USER=0, PRIV_ADMIN=1, PRIV_SYSTEM=2 };
+// Service registry entry reported to the task manager. Every kernel driver is
+// a driver service; system processes host process services.
+enum { SVC_DRIVER=1, SVC_PROCESS=2 };
+#define SVC_MAX 16
+typedef struct {
+    char name[24],id[16];
+    unsigned kind,slot,autoStart,critical,running;
+} ServiceInfo;
+// Network service (user-mode 网络服务). The service host runs in the first
+// standalone slot; applications reach the Internet only through this service.
+#define SVC_SLOT APP_FIRST
+enum { NET_OP_TIME=1, NET_OP_PING=2 };
+typedef struct { unsigned op,ip,result,value; char text[28]; } NetReq;
+typedef struct { unsigned present,link,speed,timeOk,localTime,ip,gw; u8 mac[6]; } NetInfo;
 #define APP_MAX_H 480
 typedef struct { unsigned w,h,icon; char title[40]; } WindowSpec;
 typedef struct { unsigned instance; char name[28]; WindowSpec window; } AppInfo;
@@ -76,6 +95,11 @@ typedef struct { AppInfo slot[TASK_SLOTS]; } AppList;
 typedef struct { unsigned vol,inode; } SpawnReq;
 #define PKGW 640
 #define PKGH 420
+// 文件浏览对话框：由文件管理器在独立进程中开一个窗口绘制（不占用它自己的
+// 主窗口）。内核在 FILEDLGOPEN 时启动一个新的 Atlas 进程，那个进程通过
+// create_window() 拿到自己的窗口，用完就退出。
+#define DLGW 720
+#define DLGH 460
 #define PACKW 720
 #define PACKH 464
 #define PKGSURF (BASE+0x200000)
@@ -182,6 +206,12 @@ typedef struct {
     unsigned displayMiB,triangles3d,frames3d,has3d;
     char cpuModel[49],gpuModel[65],diskModel[41],driverVersion[20],gpuBus[24];
     unsigned diskCapacityKB,hostSample,hostGpuPct,hostVramMiB,hostUsedMiB,hostTemp;
+    // Appended service registry and privilege labels (new clients only).
+    unsigned priv[TASK_SLOTS];
+    unsigned svcCount;
+    ServiceInfo svc[SVC_MAX];
+    unsigned netSvcAlive;
+    char procTitle[TASK_SLOTS][28];
 } Stats;
 typedef struct {
     unsigned year,month,day,hour,minute,second,weekday;
@@ -249,6 +279,23 @@ static inline int create_window(const char *title,unsigned w,unsigned h,unsigned
     }
     return (int)call(CREATEWINDOW,(u32)&spec);
 }
+// User-mode network service call: submit a request through the NetSvc process
+// mailbox and wait for its answer. Returns the NetReq.result (negative if the
+// request was rejected by the kernel, e.g. missing privilege/permission).
+static inline int net_call(NetReq *out,unsigned op,unsigned ip){
+    NetReq r; r.op=op;r.ip=ip;r.result=0;r.value=0;r.text[0]=0;
+    if(call(NETREQ,(u32)&r)!=0)return -1;
+    for(int i=0;i<600;i++){
+        NetReq res; res.op=0;res.ip=0;res.result=-1;res.value=0;res.text[0]=0;
+        int s=(int)call(NETPOLL,(u32)&res);
+        if(s==1){if(out)*out=res;return res.result;}
+        if(s<0)return -1;
+        call(WAIT,0);
+    }
+    return -1;
+}
+static inline unsigned priv_query(void){return call(PRIVQUERY,0);}
+static inline int priv_set(unsigned pid,unsigned level){return (int)call(PRIVSET,(level<<16)|pid);}
 // Returns 0 when accepted, -1 for invalid input, -2 if the queue is full.
 static inline int msgbox(const char *title,const char *text,unsigned kind){
     MessageBox m={0};

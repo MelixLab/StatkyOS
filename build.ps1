@@ -10,7 +10,7 @@ function Invoke-Compiler($tool, [string[]]$options) {
     if ($LASTEXITCODE) { throw "$tool failed" }
 }
 New-Item -ItemType Directory build -Force | Out-Null
-if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools,kernel/core.c -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
 $flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
 function New-Binary($name,$sources,$link,[switch]$Kernel64) {
     $objs = foreach($src in $sources){
@@ -61,6 +61,7 @@ New-PE Viewer.exe user/viewer.c 0x4000000 app
 New-PE Terminal.exe user/terminal.c 0x4000000 app
 New-PE Bench.exe user/bench.c 0x4000000 app
 New-PE Package.exe user/package.c 0x4000000 app
+New-PE NetSvc.exe user/netsvc.c 0x4000000 app
 New-PE Hello.exe user/hello.c 0x4000000 app
 $atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $offset=4+2*[BitConverter]::ToInt32($atlas,0)
@@ -118,6 +119,7 @@ $mods=@(
     @("$PWD\build\system\Terminal.exe",'/System/Apps/Terminal.exe'),
     @("$PWD\build\system\Bench.exe",'/System/Apps/Bench.exe'),
     @("$PWD\build\system\Package.exe",'/System/Apps/Package.exe'),
+    @("$PWD\build\system\NetSvc.exe",'/System/Apps/NetSvc.exe'),
     @("$PWD\build\system\Hello.exe",'/System/Apps/Hello.exe')
 )
 # Icon library source files shipped with the system: C:\System\Icons

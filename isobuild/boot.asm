@@ -1,6 +1,8 @@
-; Statky 0.4 的 El Torito 无模拟引导代码（BIOS 加载前 2048 字节到 0x7C00）
-; 布局：引导代码在 0..511（含 0xAA55 签名），扩展数据/子程序在 512..2047；
-;       BOOT.IMG 偏移 2048 起为内核，偏移 0x80000 起为目录与模块，运行时整段载入高地址。
+; Statky OS 0.6 (x86-64) 的 El Torito 无模拟引导代码（BIOS 加载前 2048 字节到 0x7C00）
+; BOOT.IMG 布局：0..2047 引导代码；2048 起为 32 位入门内核（最多 128 个 2KB 块）；
+;               偏移 0x80000（块 256）起为磁盘 0 镜像 build/vol.img（带 MBR 分区表的 StatFS 系统卷）。
+; 引导流程：读内核到 0x10000；把磁盘镜像整段拷贝到 E820 选出的高地址（0x504 记录 2MB 对齐基址），
+;           在 0x500 写 ISO 魔数、0x508 写镜像扇区数；按新内核要求的 32 位保护模式状态跳入 0x10000。
 BITS 16
 ORG 0x7C00
 
@@ -31,10 +33,11 @@ real:
     mov byte [mode], 1
     call probe
     jnc .mode_ok
+    mov al, 'M'
     jmp fail
 .mode_ok:
 
-    ; 读取镜像块 1..129（内核位于 BOOT.IMG 偏移 2048）到 0x10000
+    ; 读取镜像块 1..128（内核位于 BOOT.IMG 偏移 2048）到 0x10000
     xor bp, bp
 .kloop:
     mov ax, 129
@@ -52,12 +55,21 @@ real:
     add eax, [img_lba]
     inc eax
     call cd_read
-    jc fail
+    jc .kfail
     add bp, cx
     jmp .kloop
+.kfail:
+    mov al, 'K'
+    jmp fail
 .kdone:
+    ; 磁盘镜像扇区数 = (总块数 - 256) * 4，写入 0x508 供内核使用
+    mov ax, [total_blocks]
+    sub ax, 256
+    movzx eax, ax
+    shl eax, 2
+    mov [0x508], eax
 
-    ; 读取镜像块 256..TOTAL_BLOCKS-1，先入低端缓冲区，再拷贝到选定的高地址内存
+    ; 读取镜像块 256..TOTAL_BLOCKS-1，先入低端缓冲区，再拷贝到 0x504 选定的高地址
     mov bp, 256
 .ploop:
     mov ax, [total_blocks]
@@ -72,12 +84,13 @@ real:
     movzx eax, bp
     add eax, [img_lba]
     call cd_read
-    jc fail
+    jc .pfail
     push cx
     mov esi, 0x60000
     movzx eax, bp
     shl eax, 11
-    add eax, [payload_bias]
+    sub eax, 0x80000
+    add eax, [0x504]
     mov edi, eax
     movzx ecx, cx
     shl ecx, 11
@@ -85,9 +98,12 @@ real:
     pop cx
     add bp, cx
     jmp .ploop
+.pfail:
+    mov al, 'P'
+    jmp fail
 .pdone:
 
-    ; 进入 32 位保护模式并跳入内核
+    ; 进入 32 位保护模式并跳入内核（与硬盘引导扇区留给内核的状态一致）
     cli
     lgdt [gdt_desc]
     mov eax, cr0
@@ -115,19 +131,27 @@ cd_read:
     mov ah, 0x42
     int 0x13
     pop ecx
+    jc .err
+    ret
+.err:
+    push ax
+    mov al, 'E'
+    call putc
+    pop ax
+    stc
     ret
 
-; 探测目录区是否以 "Canv" 开头
+; 探测载荷区是否以 StatFS 超级块魔数 "STAT" 开头（镜像偏移 0x80000）
 probe:
     mov eax, [img_lba]
-    add eax, 256
+    add eax, 512            ; 载荷起点(块 256) + vol.img 超级块偏移 0x80000(块 256)
     mov cx, 1
     mov bx, 0x5000
     call cd_read
     jc .no
     mov ax, 0x5000
     mov fs, ax
-    cmp dword [fs:0], 0x766E6143
+    cmp dword [fs:0], 0x54415453
     jne .no
     clc
     ret
@@ -177,7 +201,7 @@ fail:
     cli
     hlt
     jmp .h
-msg: db 13, 10, "ISO boot error", 0
+msg: db 13, 10, "ISO boot error ", 0
 
 BITS 32
 pm_kernel:
@@ -195,21 +219,28 @@ BITS 16
 times 510 - ($ - $$) db 0
 dw 0xAA55
 
+; al=字符，保留全部寄存器
+putc:
+    push ax
+    push dx
+    mov dx, 0x3F8
+    out dx, al
+    pop dx
+    pop ax
+    ret
+
 ; ---------------- 512..2047 扩展区 ----------------
 ; 采集 E820 到 0x600(数量) / 0x610(每项 24 字节)，选择载荷基址到 0x504
 e820_collect:
     mov dword [0x600], 0
     xor ebx, ebx
     mov di, 0x610
-    xor ax, ax
-    mov es, ax
 .eloop:
     xor ax, ax
     mov es, ax
     mov eax, 0xe820
     mov edx, 0x534d4150
     mov ecx, 24
-    mov dword [es:di+20], 1
     int 0x15
     jc .edone
     cmp eax, 0x534d4150
@@ -221,7 +252,7 @@ e820_collect:
     cmp di, 0x610+64*24
     jb .eloop
 .edone:
-    mov dword [0x504], 0x4000000
+    mov dword [0x504], 0x08000000
     mov si, 0x610
     mov bp, [0x600]
     test bp, bp
@@ -237,14 +268,14 @@ e820_collect:
     je .len_ok
     mov ecx, 0xffffffff
 .len_ok:
-    cmp ecx, 0x800000
+    cmp ecx, 0x2800000
     jb .next
     add eax, ecx
     jnc .noov
     mov eax, 0xffffffff
 .noov:
-    sub eax, 0x800000
-    and eax, 0xffc00000
+    sub eax, 0x1800000
+    and eax, 0xffe00000
     cmp eax, 0x4800000
     jbe .next
     cmp eax, [0x504]
@@ -255,16 +286,12 @@ e820_collect:
     dec bp
     jnz .sel
 .sel_done:
-    mov eax, [0x504]
-    sub eax, 0x80000
-    mov [payload_bias], eax
     ret
 
 align 4
 ; ---- 构建后由脚本写入的字段（魔数用于定位）----
 img_lba:      dd 0x51A7B3C9
 total_blocks: dw 0x7E57
-payload_bias: dd 0x3F80000
 
 align 4
 dap:

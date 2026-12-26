@@ -2,6 +2,7 @@
 // （Atlas.exe 的选择模式）挑选 .pkg，确认权限后安装，也可以卸载和改权限。
 // 画进 PKGSURF（本任务 slab 尾部），合成器零拷贝读取。
 #include "ui.h"
+#include "filedlg.h"
 static u32 *const surface=(void*)PKGSURF;
 static Stats st;
 static int listTop,hover,msgTone;
@@ -14,8 +15,6 @@ static int confirming,grant;
 static char pendingPath[64];
 static char pendName[28],pendVersion[16],pendId[28];
 static unsigned pendPerms;
-// 正在等待文件浏览对话框返回结果。
-static int picking;
 
 static int text_w(const char *s,int zh,int asc){
     int w=0;
@@ -126,9 +125,7 @@ static void paint(void){
     box(0,PACKH-72,PACKW,1,0,LINE);
     box(24,PACKH-58,150,42,11,BLUE);
     mid_label(24,PACKH-58,150,42,"安装 .pkg",WHITE,1);
-    if(picking)label(190,PACKH-46,"正在选择文件…",DIM,0);
-    else     if(picking)label(190,PACKH-46,"正在选择文件…",DIM,0);
-    else if(msg[0])label(190,PACKH-46,msg,msgTone?0xbb274b:0x0f7b32,0);
+    if(msg[0])label(190,PACKH-46,msg,msgTone?0xbb274b:0x0f7b32,0);
     else label(190,PACKH-46,".pkg 文件放在个人盘（D:）",DIM,0);
     if(confirming)paint_confirm();
 }
@@ -170,20 +167,17 @@ static void uninstall(int k){
     else if(q.result==-8)set_msg("该程序正在运行，请先关闭",1);
     else set_msg("卸载失败",1);
 }
-// 请求文件浏览对话框：由文件管理器（Atlas）作为服务弹出子窗口，本进程只
-// 负责发起请求并轮询结果，不自己实现一套浏览界面。
-static int picking;
+// 请求一个独立的文件浏览子窗口（自己进程内 create_window 开出），
+// 选完它自己关闭并把路径交回，不占用调用方主窗口。
 static void begin_pick(void){
-    if(filedlg_open(FILEDLG_PKG,1)!=0){set_msg("无法打开文件浏览",1);return;}
-    picking=1;clear_msg();
-}
-static void poll_pick(void){
-    if(!picking)return;
+    paint();
+    call(COMMIT,(u32)surface);
     char path[64];
-    int r=filedlg_wait(path,sizeof path);
-    if(r==0)return;
-    picking=0;
-    if(r!=1){set_msg("已取消选择",0);return;}
+    if(file_dialog(PICK_PKG,1,path,sizeof path)!=0){
+        set_msg("已取消选择",0);
+        call(QUERY,(u32)&st);
+        return;
+    }
     static PkgReq q;unsigned i;
     for(i=0;i<sizeof q;i++)((u8*)&q)[i]=0;
     int n=0;while(path[n] && n<63){q.pkgPath[n]=path[n];n++;}q.pkgPath[n]=0;
@@ -221,7 +215,6 @@ void app(void){
     refresh_list();
     for(;;){
         call(QUERY,(u32)&st);
-        poll_pick();
         unsigned e;
         while((e=call(EVENT,0))){
             if(!(e&CLICK))continue;

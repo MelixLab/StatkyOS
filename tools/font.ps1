@@ -1,7 +1,7 @@
 Add-Type -AssemblyName System.Drawing
 $chars=[Collections.Generic.SortedSet[int]]::new()
 32..126 | ForEach-Object { [void]$chars.Add($_) }
-Get-ChildItem user,kernel/core.c -Include '*.c','*.h' -Recurse | ForEach-Object {
+Get-ChildItem user -Include '*.c','*.h' -Recurse | ForEach-Object {
     foreach($c in ([IO.File]::ReadAllText($_.FullName)).ToCharArray()) {
         if([int]$c -ge 128){[void]$chars.Add([int]$c)}
     }
