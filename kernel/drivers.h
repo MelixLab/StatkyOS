@@ -32,6 +32,10 @@ void panic(const char *) __attribute__((noreturn));
 void devices_init(void);
 void irq(unsigned);
 void read_rtc(Clock *c);
+u32 load_volume(unsigned,const char *,u32,u32,u32,u64 *);
+void drop_temp(unsigned);
+int temp_io(unsigned,unsigned,FsReq *);
+int fs_image_path(unsigned,u32,char *,char *);
 u32 load_pe(const char *,u32,u32,u32,u64 *);
 void fs_init(void);
 int ata_identify(int,DiskInfo *);
@@ -45,8 +49,39 @@ int fs_create(int,u32,const char *,u8);
 int fs_delete(int,u32);
 int fs_rename(int,u32,const char *);
 int fs_move(int,u32,u32,const char *);
-int fs_read_image(int,const char *,void **);
 int fs_read_at(int,u32,u32,u8 *,u32);
 u32 fs_dir_bytes(int,const char *);
+int fs_parent(int,u32,u32 *);
+int fs_in_subtree(int,u32,u32);
+int fs_lookup_child(int,u32,const char *,u32 *);
+int fs_delete_tree(int,const char *);
+// Package store (kernel/pkg.c). Slot is the fixed task slot of a package
+// (12..14); returns the package index or -1.
+int pkg_count(void);
+int pkg_scan(void);
+int pkg_has(const char *id);
+const char *pkg_id(int);
+const char *pkg_main(int);
+int pkg_slot_index(unsigned slot);
+int pkg_load(int idx);                 // 1 when /Apps/<id> exists on disk
+unsigned pkg_perms(int idx);           // approved permissions
+int pkg_path_allowed(int pid,int vol,int inode);
+int pkg_list_allowed(int pid,int vol,u32 parent);
+int pkg_install(const char *path,unsigned grant,int *outIdx);
+int pkg_uninstall(int idx);
+int pkg_set_perms(int idx,unsigned grant);
+int pkg_list(int idx,PkgReq *out);
+int pkg_read(int idx,const char *name,char *buf,int max);
+int pkg_manifest(int idx,char *buf,int max);
+// Inspect a .pkg file on disk without installing (fills id/name/version/main/perms).
+int pkg_inspect(const char *path,PkgReq *out);
 
 void fatal(const char*, unsigned,unsigned,unsigned,unsigned,unsigned) __attribute__((noreturn));
+
+extern unsigned gpu_mmio,gpu_ready,gpu_frames,gpu_triangles;
+void gpu_init(void);
+int gpu_draw(const Scene3D *scene,u32 *out);
+
+extern char gpu_model[65];
+void hw_init(Stats *s);
+void hw_poll(Stats *s);

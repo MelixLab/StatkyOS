@@ -3,12 +3,13 @@
 // system border (or honours STYLE_BORDERLESS), the dock, flyouts and pointer.
 // The desktop shell only paints the wallpaper and taskbar into BACK.
 #include "ui.h"
+#include "recovery.h"
 typedef struct { int x,y,w,h,visible; unsigned seen; } Window;
 typedef struct { char text[64]; } Notif;
-static Window win[11];
+static Window win[PKG_SLOTS];
 static int rclick;
 static Stats st;
-static unsigned recovered,notice;
+static int askReady;
 static int focus,theme,drag,dx,dy,hover,refresh;
 static int sw=WIDTH,sh=HEIGHT;
 static u32 *const canvas=(void*)CANVAS;
@@ -27,27 +28,27 @@ static void dam_add(int x0,int y0,int x1,int y1){
     if(!damOn){damOn=1;damX0=x0;damY0=y0;damX1=x1;damY1=y1;}
     else{if(x0<damX0)damX0=x0;if(y0<damY0)damY0=y0;if(x1>damX1)damX1=x1;if(y1>damY1)damY1=y1;}
 }
-static const int order0[]={1,2,3,5,6,7,10};
-static int order[7]={1,2,3,5,6,7,10};
-static const char *titles[]={"桌面","活动监视器","便笺","文件管理器","切换壁纸","设置","工具","文件查看器","桌面","测试","终端"};
-static int dock[]={3,1,2,5,6,10,4};
-static int lift[7];
+// Z-order over every slot that has a window: the seven system applications,
+// the package manager (slot 11) and the installed packages (slots 12..13).
+#define ORDER_N (TASK_SLOTS-4)
+static int order[ORDER_N];
+static AppList apps;
+static unsigned shown[TASK_SLOTS];
+static const char *titles[]={"桌面","活动监视器","便笺","文件管理器","切换壁纸","设置","工具","文件查看器","桌面","测试","终端","包管理中心"};
+static int dock[TASK_SLOTS]={3,1,2,5,6,10,11,4};
+static int lift[TASK_SLOTS],dockCount=8;
 enum { ANIM_NONE=0, ANIM_OPEN, ANIM_MIN, ANIM_CLOSE };
 static const unsigned animDur[]={0,22,20,16};
-static unsigned animKind[11],anim[11];
-static u32 frame[TW*(TH+46)];
+static unsigned animKind[PKG_SLOTS],anim[PKG_SLOTS];
+static u32 frame[TW*(APP_MAX_H+46)];
 // Which window currently owns the shared frame buffer and its content hash.
 static int frameOwner=-1;
-static unsigned frameSig[11];
+static unsigned frameSig[PKG_SLOTS];
 static Notif notifs[4];
 static int notifCount;
 static int panel,powerMenu,locked,viewer,viewerSlot,askFor,startOpen,startHov=-1,startClose,startPw;
-// System error dialog for a module image the kernel could not load.
-static int errOpen,errPid,errCode;
-static unsigned errSeq;
-static char errPath[72];
-// Dialog position while it is open (top-left, screen pixels) and title-bar drag state.
-static int errX,errY,errDrag,errGx,errGy;
+static MessageEvent message;
+static int msgOpen,dialogX,dialogY,dialogDrag,grabX,grabY;
 static unsigned startAt;
 static char startQuery[20];
 static int shotNewest=-1,shotCount,shotW[2],shotH[2];
@@ -56,7 +57,21 @@ static unsigned lastClk;
 static int clkOk;
 static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
 static const char *wdname[]={"日","一","二","三","四","五","六"};
-static int app_icon(int i){return i==7?5:i==6?9:i==5?8:i;}
+static int app_icon(int i){if(i==7)return 5;if(i==6)return 9;if(i==5)return 8;if(i==11)return 8;if(i>=APP_FIRST)return apps.slot[i].window.icon;if(i>=PKG_SLOT0)return 5;return i;}
+static char pkgTitle[PKG_MAX][30];
+static const char *title_of(int i){
+    if(i>=APP_FIRST)return apps.slot[i].window.title[0]?apps.slot[i].window.title:apps.slot[i].name;
+    if(i>=PKG_SLOT0){
+        int k=i-PKG_SLOT0;
+        return pkgTitle[k][0]?pkgTitle[k]:"程序";
+    }
+    return titles[i];
+}
+static int pkg_slot(int i){return i>=PKG_SLOT0 && i<PKG_SLOT0+PKG_MAX;}
+static void post_event(int i,unsigned event){
+    PostedEvent e={i,st.proc[i].instance,event};
+    call(POST_EVENT,(u32)&e);
+}
 static void open_window(int);
 // Canvas blits honour the dirty-rectangle clip; other targets copy as-is.
 static void blit(u32 *to,const u32 *from,unsigned n){
@@ -137,21 +152,22 @@ static void date_text(char *out){
     n=appnum(out,n,d);n=sapp(out,n," 日 星期");
     sapp(out,n,wdname[weekday_of(y,m,d)]);
 }
+static int dock_step(void){return clamp((sw-212)/(dockCount+1),18,50);}
 static void dock_metrics(int *bx,int *by,int *bw){
-    *bw=8*50;
+    *bw=(dockCount+1)*dock_step();
     *bx=(sw-*bw)/2;
     *by=sh-52;
 }
 // Dock slots: Start button followed by seven applications.
 static int dock_slot_x(int slot){
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    return bx+1+slot*50;
+    return bx+slot*dock_step()+dock_step()/2-24;
 }
 static int dock_icon_x(int i){return dock_slot_x(i+1);}
 static int dock_start_x(void){return dock_slot_x(0);}
 static void dock_center(int id,int *cx,int *cy){
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    for(int i=0;i<7;i++)if(dock[i]==id){*cx=dock_icon_x(i)+24;*cy=by+26;return;}
+    for(int i=0;i<dockCount;i++)if(dock[i]==id){*cx=dock_icon_x(i)+24;*cy=by+26;return;}
     *cx=sw/2;*cy=sh-48;
 }
 // Windows 11 style bottom-right tray: network line icon, then the clock. The
@@ -407,7 +423,8 @@ static void draw_window(int i,Window *cover){
     if(frameOwner!=i || frameSig[i]!=fsig){
         frameOwner=i;frameSig[i]=fsig;
         target(frame,w,h);
-        const u32 *src=i==5?(const void*)SETBUF:i==6?(const void*)TOOLSBUF:i==7?(const void*)VIEWBUF:i==10?(const void*)TERMBUF:(const void*)(TM+(i-1)*SIZE);
+        const u32 *src=i==5?(const void*)SETBUF:i==6?(const void*)TOOLSBUF:i==7?(const void*)VIEWBUF:i==10?(const void*)TERMBUF:
+            i==11?(const void*)PACKBUF:i>=APP_FIRST?(const void*)APPBUF(i):i==PKG_SLOT0?(const void*)PKGBUF0:pkg_slot(i)?(const void*)PKGBUF1:(const void*)(TM+(i-1)*SIZE);
         if(i==10){
             // Terminal draws its own tab strip and its own controls: the whole
             // surface is the window, no system title bar on top.
@@ -418,7 +435,7 @@ static void draw_window(int i,Window *cover){
         else mica_frame(p,i,light,fused);
         u32 ink=INK;
         icon(16,11,app_icon(i),24);
-        label(49,11,titles[i],ink,1);
+        label(49,11,title_of(i),ink,1);
         if(!kind && light && control){
             int close=control==2;
             box(w-(close?46:88),7,34,32,9,close?0xffe4e8:0xe4e9f1);
@@ -535,52 +552,49 @@ static void anim_rect(int i,unsigned tt,int *x0,int *y0,int *x1,int *y1){
 }
 static int dock_hover(int x,int y){
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    if(!hit(x,y,bx+50,by,350,52))return -1;
-    return (x-bx)/50-1;
+    if(!hit(x,y,bx+dock_step(),by,dockCount*dock_step(),52))return -1;
+    return (x-bx)/dock_step()-1;
 }
 static int start_hover(int x,int y){
     int sx=dock_start_x();
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    return hit(x,y,sx,by+4,48,44);
+    return hit(x,y,sx+24-dock_step()/2,by+4,dock_step(),44);
 }
 static void render_desktop(void){
     target(canvas,sw,sh);
     blit(canvas,back,sw*sh);
     render_status();
     Window *cover=0;
-    for(int k=6;k>=0;k--){
+    for(int k=ORDER_N-1;k>=0;k--){
         int id=order[k];
         if(win[id].visible && !animKind[id]){cover=win+id;break;}
     }
-    for(int i=0;i<7;i++)draw_window(order[i],win+order[i]==cover?0:cover);
+    for(int i=0;i<ORDER_N;i++)draw_window(order[i],win+order[i]==cover?0:cover);
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    for(int i=0;i<7;i++){
+    int size=clamp(dock_step()-4,14,36),tile=size+4;
+    for(int i=0;i<dockCount;i++){
         int x=dock_icon_x(i),id=dock[i];
         int running=id!=4 && win[id].visible;
-        if(hover==i || (running && focus==id))box(x+2,by+5,44,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
-        icon(x+6,by+8,id==6?9:id==5?8:id,36);
+        if(hover==i || (running && focus==id))box(x+24-tile/2,by+5,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
+                 icon(x+24-size/2,by+26-size/2,app_icon(id),size);
         if(running){
             int w=focus==id?16:6;
             box(x+24-w/2,by+44,w,3,1,focus==id?BLUE:0x838c96);
         }
     }
     int sx=dock_start_x();
-    if(startOpen || start_hover(mx,my))box(sx+2,by+5,44,42,5,WHITE);
-    icon(sx+6,by+8,0,36);
+    if(startOpen || start_hover(mx,my))box(sx+24-tile/2,by+5,tile,42,5,WHITE);
+    icon(sx+24-size/2,by+26-size/2,0,size);
     if(hover>=0 && lift[hover]>=6){
         int x=dock_icon_x(hover),id=dock[hover];
-        int w=id==2?54:id==4?84:id==5?66:id==6?54:id==10?42:98;
+        int w=id>=PKG_SLOT0?text_w(title_of(id),14,8)+26:id==2?54:id==4?84:id==5?66:id==6?54:id==10?42:98;
         int tx=x+24-w/2;
         if(tx<6)tx=6;
         if(tx+w>sw-6)tx=sw-6-w;
         box(tx,by-44,w,33,11,0x17233b);
-        label(tx+13,by-39,titles[id],WHITE,0);
+        label(tx+13,by-39,title_of(id),WHITE,0);
     }
-    if(notice && st.uptime<notice){
-        box(sw-320,55,298,48,12,0xe9f6ff);
-        label(sw-302,68,"Beacon 已重新启动",INK,0);
-        label(sw-158,68,titles[st.lastRecovery],BLUE,0);
-    }
+
 }
 // Control centre flyout. Drawn into `frame` first, then composited onto the
 // canvas with a slide-up + fade animation as it opens and closes.
@@ -734,127 +748,40 @@ static void render_viewer(void){
     label(40,57,cnt,WHITE,0);
 }
 static void render_ask(void){
-    for(int i=0;i<sw*sh;i++)canvas[i]=mix(canvas[i],0x0f173b,120);
-    int w=468,h=232;
-    int x=(sw-w)/2,y=(sh-h)/2;
-    box(x-2,y-2,w+4,h+4,26,0xdfe6f2);
-    box(x,y,w,h,24,WHITE);
-    // Warning icon: circle with a centred exclamation mark.
-    int cx=x+30,cy=y+30;
-    box(cx,cy,40,40,20,0xfde8ec);
-    box(cx+18,cy+10,4,11,2,0xc32943);
-    box(cx+18,cy+25,4,4,2,0xc32943);
-    char t[64];int n=sapp(t,0,titles[askFor]);sapp(t,n," 未响应");
-    label(x+84,y+37,t,INK,2);
-    label(x+30,y+98,"该应用没有响应。你可以立即重新启动它，",DIM,0);
-    label(x+30,y+122,"或者关闭程序。",DIM,0);
-    int bw=132,bh=44,by=y+h-68;
-    int bx2=x+w-30-bw,bx1=bx2-bw-12;
-    box(bx1,by,bw,bh,12,0xeef2fa);
-    int tw=text_w("关闭程序",16,8);
-    label(bx1+(bw-tw)/2,by+12,"关闭程序",INK,1);
-    box(bx2,by,bw,bh,12,BLUE);
-    tw=text_w("重新启动",16,8);
-    label(bx2+(bw-tw)/2,by+12,"重新启动",WHITE,1);
+    static const char *names[PKG_SLOTS]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe",
+        "Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe","",
+        "Terminal.exe","Package.exe"};
+    const char *name=names[askFor]?names[askFor]:title_of(askFor);
+    recovery_box(dialogX,dialogY,name,!!(st.failed&(1u<<askFor)),1);
 }
-#define ERR_W 600
-#define ERR_H 236
-static void err_place(void){
-    errX=(sw-ERR_W)/2;errY=(sh-ERR_H)/2;
+static void place_dialog(void){
+    dialogX=(sw-REC_W)/2;dialogY=(sh-REC_H)/2;
+    askReady=dialogDrag=drag=viewer=0;dam_clear();refresh=1;
 }
-static void render_errdlg(void){
-    int x=errX,y=errY;
-    // Windows-style modal dialog: soft border, title bar, body, button bar.
-    box(x-1,y-1,ERR_W+2,ERR_H+2,9,0xb9c3d2);
-    box(x,y,ERR_W,ERR_H,8,WHITE);
-    box(x,y,ERR_W,46,8,0xf3f6fb);
-    box(x,y+30,ERR_W,16,0,0xf3f6fb);
-    box(x,y+46,ERR_W,1,0,0xe2e6ec);
-    {
-        // Path as the title, clipped so it never runs under the close box.
-        char t[64];int n=0;
-        int lim=58;
-        while(errPath[n] && n<lim){t[n]=errPath[n];n++;}
-        if(errPath[n]){
-            if(n>3)n-=3;
-            t[n++]='.';t[n++]='.';t[n++]='.';
-        }
-        t[n]=0;
-        label(x+18,y+14,t,INK,0);
+static void render_message(void){
+    MessageBox *m=&message.box;
+    char title[128];int n=0;
+    if(message.owner>=PKG_SLOT0 && message.owner<TASK_SLOTS){
+        n=sapp(title,0,title_of(message.owner));n=sapp(title,n," - ");
     }
-    // Close button: a cross drawn like the window chrome close glyph.
-    if(hit(mx,my,x+ERR_W-42,y+6,36,34))box(x+ERR_W-42,y+6,36,34,6,0xe3e9f1);
-    for(int j=-5;j<=5;j++){
-        dot(x+ERR_W-29+j,y+23+j,INK);dot(x+ERR_W-29+j,y+23-j,INK);
-    }
-    // Error badge: red circle with a white cross.
-    int bx=x+36,by=y+78;
-    box(bx,by,44,44,22,0xd93025);
-    for(int k=-2;k<=2;k++){
-        line(bx+13+k,by+13,bx+31+k,by+31,WHITE);
-        line(bx+31+k,by+13,bx+13+k,by+31,WHITE);
-    }
-    // Message text, wrapped to the dialog width.
-    char m[200];int mn=0;
-    for(int i=0;errPath[i] && mn<120;i++)m[mn++]=errPath[i];
-    // 1 = the file is gone, 2 = the image is not a valid Win32 module.
-    mn=sapp(m,mn,errCode==1?" 找不到该项目。它可能已被移动、重命名或删除。":" 不是有效的 Win32 应用程序。");
-    m[mn]=0;
-    int tx=bx+62,ty=by+12,maxw=ERR_W-(tx-x)-26;
-    int i=0;
-    while(m[i] && ty<y+ERR_H-78){
-        int k=0;
-        while(m[i+k]){
-            u8 c=(u8)m[i+k];
-            int step=c>=0xf0?4:c>=0xe0?3:c>=0xc0?2:1;
-            if(k+(c>=0x80?14:8)>maxw)break;
-            k+=step;
-        }
-        if(k<=0)k=1;
-        char ln[160];int p=0;
-        for(int j=0;j<k && p<157;j++)ln[p++]=m[i+j];
-        ln[p]=0;
-        label(tx,ty,ln,INK,0);
-        i+=k;ty+=28;
-    }
-    // Button bar with a single focused OK button.
-    box(x+1,y+ERR_H-64,ERR_W-2,1,0,0xe5e8ee);
-    int bw=92,bh=36,ox=x+ERR_W-24-bw,oy=y+ERR_H-54;
-    box(ox,oy,bw,bh,6,0x0067c0);
-    box(ox+1,oy+1,bw-2,bh-2,5,WHITE);
-    int tw=text_w("确定",16,8);
-    label(ox+(bw-tw)/2,oy+9,"确定",INK,1);
+    sapp(title,n,m->title[0]?m->title:(m->kind==MSG_ERROR?"错误":"消息"));
+    system_dialog(dialogX,dialogY,title,m->text,0,m->kind,DIALOG_SINGLE);
 }
-static void err_close(void){
-    if(!errOpen)return;
-    call(LOADERACK,errSeq);
-    errOpen=0;refresh=1;
-}
-static void err_click(int x,int y){
-    if(hit(x,y,errX+ERR_W-24-92,errY+ERR_H-54,92,36)){err_close();return;}
-    if(hit(x,y,errX+ERR_W-42,errY+6,36,34)){err_close();return;}
-    // Press on the title bar starts a drag; move/release handled in the modal loop.
-    if(hit(x,y,errX,errY,ERR_W-44,46)){
-        errDrag=1;errGx=x-errX;errGy=y-errY;
-    }
-}
-static void ask_click(int x,int y){
-    int w=468,h=232,bw=132,bh=44;
-    int cx=(sw-w)/2,cy=(sh-h)/2,by=cy+h-68;
-    int bx2=cx+w-30-bw,bx1=bx2-bw-12;
-    int choice=-1;
-    if(hit(x,y,bx1,by,bw,bh))choice=0;
-    else if(hit(x,y,bx2,by,bw,bh))choice=1;
-    if(choice<0)return;
-    int pid=askFor;askFor=0;
+static void resolve_ask(int choice){
+    int pid=askFor;
+    if(!pid || choice==REC_NONE)return;
+    askFor=askReady=0;
     call(DECIDE,(choice<<8)|pid);
     call(QUERY,(u32)&st);
     refresh=1;
 }
 // Start menu: search, pinned apps and a power button with a submenu.
-static const int startApps[]={1,2,3,5,6,7,10};
-static const char *startKeys[]={"pulse","memo","atlas","settings","tools","viewer","terminal"};
-#define START_N 7
+// Installed packages join the pinned list automatically: the kernel reports
+// their slot and name in Stats.
+static const int startApps[]={1,2,3,5,6,7,10,11};
+static const char *startKeys[]={"pulse","memo","atlas","settings","tools","viewer","terminal","package"};
+#define PIN_N 8
+#define START_N (PIN_N+PKG_MAX)
 #define SM_W 440
 #define SM_H 536
 static int slower(int c){return c>='A'&&c<='Z'?c+32:c;}
@@ -867,9 +794,22 @@ static int start_match(const char *q,int k){
     }
     return 0;
 }
+// A package matches the search on its installed name (ASCII run match).
+static int pkg_match(const char *q,int k){
+    if(!q[0])return 1;
+    const char *s=pkgTitle[k];
+    for(;*s;s++){
+        int i=0;
+        while(q[i] && slower(s[i])==slower(q[i]) && s[i])i++;
+        if(!q[i])return 1;
+    }
+    return 0;
+}
 static int start_filter(int *out){
     int n=0;
-    for(int k=0;k<START_N;k++)if(start_match(startQuery,k))out[n++]=startApps[k];
+    for(int k=0;k<PIN_N;k++)if(start_match(startQuery,k))out[n++]=startApps[k];
+    for(int k=0;k<(int)st.pkgCount && k<PKG_MAX;k++)
+        if(pkg_match(startQuery,k))out[n++]=(int)st.pkgSlot[k];
     return n;
 }
 static void start_metrics(int *x,int *y,int *w,int *h){
@@ -919,8 +859,8 @@ static void draw_start_menu(int w,int h){
         int lx=20+(k%3)*cw,ly=108+(k/3)*100;
         if(k==startHov)box(lx+4,ly,cw-8,88,14,0xe6efff);
         icon(lx+cw/2-24,ly+8,app_icon(ids[k]),48);
-        int tw=text_w(titles[ids[k]],14,8);
-        label(lx+(cw-tw)/2,ly+62,titles[ids[k]],k==startHov?BLUE:INK,0);
+        int tw=text_w(title_of(ids[k]),14,8);
+        label(lx+(cw-tw)/2,ly+62,title_of(ids[k]),k==startHov?BLUE:INK,0);
     }
     box(20,h-52,w-40,1,0,LINE);
     label(24,h-36,"Statky OS",DIM,0);
@@ -1031,17 +971,18 @@ static void render(void){
     if(topmenu)render_menu();
     if(netmenu)render_netmenu();
     if(askFor)render_ask();
-    if(errOpen)render_errdlg();
+    else if(msgOpen)render_message();
     if(damOn)set_clip(canvas,0,0,0,0,0);
 }
 static void finish_focus(int except){
     focus=0;
-    for(int k=6;k>=0;k--){
+    for(int k=ORDER_N-1;k>=0;k--){
         int id=order[k];
         if(id!=except && win[id].visible){focus=id;break;}
     }
 }
 static void open_window(int i){
+    if(st.ask&(1u<<i))return;
     if(!st.proc[i].alive){
         if(call(CONTROL,ACTION(i,START)))return;
         call(QUERY,(u32)&st);
@@ -1050,9 +991,34 @@ static void open_window(int i){
         animKind[i]=ANIM_OPEN;anim[i]=st.uptime;win[i].visible=1;
     }
     int n=0;
-    for(int k=0;k<7;k++)if(order[k]!=i)order[n++]=order[k];
-    order[6]=i;
+    for(int k=0;k<ORDER_N;k++)if(order[k]!=i)order[n++]=order[k];
+    order[ORDER_N-1]=i;
     focus=i;refresh=1;
+}
+// A first frame publishes a window. Minimized windows stay in the dock.
+static void sync_apps(void){
+    call(APPINFO,(u32)&apps);
+    int count=8;
+    for(int i=PKG_SLOT0;i<TASK_SLOTS;i++){
+        Process *p=&st.proc[i];
+        if(!p->alive || !p->updates)continue;
+        if(i>=APP_FIRST){
+            AppInfo *a=&apps.slot[i];
+            if(a->instance!=p->instance)continue;
+            if(shown[i]!=p->instance){
+                shown[i]=p->instance;
+                Window *w=win+i;
+                w->w=a->window.w;w->h=a->window.h;
+                w->x=clamp((sw-win_w(w))/2+20*((i-APP_FIRST)%6),0,sw-win_w(w));
+                w->y=clamp((sh-54-win_h(w))/2+20*((i-APP_FIRST)%6),0,sh-54-win_h(w));
+                w->visible=0;frameOwner=-1;
+                open_window(i);
+            }
+        }
+        if(dock[count]!=i)refresh=1;
+        dock[count++]=i;
+    }
+    if(count!=dockCount){dockCount=count;hover=-1;refresh=1;}
 }
 static void minimize_window(int i){
     Window *p=win+i;
@@ -1064,6 +1030,9 @@ static void minimize_window(int i){
 static void close_window(int i){
     Window *p=win+i;
     if(!p->visible && animKind[i]==ANIM_NONE)return;
+    // Closing a package window stops its process; the store decides whether
+    // to keep it installed. System apps keep running (minimised) as before.
+    if(i>=PKG_SLOT0 && st.proc[i].alive)call(CONTROL,ACTION(i,STOP)|(st.proc[i].instance<<16));
     animKind[i]=ANIM_CLOSE;anim[i]=st.uptime;p->visible=0;
     if(drag==i)drag=0;
     finish_focus(i);refresh=1;
@@ -1076,7 +1045,7 @@ static void click(void){
         else open_window(id);
         return;
     }
-    for(int n=6;n>=0;n--){
+    for(int n=ORDER_N-1;n>=0;n--){
         int i=order[n];
         Window *p=win+i;
         int x=mx-p->x,y=my-p->y;
@@ -1093,7 +1062,7 @@ static void click(void){
             if(x>=p->w-50)close_window(i);
             else if(x>=p->w-92)minimize_window(i);
             else{drag=i;dx=mx-p->x;dy=my-p->y;}
-        }else if(i!=2)call(POST,(rclick?RIGHT:0)|CLICK|(i<<28)|x|((y-ch)<<12));
+        }else if(i!=2 && !(st.dlgOwner && (unsigned)i==st.dlgOwner))post_event(i,(rclick?RIGHT:0)|CLICK|x|((y-ch)<<12));
         return;
     }
 }
@@ -1104,7 +1073,7 @@ static int remap_axis(int pos,int before,int after){
 }
 static void layout_windows(int oldW,int oldH,int oldScale){
     windowScale=scale_for(sw,sh);
-    for(int i=1;i<=10;i++){
+    for(int i=1;i<PKG_SLOTS;i++){
         if(i==4 || i==8 || i==9)continue;
         Window *p=win+i;
         int prevW=(p->w*oldScale+512)/1024;
@@ -1115,8 +1084,9 @@ static void layout_windows(int oldW,int oldH,int oldScale){
     drag=0;
 }
 static int next_focus(int f){
-    static const int cyc[]={3,2,1,5,6,10};
-    for(int i=0;i<6;i++)if(cyc[i]==f)return cyc[(i+1)%6];
+    int cyc[TASK_SLOTS]={3,2,1,5,6,10,11},n=7;
+    for(int i=8;i<dockCount;i++)cyc[n++]=dock[i];
+    for(int i=0;i<n;i++)if(cyc[i]==f)return cyc[(i+1)%n];
     return 3;
 }
 static int mode_index(void){
@@ -1198,15 +1168,15 @@ static void viewer_action(int x,int y){
 }
 static unsigned wm_hash(void){
     unsigned h=(unsigned)focus*2654435761u+(unsigned)theme*40503u;
-    for(int i=1;i<11;i++){if(i==4||i==8||i==9)continue;h=h*31+(unsigned)win[i].x;h=h*31+(unsigned)win[i].y;h=h*31+(unsigned)win[i].visible;}
+    for(int i=1;i<PKG_SLOTS;i++){if(i==4||i==8||i==9)continue;h=h*31+(unsigned)win[i].x;h=h*31+(unsigned)win[i].y;h=h*31+(unsigned)win[i].visible;}
     return h;
 }
 static void save_wm(void){
     unsigned h=wm_hash();
     if(h==wmSeen)return;
     wmSeen=h;
-    for(int i=0;i<11;i++){wm.x[i]=0;wm.y[i]=0;wm.visible[i]=0;}
-    for(int i=1;i<11;i++){if(i==4||i==8||i==9)continue;wm.x[i]=(unsigned)win[i].x;wm.y[i]=(unsigned)win[i].y;wm.visible[i]=(unsigned)win[i].visible;}
+    for(int i=0;i<PKG_SLOTS;i++){wm.x[i]=0;wm.y[i]=0;wm.visible[i]=0;}
+    for(int i=1;i<PKG_SLOTS;i++){if(i==4||i==8||i==9)continue;wm.x[i]=(unsigned)win[i].x;wm.y[i]=(unsigned)win[i].y;wm.visible[i]=(unsigned)win[i].visible;}
     wm.focus=(unsigned)focus;wm.theme=(unsigned)theme;wm.init=1;
     call(WINMOVE,(u32)&wm);
 }
@@ -1221,26 +1191,41 @@ void app(void){
     win[6]=(Window){(WIDTH-CW)/2,(HEIGHT-CH)/2,CW,CH,0,0};
     win[7]=(Window){(WIDTH-VW)/2,(HEIGHT-VH)/2,VW,VH,0,0};
     win[10]=(Window){(WIDTH-TW)/2,(HEIGHT-TH)/2-14,TW,TH,0,0};
-    for(int i=0;i<7;i++)order[i]=order0[i];
+    win[PACK_SLOT]=(Window){(WIDTH-PACKW)/2,60,PACKW,PACKH,0,0};
+
+    for(int k=0;k<PKG_MAX;k++)
+        win[PKG_SLOT0+k]=(Window){70+k*46,70+k*40,PKGW,PKGH,0,0};
+    for(int i=1,n=0;i<TASK_SLOTS;i++)if(i!=4 && i!=8 && i!=9)order[n++]=i;
     focus=3;hover=-1;
     if(st.wm.init){
         // Restored after the system restarted this render process.
         theme=st.wm.theme&1;
-        for(int i=1;i<11;i++){if(i==4||i==8||i==9)continue;win[i].x=(int)st.wm.x[i];win[i].y=(int)st.wm.y[i];win[i].visible=(int)st.wm.visible[i];}
-        if((st.wm.focus>=1 && st.wm.focus<=7) || st.wm.focus==10)focus=(int)st.wm.focus;
-        for(int i=0;i<7;i++)if(order[i]==focus){for(int k=i;k<6;k++)order[k]=order[k+1];order[6]=focus;}
+        for(int i=1;i<PKG_SLOTS;i++){if(i==4||i==8||i==9)continue;win[i].x=(int)st.wm.x[i];win[i].y=(int)st.wm.y[i];win[i].visible=(int)st.wm.visible[i];}
+        if((st.wm.focus>=1 && st.wm.focus<=7) || st.wm.focus==10 || st.wm.focus==11 || (st.wm.focus>=PKG_SLOT0 && st.wm.focus<TASK_SLOTS))focus=(int)st.wm.focus;
+        for(int i=0;i<ORDER_N;i++)if(order[i]==focus){for(int k=i;k<ORDER_N-1;k++)order[k]=order[k+1];order[ORDER_N-1]=focus;}
     }else{
         animKind[3]=ANIM_OPEN;anim[3]=st.uptime;
     }
     if(st.wm.init)layout_windows(sw,sh,scale_for(sw,sh));
     else layout_windows(WIDTH,HEIGHT,1024);
     wmSeen=0;save_wm();
-    unsigned old=0,sec=~0u,desktopSeen=~0u;
+            unsigned old=0,sec=~0u,desktopSeen=~0u,pkgSeen=~0u;
     refresh=1;
     for(;;){
         call(QUERY,(u32)&st);
+        sync_apps();
         save_wm();
         if(desktopSeen!=st.proc[8].updates){desktopSeen=st.proc[8].updates;refresh=1;}
+        if(pkgSeen!=st.pkgGen){
+            // The store changed: refresh the installed package names used by
+            // the start menu and the package window titles.
+            pkgSeen=st.pkgGen;
+            for(int k=0;k<PKG_MAX;k++){
+                for(int c=0;c<30;c++)pkgTitle[k][c]=0;
+                if((unsigned)k<st.pkgCount)for(int c=0;c<28;c++)pkgTitle[k][c]=st.pkgName[k][c];
+            }
+            refresh=1;
+        }
         if(st.uptime-lastClk>=100 || !clkOk){
             if(!call(CLOCK,(u32)&clk))clkOk=1;
             lastClk=st.uptime;
@@ -1251,42 +1236,38 @@ void app(void){
             sw=st.screenW;sh=st.screenH;
             target(canvas,sw,sh);
             layout_windows(oldW,oldH,windowScale);
+            if(askFor || msgOpen)place_dialog();
             refresh=1;
         }
-        if(st.recoveries!=recovered){
-            recovered=st.recoveries;notice=st.uptime+400;
-            char nb[64];int n=sapp(nb,0,"Beacon 已重新启动 ");
-            sapp(nb,n,titles[st.lastRecovery]);
-            push_notif(nb);
-            refresh=1;
-        }
-        if(notice && st.uptime>=notice){notice=0;refresh=1;}
-        for(int i=1;i<=10;i++){
+        for(int i=1;i<PKG_SLOTS;i++){
             if(i==4 || i==8 || i==9)continue;
             if(animKind[i]){
                 if(st.uptime-anim[i]>=animDur[animKind[i]])animKind[i]=ANIM_NONE;
                 refresh=1;
             }
-            if(!st.proc[i].alive && (win[i].visible || animKind[i]==ANIM_OPEN)){
+            if(!st.proc[i].alive && !(st.ask&(1u<<i)) && (win[i].visible || animKind[i]==ANIM_OPEN)){
                 close_window(i);
             }
         }
-        if(st.loadErrSeq && st.loadErrSeq!=errSeq && st.loadErrPid){
-            errSeq=st.loadErrSeq;errPid=(int)st.loadErrPid;errOpen=1;errDrag=0;err_place();
-            errCode=(int)st.loadErrCode;
-            int n=0;while(st.loadErrPath[n] && n<70){errPath[n]=st.loadErrPath[n];n++;}errPath[n]=0;
-            refresh=1;
-        }
         unsigned ask=st.ask & ~1u & ~(1u<<4);
         if(askFor && !(ask&(1u<<askFor))){askFor=0;refresh=1;}
-        if(!askFor)for(int i=1;i<=10;i++){
-            if(i!=4 && i!=8 && i!=9 && (ask&(1u<<i))){askFor=i;refresh=1;break;}
+        if(!askFor && !msgOpen)for(int i=1;i<PKG_SLOTS;i++){
+            if(i!=4 && i!=9 && (ask&(1u<<i))){
+                askFor=i;place_dialog();break;
+            }
         }
-        unsigned req=call(REQUEST,0);
-        if(req && (req<=7 || req==10) && req!=4)open_window(req);
-        for(int i=1;i<=10;i++){
+        if(!askFor && !msgOpen && call(MSGNEXT,(u32)&message)==1){
+            msgOpen=1;place_dialog();
+        }
+        unsigned req=(askFor || msgOpen)?0:call(REQUEST,0);
+        int clientUpdate=0;
+        if(req && req!=4 && req!=9 && req<PKG_SLOTS && req!=8)open_window(req);
+        for(int i=1;i<PKG_SLOTS;i++){
             if(i==4 || i==8 || i==9)continue;
-            if(win[i].visible && win[i].seen!=st.proc[i].updates)refresh=1;
+            if(win[i].visible && win[i].seen!=st.proc[i].updates){
+                if(i==focus && i>=APP_FIRST && order[ORDER_N-1]==i)clientUpdate=i;
+                else refresh=1;
+            }
             if(animKind[i])refresh=1;
             win[i].seen=st.proc[i].updates;
         }
@@ -1297,14 +1278,45 @@ void app(void){
         mx=clamp(m&4095,0,sw-1);my=clamp((m>>12)&4095,0,sh-1);
         int clicked=(m&0x1000000) && !(old&0x1000000);
         int rclicked=(m&0x2000000) && !(old&0x2000000);
+        // Consume input here before it reaches the underlying application.
+        // A queued click or keystroke must not confirm an unseen dialog.
+        if((askFor || msgOpen) && !locked){
+            int choice=REC_NONE;
+            if(askReady && clicked){
+                choice=dialog_hit(mx-dialogX,my-dialogY,askFor?DIALOG_CHOICE:DIALOG_SINGLE);
+                if(choice==REC_NONE && hit(mx,my,dialogX,dialogY,REC_W-46,44)){
+                    dialogDrag=1;grabX=mx-dialogX;grabY=my-dialogY;
+                }
+            }
+            if(!(m&0x1000000))dialogDrag=0;
+            if(dialogDrag && old!=m){
+                dialogX=clamp(mx-grabX,4,sw-REC_W-4);
+                dialogY=clamp(my-grabY,4,sh-REC_H-4);
+                refresh=1;
+            }
+            while((key=call(KEY,0))){
+                if(!askReady || choice!=REC_NONE)continue;
+                if(key==10 || key==13)choice=REC_OK;
+                else if(key==27)choice=REC_CLOSE;
+            }
+            for(int n=0;n<16 && call(WHEELDELTA,0);n++){}
+            if(choice!=REC_NONE){
+                if(askFor)resolve_ask(choice);
+                else{call(MSGACK,message.seq);msgOpen=askReady=0;refresh=1;}
+                dialogDrag=0;old=m;continue;
+            }
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;askReady=1;}
+            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
+            old=m;call(WAIT,0);continue;
+        }
         // Mouse wheel: forward each notch to the focused scrollable app.
-        if(focus==2 || focus==3 || focus==5 || focus==6 || focus==7 || focus==10){
+        if(focus==1 || focus==2 || focus==3 || focus==5 || focus==6 || focus==7 || focus==10 || focus==11 || focus>=PKG_SLOT0){
             int wd=0;
             while((wd=call(WHEELDELTA,0))!=0){
                 int n=wd>0?wd:-wd;if(n>8)n=8;
                 // The driver reports wheel-down as positive, so flip it here:
                 // a positive delta means the wheel went up (toward the top).
-                for(int k=0;k<n;k++)call(POST,(focus<<28)|WHEEL|(wd<0?WHEEL_UP:0));
+                for(int k=0;k<n;k++)post_event(focus,WHEEL|(wd<0?WHEEL_UP:0));
             }
         }
         while((key=call(KEY,0))){
@@ -1332,33 +1344,13 @@ void app(void){
             }
             if(key==9)open_window(next_focus(focus));
             else if(key==27 && focus)minimize_window(focus);
-            else if(focus==2 || focus==3 || focus==5 || focus==6 || focus==7 || focus==10)call(POST,(focus<<28)|key);
+            else if(focus==1 || focus==2 || focus==3 || focus==5 || focus==6 || focus==7 || focus==10 || focus==11 || focus>=PKG_SLOT0){
+                // 文件浏览对话框打开期间，调用方窗口被模态化：按键只给服务方。
+                if(!(st.dlgOwner && (unsigned)focus==st.dlgOwner))post_event(focus,key);
+            }
         }
         if(locked){
             if(clicked){locked=0;refresh=1;}
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
-            old=m;call(WAIT,0);
-            continue;
-        }
-        if(errOpen){
-            if(clicked)err_click(mx,my);
-            if(!(m&0x1000000))errDrag=0;
-            if(errDrag && old!=m){
-                int nx=mx-errGx,ny=my-errGy;
-                if(nx<8)nx=8;if(ny<8)ny=8;
-                if(nx>sw-ERR_W-8)nx=sw-ERR_W-8;
-                if(ny>sh-ERR_H-8)ny=sh-ERR_H-8;
-                if(nx!=errX || ny!=errY){errX=nx;errY=ny;refresh=1;}
-            }
-            while((key=call(KEY,0))){if(key==27 || key==10 || key==13)err_close();}
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
-            else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
-            old=m;call(WAIT,0);
-            continue;
-        }
-        if(askFor){
-            if(clicked)ask_click(mx,my);
             if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show(px,py,24,28);show(mx,my,24,28);}
             old=m;call(WAIT,0);
@@ -1405,7 +1397,7 @@ void app(void){
             }
             int hh=dock_hover(mx,my);
             if(hover!=hh){hover=hh;refresh=1;}
-            for(int i=0;i<7;i++){
+            for(int i=0;i<dockCount;i++){
                 int diff=(i==hover?7:0)-lift[i];
                 if(diff){lift[i]+=clamp(diff,-2,2);refresh=1;}
             }
@@ -1424,7 +1416,7 @@ void app(void){
             int tx=sw-20-tw,nx,nw;status_net_rect(&nx,&nw);
             if(statusHot!=hit(mx,my,tx-4,sh-39,tw+12,26) || netHot!=hit(mx,my,nx,sh-39,nw,26))refresh=1;
         }
-        for(int i=0;i<7;i++){
+        for(int i=0;i<dockCount;i++){
             int diff=(i==hover?7:0)-lift[i];
             if(diff){lift[i]+=clamp(diff,-2,2);refresh=1;}
         }
@@ -1477,14 +1469,34 @@ void app(void){
                 p->x=nx;p->y=ny;
             }
         }
+        // The focused client is opaque and already on top. Preserve its rounded
+        // bottom corners and the cursor, and avoid recompositing the desktop.
+        if(clientUpdate && !refresh && m==old && !drag && !startOpen && !panel &&
+           !powerMenu && !topmenu && !netmenu && !askFor && !msgOpen && !viewer &&
+           !locked && !notifCount && windowScale==1024 && hover<0){
+            Window *p=win+clientUpdate;
+            int x=p->x,y=p->y+46,w=p->w,h=p->h;
+            if(x>=0 && y>=0 && x+w<=sw && y+h<=sh && h>9){
+                cursor(0);
+                const u32 *src=(const u32*)APPBUF(clientUpdate);
+                for(int j=0;j<h;j++){
+                    int edge=j<h-9?0:9;
+                    blit(canvas+(y+j)*sw+x+edge,src+j*w+edge,w-2*edge);
+                }
+                frameOwner=-1;
+                cursor(1);show(x,y,w,h);
+                clientUpdate=0;
+            }
+        }
+        if(clientUpdate)refresh=1;
         if(refresh){
             // Window open/minimise/close animations repaint only the swept
             // rectangle of the animated window instead of the whole desktop.
-            int plain=!drag && !startOpen && !panel && !powerMenu && !topmenu && !netmenu && !askFor && !viewer && !locked && hover<0;
-            for(int k=0;k<7 && plain;k++)if(lift[k])plain=0;
+            int plain=!drag && !startOpen && !panel && !powerMenu && !topmenu && !netmenu && !askFor && !msgOpen && !viewer && !locked && hover<0;
+            for(int k=0;k<dockCount && plain;k++)if(lift[k])plain=0;
             if(plain){
                 int any=0;
-                for(int i=1;i<=10;i++)if(animKind[i]){
+                for(int i=1;i<PKG_SLOTS;i++)if(animKind[i]){
                     unsigned dur=animDur[animKind[i]],tt=st.uptime-anim[i];if(tt>dur)tt=dur;
                     int a,b,c,e;
                     anim_rect(i,tt,&a,&b,&c,&e);dam_add(a,b,c,e);

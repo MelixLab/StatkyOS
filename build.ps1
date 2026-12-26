@@ -1,4 +1,4 @@
-﻿param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang)
+﻿param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang,[switch]$TestCrash)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if (!$Bin) {
@@ -10,7 +10,7 @@ function Invoke-Compiler($tool, [string[]]$options) {
     if ($LASTEXITCODE) { throw "$tool failed" }
 }
 New-Item -ItemType Directory build -Force | Out-Null
-if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools,kernel/core.c -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
 $flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
 function New-Binary($name,$sources,$link,[switch]$Kernel64) {
     $objs = foreach($src in $sources){
@@ -31,7 +31,7 @@ function New-PE($name,$src,$base,$entry) {
     if($entry -eq 'app') {
         $opt=@('--target=i686-pc-windows-msvc','-march=i586','-mno-sse','-mno-mmx','-Os','-ffreestanding','-fno-stack-protector','-Wall','-Wextra','-Werror','-Wno-unused-function','-Iuser','-DUSER','-c')
         $extra=@()
-        if($name -ne 'Beacon.exe'){$extra+='build/font.obj'}
+        if($name -ne 'Beacon.exe' -and $name -ne 'Hello.exe'){$extra+='build/font.obj'}
         Invoke-Compiler clang ($opt+@($src,'-o',"build/$name.obj"))
         Invoke-Compiler ld.lld (@('-flavor','link','/machine:x86','/nodefaultlib','/fixed','/subsystem:native','/safeseh:no','/timestamp:0',"/entry:$entry","/base:$base","/out:$out","build/$name.obj")+$extra)
     } else {
@@ -59,10 +59,26 @@ New-PE Settings.exe user/settings.c 0x4000000 app
 New-PE Tools.exe build/bl.c 0x4000000 app
 New-PE Viewer.exe user/viewer.c 0x4000000 app
 New-PE Terminal.exe user/terminal.c 0x4000000 app
+New-PE Bench.exe user/bench.c 0x4000000 app
+New-PE Package.exe user/package.c 0x4000000 app
+New-PE Hello.exe user/hello.c 0x4000000 app
 $atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $offset=4+2*[BitConverter]::ToInt32($atlas,0)
 [IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
-New-Binary kernel @('kernel/entry32.S','kernel/entry.S','kernel/core.c','kernel/drivers.c','kernel/loader.c','kernel/fs.c','kernel/panic.c') @('-T','kernel/layout.ld') -Kernel64
+# Only include the 14px glyphs used by the independent recovery dialog.
+$glyphs = [IO.File]::ReadAllText("$PWD/user/recovery.h") + '窗口管理器 (Dwm.exe)'
+$keys = [Collections.Generic.List[byte]]::new()
+$rows = [Collections.Generic.List[byte]]::new()
+for($i=0;$i -lt ($offset-4)/2;$i++){
+    $ch=[BitConverter]::ToChar($atlas,4+2*$i)
+    if($glyphs.Contains([string]$ch)){
+        $keys.AddRange([BitConverter]::GetBytes($ch))
+        $start=$offset+199*$i
+        $rows.AddRange([byte[]]$atlas[$start..($start+198)])
+    }
+}
+[IO.File]::WriteAllBytes("$PWD/build/rescue-font.bin",[byte[]]([BitConverter]::GetBytes([int]($keys.Count/2))+$keys.ToArray()+$rows.ToArray()))
+New-Binary kernel @('kernel/rescue.c','kernel/entry32.S','kernel/entry.S','kernel/core.c','kernel/drivers.c','drivers/virgl.c','kernel/hardware.c','kernel/loader.c','kernel/fs.c','kernel/pkg.c','kernel/panic.c') @('-T','kernel/layout.ld') -Kernel64
 
 # Disk 0: legacy 512-byte boot sector + kernel payload at LBA 0..1023, with an
 # MBR partition entry inside sector 0 pointing at the StatFS volume at LBA 1024.
@@ -99,7 +115,10 @@ $mods=@(
     @("$PWD\build\system\Settings.exe",'/System/Apps/Settings.exe'),
     @("$PWD\build\system\Tools.exe",'/System/Apps/Tools.exe'),
     @("$PWD\build\system\Viewer.exe",'/System/Apps/Viewer.exe'),
-    @("$PWD\build\system\Terminal.exe",'/System/Apps/Terminal.exe')
+    @("$PWD\build\system\Terminal.exe",'/System/Apps/Terminal.exe'),
+    @("$PWD\build\system\Bench.exe",'/System/Apps/Bench.exe'),
+    @("$PWD\build\system\Package.exe",'/System/Apps/Package.exe'),
+    @("$PWD\build\system\Hello.exe",'/System/Apps/Hello.exe')
 )
 # Icon library source files shipped with the system: C:\System\Icons
 $icons = Get-ChildItem "$PWD\icon\svg\dark" -Filter *.svg | Where-Object { $_.Name.Length -le 27 }
@@ -125,4 +144,25 @@ if ($TestHang) {
     $image=$null
     $himage=New-DiskImage $mods2
     [IO.File]::WriteAllBytes("$PWD\build\hang-test.img",$himage)
+}
+
+
+if ($TestCrash) {
+    # Use separate binaries for the test image only. The first instance of
+    # each test process faults after startup. User-confirmed relaunches run normally.
+    $testMods=@()
+    $targets=@{'Dwm.exe'='dwm';'Desktop.exe'='desktop';'Beacon.exe'='beacon';'Terminal.exe'='terminal'}
+    foreach($m in $mods) {
+        $leaf=[IO.Path]::GetFileName($m[1])
+        if ($targets.ContainsKey($leaf)) {
+            $src=[IO.File]::ReadAllText("$PWD/user/$($targets[$leaf]).c")
+            $fault='void app(void){if(call(TIME,0)<200){while(call(TIME,0)<200)call(WAIT,0);asm volatile("ud2");}'
+            if($leaf -eq 'Terminal.exe'){$fault='void app(void){if(call(TIME,0)<200)asm volatile("ud2");'}
+            $src.Replace('void app(void){',$fault) | Set-Content "build/crash-$leaf.c" -Encoding UTF8
+            New-PE "crash-$leaf" "build/crash-$leaf.c" 0x4000000 app
+            $testMods+=,@("$PWD/build/system/crash-$leaf",$m[1])
+        }else{$testMods+=,@($m[0],$m[1])}
+    }
+    $testImage=New-DiskImage $testMods
+    [IO.File]::WriteAllBytes("$PWD/build/crash-test.img",$testImage)
 }

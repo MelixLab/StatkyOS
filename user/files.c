@@ -1,3 +1,4 @@
+static int text_w(const char *,int,int);
 #include "ui.h"
 // Atlas 0.5: file manager over the StatFS volumes (real MBR partitions).
 enum { HOME=0,ROWS=7,LIST_Y=140,ROW_H=39 };
@@ -37,6 +38,15 @@ static char filter[21];
 static int menu,menuX,menuY;
 static int owFor=-1,owSel;
 static int alwaysOpen;
+// ---- 文件浏览服务 -------------------------------------------------------
+// 其它进程不重写一套文件管理器：它们通过内核邮箱请求一次浏览会话，本进程
+// 在自己窗口里画出浏览界面（下方多一条文件名/打开/取消），选完就通过邮箱
+// 把路径送回调用方。
+static int dlgActive,dlgMode;
+static void mid(int,int,int,int,const char *,u32,int);
+static void dialog_bar(void);
+static void file_dialog_reply(const char *);
+static int dialog_pick(char *,int);
 static struct { char ext[8]; unsigned app; unsigned chosen; } assoc[16];
 static int assocCount;
 static const char *errors[]={"","请输入有效名称","名称已存在","磁盘写入失败","目录已满","请先启动应用","请先清空该文件夹","名称过长","磁盘不可用","写入超出 4000 字节","找不到该路径"};
@@ -65,17 +75,10 @@ static int app_icon(const char *name){
     for(int i=0;i<10;i++)if(!compare(name,mods[i]))return ids[i];
     return 5;
 }
-// Module slot for any application image in /System/Apps. Running one the
-// kernel cannot load makes the desktop show the system error dialog.
-static int launch_id(const char *name){
-    static const char *mods[]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe","Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe","Unused.exe","Terminal.exe"};
-    for(int i=0;i<11;i++)if(!compare(name,mods[i]))return i;
-    return -1;
-}
 static int ends(const char *s,const char *t){
     int n=length(s),m=length(t);
     if(n<m)return 0;
-    for(int i=0;i<m;i++)if(s[n-m+i]!=t[i])return 0;
+    for(int i=0;i<m;i++)if((s[n-m+i]|32)!=t[i])return 0;
     return 1;
 }
 static void stat_vol(int v){
@@ -101,6 +104,7 @@ static void take_entries(void){
     count=0;
     for(int i=0;i<(int)req.count && i<256;i++){
         if(!contains(req.entries[i].name))continue;
+        if(req.entries[i].type!=FS_DIR && dlgActive && dlgMode==FILEDLG_PKG && !ends(req.entries[i].name,".pkg"))continue;
         if(count<256)list[count++]=req.entries[i];
     }
     order();
@@ -179,7 +183,7 @@ static void edit_file(int i){
     newKind=0;editInode=(int)e->inode;editParent=cur;
     copyb(editName,e->name,28);editName[27]=0;
     req.vol=vol;req.inode=e->inode;req.size=0;req.result=0;
-    if(call(FSREAD,(u32)&req) || req.result<0){error=3;return;}
+    if(call(FSREAD,(u32)&req) || req.result<0){msgbox(editName,"找不到文件或无法读取文件。",MSG_ERROR);return;}
     editSize=req.result;
     if(editSize>3999)editSize=3999;
     copyb(editText,req.data,editSize);editText[editSize]=0;
@@ -215,12 +219,8 @@ static void open_item(int i){
     if(i<0 || i>=count)return;
     FsEntry *e=&list[i];
     if(e->type==FS_DIR){navigate(vol,(int)e->inode,1);return;}
-    // Applications can only be launched from /System/Apps on the system volume.
     if(ends(e->name,".exe")){
-        if(vol==0 && !compare(path,"/System/Apps")){
-            int id=launch_id(e->name);
-            if(id>0 && call(LAUNCH,id))error=5;
-        }
+        spawn_file(vol,e->inode);
         return;
     }
     // Documents go through the open-with chooser rather than straight into
@@ -519,6 +519,13 @@ static int text_w(const char *s,int zh,int asc){
     for(;*s;s++){u8 c=(u8)*s;if((c&0xc0)==0x80)continue;w+=c>=0x80?zh:asc;}
     return w;
 }
+// 把文字按字形实际墨迹范围垂直居中放进盒子（font.bin 基线不在格子中心）。
+static void mid(int x,int y,int w,int h,const char *s,u32 c,int size){
+    static const int inkTop[4]={3,4,6,8};
+    static const int inkH[4]={13,16,19,26};
+    int tw=text_w(s,size==3?15:size==2?13:9,9);
+    label(x+(w-tw)/2,y+(h-inkH[size]+1)/2-inkTop[size],s,c,size);
+}
 static void draw_menu(void){
     if(menuX>FW-160)menuX=FW-160;
     if(menuY>FH-150)menuY=FH-150;
@@ -616,7 +623,7 @@ static void paint(void){
     box(0,0,FW,FH,0,WHITE);
     if(editing){editor();return;}
     toolbar();
-    if(atHome){home();return;}
+    if(atHome){home();if(dlgActive)dialog_bar();return;}
     box(199,137,626,1,0,LINE);
     label(211,108,"名称",DIM,0);label(475,108,"类型",DIM,0);label(618,108,"大小",DIM,0);
 
@@ -635,8 +642,8 @@ static void paint(void){
             if(e->size<1024)number_text(618,y+8,e->size," B",DIM);
             else number_text(618,y+8,(e->size+1023)/1024," KiB",DIM);
         }
-        int launchable=!compare(path,"/System/Apps") && launch_id(e->name)>0;
-        if(i==selected)label(754,y+8,launchable?"启动":e->type==FS_DIR?"打开":ends(e->name,".exe")?"不可打开":"打开方式",BLUE,0);
+        int launchable=e->type!=FS_DIR && ends(e->name,".exe");
+        if(i==selected)label(754,y+8,launchable?"启动":e->type==FS_DIR?"打开":"打开方式",BLUE,0);
         else lib_icon(788,y+9,IL_ANGLE_RIGHT,20,DIM);
     }
     if(!count){icon(476,214,3,48);label(452,280,filter[0]?"没有匹配项":"文件夹为空",DIM,1);}
@@ -661,6 +668,21 @@ static void paint(void){
     if(menu)draw_menu();
     if(owFor>=0)draw_openwith();
     if(dlOpen)draw_dl();
+    if(dlgActive)dialog_bar();
+}
+// 浏览会话底部条：文件名 + 打开/取消（按钮文字按字墨迹居中）。
+static void dialog_bar(void){
+    int by=FH-58;
+    box(0,by,FW,1,0,LINE);
+    label(20,by+18,"文件名:",INK,0);
+    box(92,by+10,FW-92-236,32,5,WHITE);
+    if(selected>=0 && selected<count)label(104,by+17,list[selected].name,INK,0);
+    else label(104,by+17,dlgMode==FILEDLG_PKG?"请选择一个 .pkg 文件":"请选择一个文件",DIM,0);
+    box(FW-228,by+10,96,32,6,0xeef2fa);
+    mid(FW-228,by+10,96,32,"取消",INK,0);
+    int can=selected>=0 && selected<count && list[selected].type!=FS_DIR;
+    box(FW-124,by+10,96,32,6,can?BLUE:0xb8c4d4);
+    mid(FW-124,by+10,96,32,"打开",WHITE,0);
 }
 static void finish_openwith(void){
     if(owFor<0 || owFor>=count)return;
@@ -715,7 +737,7 @@ static void commit_path(void){
     while(n>1 && norm[n-1]=='/')norm[--n]=0;
     if(!vols[v].mounted){error=8;return;}
     int inode;
-    if(resolve(v,norm,&inode)<0){error=10;return;}
+    if(resolve(v,norm,&inode)<0){msgbox("文件管理器","找不到该路径。请检查文件夹名称。",MSG_ERROR);return;}
     navigate(v,inode,1);
 }
 static void click(int x,int y){
@@ -843,6 +865,35 @@ static void right_click(int x,int y){
 }
 static void key(unsigned e){
     if(dlOpen)return;
+    if(dlgActive){
+        // 浏览会话：回车/点击“打开”回传路径，Esc/“取消”回传空路径。
+        if(e&WHEEL){
+            if(e&WHEEL_UP)scroll--;else scroll++;
+            if(scroll>count-ROWS)scroll=count-ROWS;
+            if(scroll<0)scroll=0;
+            return;
+        }
+        if(e&CLICK){
+            int x=e&4095,y=(e>>12)&4095;
+            int by=FH-58;
+            if(hit(x,y,FW-228,by+10,96,32)){file_dialog_reply(0);return;}
+            if(hit(x,y,FW-124,by+10,96,32)){
+                char p[64];
+                if(dialog_pick(p,sizeof p)==0)file_dialog_reply(p);
+                return;
+            }
+            click(x,y);
+            return;
+        }
+        if(e==27){file_dialog_reply(0);return;}
+        if(e==10||e==13){
+            char p[64];
+            if(dialog_pick(p,sizeof p)==0)file_dialog_reply(p);
+            return;
+        }
+        key(e);
+        return;
+    }
     if(pathEdit){
         int n=length(pathText);
         if(e==8 && n)pathText[--n]=0;
@@ -887,13 +938,47 @@ static void key(unsigned e){
     if(editing && field)editSize=length(editText);
     if(searching){scroll=0;take_entries();}
 }
+// 浏览服务：每次主循环先问内核有没有待处理的会话，有就切换到浏览状态。
+// 用户点“打开/取消”时把结果通过邮箱回给调用方，然后恢复为普通文件管理器。
+static void file_dialog_reply(const char *path){
+    FileDlg r;
+    unsigned k;for(k=0;k<sizeof r;k++)((u8*)&r)[k]=0;
+    int n=0;
+    if(path)for(;path[n] && n<63;n++)r.path[n]=path[n];
+    r.path[n]=0;
+    call(FILEDLGREPLY,(u32)&r);
+    dlgActive=0;dlgMode=0;
+    atHome=1;vol=0;cur=0;selected=-1;scroll=0;error=0;searching=0;filter[0]=0;
+}
+static void file_dialog_serve(void){
+    if(dlgActive)return;                 // 正在进行中的会话由 key() 收尾
+    FileDlg r;
+    unsigned k;for(k=0;k<sizeof r;k++)((u8*)&r)[k]=0;
+    if(call(FILEDLGREQ,(u32)&r)!=1)return;
+    dlgActive=1;dlgMode=(int)r.mode;
+    atHome=0;selected=-1;scroll=0;error=0;searching=0;filter[0]=0;menu=0;owFor=-1;editing=0;
+    navigate(r.vol?1:0,0,1);
+}
+// 对话框激活时构造当前选中的绝对路径。
+static int dialog_pick(char *out,int max){
+    if(selected<0 || selected>=count || list[selected].type==FS_DIR)return -1;
+    int n=0;
+    out[n++]=vol?'D':'C';out[n++]=':';
+    for(int i=0;path[i] && n<max-30;i++)out[n++]=path[i];
+    if(n==2 || out[n-1]!='/')out[n++]='/';
+    for(int i=0;list[selected].name[i] && n<max-1;i++)out[n++]=list[selected].name[i];
+    out[n]=0;
+    return 0;
+}
 void app(void){
     target(surface,FW,FH);
     stat_vol(0);stat_vol(1);
     atHome=1;vol=0;cur=0;index=0;top=0;histVol[0]=-1;
     for(;;){
-        unsigned e;while((e=call(EVENT,0)))key(e);
+        // 文件浏览服务：有其它进程请求浏览时就接管窗口。
+        file_dialog_serve();
         if(dlOpen)dl_step();
+        if(error && !msgbox("文件管理器",errors[error],MSG_ERROR))error=0;
         paint();call(COMMIT,(u32)surface);
         if(!dlOpen)call(WAIT,0);
     }

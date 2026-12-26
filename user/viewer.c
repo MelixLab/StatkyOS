@@ -57,7 +57,7 @@ static void save_file(void){
     req.vol=vol;req.inode=ino;req.size=size;req.result=0;
     for(int i=0;i<size;i++)req.data[i]=text[i];
     req.data[size]=0;
-    if(call(FSWRITE,(u32)&req) || req.result<0){savedMsg=-1;return;}
+    if(call(FSWRITE,(u32)&req) || req.result<0){savedMsg=-1;msgbox("文件查看器","文件写入失败。",MSG_ERROR);return;}
     dirty=0;savedMsg=1;
 }
 static void paint(void){
@@ -134,7 +134,7 @@ void app(void){
                 size=req.result;if(size>3999)size=3999;
                 for(int k=0;k<size;k++)text[k]=req.data[k];
                 text[size]=0;scrollLine=0;
-            }else{size=0;text[0]=0;scrollLine=0;}
+            }else{size=0;text[0]=0;scrollLine=0;msgbox(name,"找不到文件或无法读取文件。",MSG_ERROR);}
             caret=size;dirty=0;savedMsg=0;loaded=1;
         }
         while((e=call(EVENT,0))){

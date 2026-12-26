@@ -29,7 +29,6 @@ typedef struct {
 
 static VolumeState vols[2];
 static u8 secbuf[512];
-static u8 iobuf[1280*1024];
 
 static void zero(void *d,unsigned n){for(unsigned i=0;i<n;i++)((u8*)d)[i]=0;}
 static void copyb(void *d,const void *s,unsigned n){
@@ -220,6 +219,24 @@ static void dir_path(VolumeState *v,u32 node,char *out,unsigned max){
     if(!o && max>1){out[o++]='/';}
     out[o]=0;
 }
+// Rebuild the canonical path from the chosen inode, rejecting truncated paths.
+int fs_image_path(unsigned vol,u32 node,char *path,char *name){
+    if(vol>1 || !vols[vol].present || !node || node>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *file=&v->inode[node];
+    if(file->type!=FS_FILE || file->name[27])return -1;
+    int len=slen(file->name);
+    if(len<5 || file->name[len-4]!='.' || (file->name[len-3]|32)!='e' ||
+       (file->name[len-2]|32)!='x' || (file->name[len-1]|32)!='e')return -1;
+    dir_path(v,file->parent,path,128);
+    int n=slen(path);
+    if(n>1)path[n++]='/';
+    if(n+len>=128)return -1;
+    copyb(name,file->name,len+1);
+    copyb(path+n,name,len+1);
+    u32 check;
+    return fs_lookup(vol,path,&check)==0 && check==node?0:-1;
+}
 int fs_table(int vol,u32 parent,FsReq *t){
     if(vol<0 || vol>1 || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];
@@ -300,7 +317,10 @@ int fs_write(int vol,u32 inode,const void *src,u32 size){
     if(!flush_meta(vol))return -1;
     return (int)size;
 }
+// Invalidate temporary file handles before StatFS can reuse their inode.
+static unsigned scratch[TASK_SLOTS];
 static int free_inode(int vol,int idx){
+    if(vol==1)for(int i=APP_FIRST;i<TASK_SLOTS;i++)if(scratch[i]==(unsigned)idx)scratch[i]=0;
     VolumeState *v=&vols[vol];
     Inode *n=&v->inode[idx];
     if(n->blocks)mark_run(vol,n->first,n->blocks,0);
@@ -321,6 +341,56 @@ static int new_inode(int vol,u32 parent,const char *name,u8 type){
     n->parent=parent;n->magic=INODE_MAGIC;n->type=type;
     if(!write_inode_block(vol,slot) || !flush_meta(vol))return -4;
     return slot;
+}
+int fs_parent(int vol,u32 inode,u32 *parent){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES)return -1;
+    Inode *n=&vols[vol].inode[inode];
+    if(!n->type)return -1;
+    *parent=n->parent;
+    return 0;
+}
+// True when inode is dir itself or lives inside dir (walking parent links).
+int fs_in_subtree(int vol,u32 inode,u32 dir){
+    if(vol<0 || vol>1 || !vols[vol].present || inode>=INODES || dir>=INODES)return 0;
+    for(int depth=0;depth<8;depth++){
+        if(inode==dir)return 1;
+        if(!inode)return 0;
+        u32 parent;
+        if(fs_parent(vol,inode,&parent)<0)return 0;
+        inode=parent;
+    }
+    return 0;
+}
+// Find one child entry by name inside a directory inode.
+int fs_lookup_child(int vol,u32 parent,const char *name,u32 *out){
+    if(vol<0 || vol>1 || !vols[vol].present || parent>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    if(v->inode[parent].type!=TYPE_DIR)return -1;
+    for(u32 i=1;i<INODES;i++)
+        if(v->inode[i].type && v->inode[i].parent==parent && streq(v->inode[i].name,name)){
+            *out=i;return 0;
+        }
+    return -1;
+}
+// Remove a whole subtree (files and directories, deepest first). Used by the
+// package uninstaller. Returns 0 when the directory ends up empty and deleted.
+static int delete_tree(int vol,u32 node){
+    VolumeState *v=&vols[vol];
+    for(u32 i=1;i<INODES;i++){
+        if(!v->inode[i].type || v->inode[i].parent!=node)continue;
+        if(v->inode[i].type==TYPE_DIR){
+            if(delete_tree(vol,i)<0)return -1;
+        }else if(free_inode(vol,(int)i)<0)return -1;
+    }
+    if(!v->inode[node].type)return 0;
+    return free_inode(vol,(int)node)?0:-1;
+}
+int fs_delete_tree(int vol,const char *path){
+    if(vol<0 || vol>1 || !vols[vol].present)return -1;
+    u32 inode;
+    if(fs_lookup(vol,path,&inode)<0 || !inode)return -1;
+    if(vols[vol].inode[inode].type!=TYPE_DIR)return -1;
+    return delete_tree(vol,inode);
 }
 int fs_create(int vol,u32 parent,const char *name,u8 type){
     if(vol<0 || vol>1 || !vols[vol].present)return -1;
@@ -409,11 +479,27 @@ int fs_read_at(int vol,u32 inode,u32 off,u8 *dst,u32 n){
     }
     return 0;
 }
-int fs_read_image(int vol,const char *path,void **buf){
-    u32 inode;
-    if(fs_lookup(vol,path,&inode)<0)return -1;
-    u32 size=fs_size(vol,inode);
-    if(!size || size>sizeof iobuf)return -1;
-    if(fs_read(vol,inode,iobuf,size)<0)return -1;
-    *buf=iobuf;return (int)size;
+// Module image access for the PE loader: fs_read_at streams a byte range
+// straight into the destination, so no kernel-wide staging buffer is needed.
+
+// Standalone applications have one temporary file each, no general file access.
+void drop_temp(unsigned i){
+    if(scratch[i])fs_delete(1,scratch[i]);
+    scratch[i]=0;
+}
+int temp_io(unsigned i,unsigned op,FsReq *r){
+    if(r->vol!=1)return -1;
+    if(op==TEMP_CREATE){
+        if(scratch[i] || r->parent || r->type!=FS_FILE)return -1;
+        char name[]="Statky-00.tmp";
+        name[7]+=(char)(i/10);name[8]+=(char)(i%10);
+        int n=fs_create(1,0,name,FS_FILE);
+        if(n>0)scratch[i]=n;
+        return n;
+    }
+    if(!scratch[i] || scratch[i]!=r->inode)return -1;
+    if(op==FSDELETE)return fs_delete(1,r->inode);
+    if(op==FSWRITE && r->size<=sizeof r->data)return fs_write(1,r->inode,r->data,r->size);
+    if(op==FSREAD)return fs_read(1,r->inode,r->data,sizeof r->data);
+    return -1;
 }

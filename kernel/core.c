@@ -1,9 +1,10 @@
 #include "drivers.h"
 #include "../drivers/io.h"
-enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=11 };
+enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=PKG_SLOTS };
 // Task 10 is the Terminal; its UI buffer lives at TERMPHYS (0x3400000).
 #define TERMPHYS 0x3400000u
-// Task slots: 0 Dwm (compositor), 1..3 apps, 4 Beacon, 5..7 apps, 8 Desktop shell, 9 peer test.
+// Task slots: 0 Dwm (compositor), 1..3 apps, 4 Beacon, 5..7 apps, 8 Desktop shell,
+// 9 peer test, 10 Terminal, 11 Package store, 12..13 installed packages.
 // 64-bit interrupt frame as pushed by kernel/entry.S: registers then the CPU frame.
 // Applications stay 32-bit (IA-32e compatibility mode); user values fit in 32 bits.
 typedef struct {
@@ -16,7 +17,7 @@ typedef struct {
     Frame *saved;
     unsigned caps,alive,sleeping;
 } __attribute__((aligned(4096))) Task;
-static Task tasks[COUNT];
+static Task tasks[COUNT] __attribute__((section(".tasks")));
 static unsigned current,tests,paging,instance;
 
 // 64-bit TSS (104 bytes): RSP0 sits at byte offset 4.
@@ -94,16 +95,21 @@ static unsigned resident_kb(unsigned i){
     unmap_scratch();
     return kb;
 }
-static unsigned heartbeat[COUNT],pending[COUNT],attempts[COUNT],restartTime[COUNT];
+static unsigned heartbeat[COUNT],pending[COUNT];
 static unsigned events[COUNT][64],head[COUNT],tail[COUNT],request;
+// Package processes: per-slot grant mask (copied from the store at start).
+static unsigned pkgGrant[PKG_MAX];
 static WmState wm;
-static u32 stamp,elapsed[8],period,idle;
+static u32 stamp,elapsed[COUNT],period,idle;
 // File association registry: extension -> application id.
 #define MAXREG 16
 static struct { char ext[8]; unsigned app; } registry[MAXREG];
 static unsigned regChosen[MAXREG];
 static unsigned regCount;
 static struct { unsigned valid,vol,inode,app; char name[28]; } openPending;
+// 文件浏览对话框会话：由调用方发起，Atlas（slot 3）提供服务。内核只保存这
+// 一份会话并在两侧之间转发，不参与任何浏览/文件选择逻辑。
+static struct { unsigned active,mode,vol,owner,taken; char path[64]; } filedlg;
 // Terminal service mailbox: a program submits one command, Terminal executes
 // it and fills the reply. See TermReply in abi.h.
 static char termCmd[TERM_CMD+1];
@@ -138,7 +144,7 @@ static u32 clock_now(void){
 }
 static void charge(void){
     unsigned now=clock_now();
-    if(current<5)elapsed[current]+=now-stamp;
+    elapsed[current]+=now-stamp;
     stamp=now;
 }
 static void sample(void){
@@ -146,14 +152,50 @@ static void sample(void){
     if(!dt)return;
     stats.idleCPU=idle>=dt?100:idle*100u/dt;
     stats.cpu=100-stats.idleCPU;
-    for(int i=0;i<5;i++){
+    for(int i=0;i<COUNT;i++){
         stats.proc[i].cpu=elapsed[i]*100u/dt;
         elapsed[i]=0;
     }
     period=now;idle=0;
 }
+// Reserve room for loader errors even when clients fill their quota.
+// Never retain client pointers or let a caller choose recovery actions.
+enum { MSG_CAP=16 };
+static MessageEvent messages[MSG_CAP];
+static unsigned msgHead,msgCount,msgSerial;
+static int message_string(char *out,const char *in,unsigned size){
+    unsigned i=0;
+    while(i<size && in[i]){
+        unsigned c=(u8)in[i],n=c<128?1:c>=194&&c<=223?2:c>=224&&c<=239?3:0;
+        if(!n || i+n>=size)return 0;
+        if(n==3 && ((c==224 && (u8)in[i+1]<160) || (c==237 && (u8)in[i+1]>=160)))return 0;
+        for(unsigned j=1;j<n;j++)if((in[i+j]&192)!=128)return 0;
+        for(unsigned j=0;j<n;j++){out[i]=(u8)in[i]<32?' ':in[i];i++;}
+    }
+    if(i>=size)return 0;
+    out[i]=0;return 1;
+}
+static int post_box(unsigned owner,unsigned kind,const char *title,const char *text){
+    if(kind>MSG_ERROR || !text[0])return -1;
+    if(msgCount>=MSG_CAP || (owner && msgCount>=MSG_CAP-4))return -2;
+    if(owner){
+        unsigned outstanding=0;
+        for(unsigned i=0;i<msgCount;i++)if(messages[(msgHead+i)%MSG_CAP].owner==owner)outstanding++;
+        if(outstanding>=3)return -2;
+    }
+    MessageEvent *e=&messages[(msgHead+msgCount)%MSG_CAP];
+    if(!message_string(e->box.title,title,sizeof e->box.title) ||
+       !message_string(e->box.text,text,sizeof e->box.text))return -1;
+    e->owner=owner;e->box.kind=kind;e->seq=++msgSerial;
+    msgCount++;tasks[0].sleeping=0;
+    return 0;
+}
+static const char *const systemImages[PKG_SLOT0]={"/System/Apps/Dwm.exe","/System/Apps/Pulse.exe","/System/Apps/Memo.exe","/System/Apps/Atlas.exe","/System/Apps/Beacon.exe","/System/Apps/Settings.exe","/System/Apps/Tools.exe","/System/Apps/Viewer.exe","/System/Apps/Desktop.exe","/System/Apps/Unused.exe","/System/Apps/Terminal.exe","/System/Apps/Package.exe"};
+static AppList apps;
+static struct {unsigned vol;char path[128];} images[COUNT];
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     Task *p=tasks+i;
+    elapsed[i]=0;
     unsigned phys=slab_base(i);
     unsigned dst=phys;
     if(bytes>SIZE-0x20000)panic("Image too large");
@@ -164,9 +206,10 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     }
     for(unsigned j=0;j<SIZE;j+=4)*(volatile u32*)(dst+j)=0;
     // Build the 4-level tables: PML4[0] -> PDPT -> four PDs covering 4 GiB.
-    // The kernel image and task array stay identity mapped in the first 4 MiB.
+    // Task tables and interrupt stacks occupy a separate supervisor-only page.
     p->pml4[0]=(u64)p->pdpt|7;
     for(int k=0;k<4;k++)p->pdpt[k]=(u64)p->pd[k]|7;
+    map_page2m(p,0x1000000,0x1000000,0x83);
     map_page2m(p,0,0,0x83);
     map_page2m(p,0x200000,0x200000,0x83);
     // The 4 MiB user region spans two 2 MiB PDEs; pt[0..511] and pt[512..1023]
@@ -174,6 +217,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     p->pd[0][BASE>>21]=(u64)&p->pt[0]|7;
     p->pd[0][(BASE>>21)+1]=(u64)&p->pt[512]|7;
     for(unsigned j=0;j<1024;j++)p->pt[j]=j==992?0:((u64)phys+j*4096)|7;
+    if(gpu_mmio)map_page2m(p,gpu_mmio,gpu_mmio,0x9b);
     map_page2m(p,video.base,video.base,video.wc?0x83:0x9b); // MTRR WC 写合并，失败则回退未缓存
     map_page2m(p,video.base+0x200000,video.base+0x200000,video.wc?0x83:0x9b);
     {
@@ -198,20 +242,24 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,0x6600000,0x3e00000,0x87);
         map_page2m(p,TERMBUF,TERMPHYS,0x87); // 终端窗口缓冲区（48MB 空闲区）
         map_page2m(p,TERMBUF+0x200000,TERMPHYS+0x200000,0x87);
-    }else if(i<=3){
+        // Package windows: the compositor reads the tail of each package slab,
+        // where the package process drew at PKGSURF inside its own address space.
+        for(unsigned j=PACK_SLOT;j<COUNT;j++){
+            unsigned buf=j==PACK_SLOT?PACKBUF:j<APP_FIRST?PKGBUF0+(j-PKG_SLOT0)*0x200000:APPBUF(j);
+            map_page2m(p,buf,slab_base(j)+0x200000,0x85);
+        }
+    }else if(i>=1 && i<=3){
         map_page2m(p,(8+i)*SIZE,(8+i)*SIZE,0x83);
         map_page2m(p,(8+i)*SIZE+0x200000,(8+i)*SIZE+0x200000,0x83);
-    }else if(i==5){
-        map_page2m(p,9*SIZE,9*SIZE,0x83);      // 设置窗口缓冲区位于 TM 区偏移 2MB
-        map_page2m(p,9*SIZE+0x200000,9*SIZE+0x200000,0x83);
-    }else if(i==6){
-        map_page2m(p,10*SIZE,10*SIZE,0x83);    // 工具窗口缓冲区位于 PAD 区偏移 1MB
-        map_page2m(p,10*SIZE+0x200000,10*SIZE+0x200000,0x83);
+    }else if(i==5 || i==6){
+        unsigned addr=(4+i)*SIZE;
+        map_page2m(p,addr,addr,0x83);
+        map_page2m(p,addr+0x200000,addr+0x200000,0x83);
     }else if(i==7){
-        map_page2m(p,ATLAS,0x2c00000,0x83);    // 查看器缓冲区位于 ATLAS 区尾部（VIEWBUF）
+        map_page2m(p,ATLAS,0x2c00000,0x83);
         map_page2m(p,ATLAS+0x200000,0x2e00000,0x83);
     }else if(i==8){
-        map_page2m(p,BACK,0x2000000,0x87);     // 桌面层直接绘制到 BACK 缓冲区
+        map_page2m(p,BACK,0x2000000,0x87);
         map_page2m(p,BACK+0x200000,0x2200000,0x87);
     }else if(i==10){
         map_page2m(p,TERMPHYS,TERMPHYS,0x83);  // 终端输出缓冲区（COMMIT 目标）
@@ -221,15 +269,39 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
     if(image){copy((void*)dst,image,bytes);p->pt[0]&=~2ULL;f->ip=BASE;}
     else{
-        const char *names[]={"/System/Apps/Dwm.exe","/System/Apps/Pulse.exe","/System/Apps/Memo.exe","/System/Apps/Atlas.exe","/System/Apps/Beacon.exe","/System/Apps/Settings.exe","/System/Apps/Tools.exe","/System/Apps/Viewer.exe","/System/Apps/Desktop.exe","/System/Apps/Unused.exe","/System/Apps/Terminal.exe"};
-        f->ip=load_pe(names[i],dst,BASE,0x3e0000,p->pt);
-        if(!f->ip){
-            // Not a valid PE image: never panic. Record the path so the
-            // desktop shows a Windows-style error dialog for the user.
+        char pkgPath[64];
+        unsigned vol=0;
+        const char *path=0;
+        if(i<PKG_SLOT0)path=systemImages[i];
+        else if(i>=APP_FIRST){
+            path=images[i].path;vol=images[i].vol;
+            apps.slot[i].window=(WindowSpec){PKGW,PKGH,5,{0}};
+        }else{
+            // A package process always runs the main module inside its fixed
+            // install directory /Apps/<id> (the APK-style install location).
+            int idx=i-PKG_SLOT0;
+            const char *pid=pkg_id(idx);
+            const char *pmain=pkg_main(idx);
+            if(!pid[0] || !pkg_load(idx)){if(paging)unmap_scratch();p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;stats.proc[i]=(Process){0,0,0,0,0,0,0,0};return;}
+            pkgGrant[idx]=pkg_perms(idx);
             unsigned n=0;
-            while(names[i][n] && n<63){stats.loadErrPath[n]=names[i][n];n++;}
-            stats.loadErrPath[n]=0;
-            stats.loadErrPid=i;stats.loadErrSeq++;stats.loadErrCode=load_error;
+            const char *pre="/Apps/";
+            while(pre[n]){pkgPath[n]=pre[n];n++;}
+            for(unsigned k=0;pid[k] && n<40;k++){pkgPath[n]=pid[k];n++;}
+            pkgPath[n++]='/';
+            for(unsigned k=0;pmain[k] && n<63;k++){pkgPath[n]=pmain[k];n++;}
+            pkgPath[n]=0;
+            path=pkgPath;
+        }
+        if(i<APP_FIRST){
+            const char *name=path;
+            for(unsigned j=0;path[j];j++)if(path[j]=='/')name=path+j+1;
+            message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
+        }
+        f->ip=load_volume(vol,path,dst,BASE,i>=PACK_SLOT?0x200000:0x3e0000,p->pt);
+        if(!f->ip){
+            const char *why=load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
+            if(post_box(0,MSG_ERROR,path,why))post_box(0,MSG_ERROR,"加载失败",why);
             if(paging)unmap_scratch();
             p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;
             stats.proc[i]=(Process){0,0,0,0,0,0,++instance,0};
@@ -246,24 +318,44 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             stats.proc[i]=(Process){1,0,0,0,kb,0,++instance,loaded_pe32?1u:0u};
         }
     }
+    apps.slot[i].instance=stats.proc[i].instance;
     if(paging)unmap_scratch();
     f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
-        if(i<11){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
+        if(i<COUNT){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
         if(i>=1 && i<8 && !wm.init)wm.visible[i]=0;
 }
 static Frame *activate(unsigned i){
     current=i;
     Task *p=tasks+i;
-    if(i<5)stats.proc[i].runs++;
+    stats.proc[i].runs++;
     tss.rsp0=(u64)(p->stack+sizeof p->stack);
     asm volatile("mov %0,%%cr3"::"r"((u64)p->pml4):"memory");
     stamp=clock_now();
     return p->saved;
 }
+extern int rescue_poll(u32 *,int,int);
+static void compositor_prompt(void){
+    static int shown;
+    static unsigned last;
+    if(tasks[0].alive || !((stats.failed|stats.late)&1u))return;
+    if(shown && ticks==last)return;
+    last=ticks;
+    if(!shown)logline("Dwm awaiting confirmation");
+    map_scratch(0x1c00000);
+    int confirmed=rescue_poll((u32*)0x3000000,stats.failed&1u,!shown);
+    unmap_scratch();
+    shown=1;
+    if(!confirmed)return;
+    shown=0;
+    logline("Dwm restart confirmed");
+    create(0,VIDEO|INPUT|MODE|POWER,0,0);
+    if(tasks[0].alive){stats.failed&=~1u;stats.late&=~1u;}
+}
 static Frame *schedule(void){
     charge();
     for(;;){
+        if(!tasks[0].alive)compositor_prompt();
         for(unsigned d=1;d<=COUNT;d++){
             unsigned i=(current+d)%COUNT;
             if(tasks[i].alive && !tasks[i].sleeping && (i>=5 || !stats.proc[i].paused))return activate(i);
@@ -280,6 +372,20 @@ static int valid(unsigned a,unsigned n,int write){
         if((tasks[current].pt[j]&mask)!=mask)return 0;
     }
     return 1;
+}
+// Permission gate for package processes: an installed package only gets what
+// its manifest asked for AND the user approved at install time. System
+// applications (slots 0..11) are unrestricted.
+static int perm_ok(unsigned bit){
+    int idx=pkg_slot_index(current);
+    if(idx<0)return 1;
+    return (pkgGrant[idx]&bit)!=0;
+}
+// A package process may only touch files inside its own install directory
+// /Apps/<id> and its private data directory /Data/<id>.
+static int fs_ok(int vol,int inode){
+    if(!perm_ok(PERM_FILES))return 0;
+    return pkg_path_allowed((int)current,vol,inode);
 }
 static void power_off(void){
     outw(0x604,0x2000);
@@ -305,30 +411,104 @@ static void power_off(void){
     }
     for(;;)asm volatile("cli;hlt");
 }
-static unsigned gpuPrevPixels,gpuPrevCopy,gpuPrevCmds,gpuPrevTick;
+static unsigned gpuPrevPixels,gpuBusy,gpuStamp;
 static void gpu_sample(void){
-    unsigned pixels=video.rawPixels, copy=video.rawCopyPixels, cmds=video.rawCommands;
-    unsigned dp=pixels-gpuPrevPixels, dc=copy-gpuPrevCopy;
-    unsigned span=ticks-gpuPrevTick; if(!span)span=1;
-    unsigned base=video.width*video.height;
-    if(base){
-        // 32-bit scaled maths only: kernels have no 64-bit divide helper.
-        unsigned pd=dp>>5,cd=dc>>5,bd=base>>5;
-        unsigned pct=bd?(pd*100)/(bd?bd:1)/span:0;
-        unsigned cct=bd?(cd*100)/(bd?bd:1)/span:0;
-        video.gpu3d=pct>100?100:pct;
-        video.copyPct=cct>100?100:cct;
+    unsigned now=clock_now(),span=now-gpuStamp;
+    // Time with a VirGL submission/readback in flight, measured on the same
+    // monotonic clock as CPU time. This is separate from host utilization.
+    stats.gpu3d=span?(gpuBusy>=span?100u:(unsigned)(((u64)gpuBusy*100+span/2)/span)):0;
+    gpuBusy=0;gpuStamp=now;
+    stats.displayMiB=(video.rawPixels-gpuPrevPixels)>>18;
+    gpuPrevPixels=video.rawPixels;
+    video.commands=video.rawCommands;
+    video.sharedTotalKB=video.sharedUsedKB=0;
+}
+static int spawn_file(const SpawnReq *r){
+    char path[128],name[28]={0};
+    if(fs_image_path(r->vol,r->inode,path,name)){
+        post_box(0,MSG_ERROR,"启动失败","找不到可执行文件，或路径过长。");return -1;
     }
-    video.commands=cmds;
-    unsigned vram=video.vramKB?video.vramKB:16384;
-    unsigned over=video.vramUsedKB>vram?video.vramUsedKB-vram:0;
-    video.sharedTotalKB=mem_total_kb/2;
-    video.sharedUsedKB=over;
-    gpuPrevPixels=pixels;gpuPrevCopy=copy;gpuPrevCmds=cmds;gpuPrevTick=ticks;
+    // Only the canonical system image may activate a privileged singleton.
+    if(!r->vol)for(unsigned i=0;i<PKG_SLOT0;i++){
+        unsigned j=0;
+        while(path[j] && path[j]==systemImages[i][j])j++;
+        if(path[j] || systemImages[i][j])continue;
+        if(!i || i==4 || i==8 || i==9){
+            post_box(0,MSG_ERROR,name,"这是系统服务，无法直接启动。");return -1;
+        }
+        request=i;tasks[0].sleeping=0;return 0;
+    }
+    for(unsigned i=APP_FIRST;i<COUNT;i++){
+        if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
+        if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))continue;
+        images[i].vol=r->vol;
+        for(unsigned j=0;(images[i].path[j]=path[j]);j++){}
+        if(!message_string(apps.slot[i].name,name,sizeof name)){
+            post_box(0,MSG_ERROR,"启动失败","文件名编码无效。");return -1;
+        }
+        create(i,CLIENT,0,0);
+        return tasks[i].alive?(int)stats.proc[i].instance:-1;
+    }
+    post_box(0,MSG_ERROR,name,"进程表或可用内存已满，请先关闭一个程序。");
+    return -1;
+}
+// Preserve the original Stats wire layout without writing past an old client buffer.
+#define LEGACY_SIZE (__builtin_offsetof(Stats,displayMiB)-(COUNT-LEGACY_SLOTS)*(sizeof(Process)+5*sizeof(unsigned)))
+static void legacy_stats(u8 *dst){
+    const u8 *base=(const u8*)&stats,*src=base;
+    const u8 *skip[]={ (const u8*)(stats.proc+LEGACY_SLOTS),
+        (const u8*)(stats.styleFlags+LEGACY_SLOTS),(const u8*)(stats.styleColor+LEGACY_SLOTS),
+        (const u8*)(stats.wm.x+LEGACY_SLOTS),(const u8*)(stats.wm.y+LEGACY_SLOTS),
+        (const u8*)(stats.wm.visible+LEGACY_SLOTS),(const u8*)&stats.displayMiB };
+    for(unsigned i=0;i<7;i++){
+        unsigned len=skip[i]-src;
+        copy(dst,src,len);dst+=len;
+        if(i<6)src=skip[i]+(COUNT-LEGACY_SLOTS)*(i?sizeof(unsigned):sizeof(Process));
+    }
 }
 static int syscall(Task *p,unsigned op,u32 a){
     unsigned caps=p->caps;
+    if(current>=APP_FIRST){
+        switch(op){
+        case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
+        case CREATEWINDOW:case MSGBOX:case CLOCK:break;
+        case TEMP_CREATE:case FSREAD:case FSWRITE:case FSDELETE:{
+            if(!valid(a,sizeof(FsReq),1))return -1;
+            FsReq *r=(FsReq*)a;
+            r->result=temp_io(current,op,r);
+            if(op==FSREAD && r->result>=0)r->size=r->result;
+            return r->result<0?-1:0;
+        }
+        default:return -1;
+        }
+    }
     switch(op){
+    case DRAW3D:{
+        if(!(caps&CLIENT) || !gpu_ready || !valid(a,sizeof(Scene3D),0))break;
+        const Scene3D *s=(const Scene3D*)a;
+        if(!s->count || s->count>G3MAX || s->count%3 || !valid(s->dest,G3W*G3H*4,1))break;
+        unsigned start=clock_now();
+        int result=gpu_draw(s,(u32*)s->dest);
+        gpuBusy+=clock_now()-start;
+        return result;
+    }
+    case SPAWN:
+        if((current==3 || current==10) && valid(a,sizeof(SpawnReq),0))return spawn_file((SpawnReq*)a);
+        break;
+    case APPINFO_V1:
+        if(current>=PKG_SLOT0 || !valid(a,LEGACY_SLOTS*sizeof(AppInfo),1))break;
+        copy((void*)a,&apps,LEGACY_SLOTS*sizeof(AppInfo));return 0;
+    case APPINFO:
+        if(current>=PKG_SLOT0 || !valid(a,sizeof apps,1))break;
+        copy((void*)a,&apps,sizeof apps);return 0;
+    case CREATEWINDOW:{
+        if(current<APP_FIRST || stats.proc[current].updates || !valid(a,sizeof(WindowSpec),0))break;
+        WindowSpec *w=(WindowSpec*)a;
+        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>10 || w->title[39])break;
+        WindowSpec spec={w->w,w->h,w->icon,{0}};
+        if(!message_string(spec.title,w->title,sizeof spec.title))break;
+        copy(&apps.slot[current].window,&spec,sizeof spec);return 0;
+    }
     case TIME:return ticks;
     case POINTER:if(caps&INPUT)return input.pointer();break;
     case KEY:if(caps&INPUT)return input.key();break;
@@ -341,19 +521,23 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!stats.frames++)logline("Desktop frame");
         stats.proc[0].updates++;return 0;
     }
+    case POST_EVENT:
     case POST:{
-        // Bits 28..31 carry the slot. For slots 0..7 bit 31 is CLICK, so a
-        // click to slot i arrives as nibble 8|i and the slot is the low three
-        // bits. Slot 10 (Terminal) owns nibble 0xA and receives no clicks.
-        unsigned n=(a>>28)&0xf,i,click=0;
-        if(n==0xA){i=10;}
-        else if(n&8){i=n&7;click=1;}
-        else i=n;
-        if(!(caps&INPUT) || !i || (i>3 && i!=5 && i!=6 && i!=7 && i!=8 && i!=10) || !tasks[i].alive || stats.proc[i].paused)break;
+        unsigned i,ev;
+        if(op==POST_EVENT){
+            if(current || !valid(a,sizeof(PostedEvent),0))break;
+            const PostedEvent *e=(const PostedEvent*)a;
+            i=e->slot;ev=e->event;
+            if(i>=COUNT || stats.proc[i].instance!=e->instance)break;
+        }else{
+            unsigned n=a>>28;
+            i=(a&XSLOT)?8+(n&7):n==10?10:n&7;
+            ev=a&0x0effffff;
+            if((n&8) && ((a&XSLOT) || n!=10))ev|=CLICK;
+        }
+        if(!(caps&INPUT) || !i || i==4 || i==9 || i>=COUNT || !tasks[i].alive || stats.proc[i].paused)break;
         if(((tail[i]+1)&63)==head[i])break;
         if(!pending[i]){pending[i]=1;heartbeat[i]=ticks;}
-        unsigned ev=a&0x0fffffff;
-        if(click)ev|=CLICK;
         events[i][tail[i]]=ev;tail[i]=(tail[i]+1)&63;
         stats.events++;tasks[i].sleeping=0;return 0;
     }
@@ -363,54 +547,52 @@ static int syscall(Task *p,unsigned op,u32 a){
         {unsigned e=events[current][head[current]];head[current]=(head[current]+1)&63;return e;}
     case COMMIT:{
         if(!(caps&CLIENT))break;
-        unsigned n=(current==1?TW*TH:current==2?NW*NH:current==5?SW*SH:current==6?CW*CH:current==7?VW*VH:current==8?video.width*video.height:current==10?TW*TH:FW*FH)*4;
+        unsigned n=(current==1?TW*TH:current==2?NW*NH:current==5?SW*SH:current==6?CW*CH:current==7?VW*VH:current==8?video.width*video.height:current==10?TW*TH:current==11?PACKW*PACKH:current>=APP_FIRST?apps.slot[current].window.w*apps.slot[current].window.h:current>=PKG_SLOT0?PKGW*PKGH:FW*FH)*4;
         if(!valid(a,n,0))break;
+        // A package slot draws at PKGSURF, which is already the tail of its own
+        // task slab: the compositor reads those very pages, so nothing to copy.
+        if(current>=PACK_SLOT){
+            if(a!=PKGSURF)break;
+            heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
+            stats.proc[current].updates++;tasks[0].sleeping=0;
+            return 0;
+        }
         if(current!=8 || a!=(u32)BACK)copy((void*)(current==5?0x2600000u:current==6?0x2900000u:current==7?VIEWBUF:current==8?(u32)BACK:current==10?TERMPHYS:(8+current)*SIZE),(void*)a,n);
         if(current==2 && stats.proc[2].updates==1)logline("Notes IPC");
         heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
         stats.proc[current].updates++;tasks[0].sleeping=0;
         return 0;
     }
-    case RECOVER:{
-        // Beacon restarts the render process; applications wait for the user.
-        if(!(caps&SUPERVISE) || a!=0 || !(stats.failed&1u || stats.late&1u))break;
-        if(ticks-restartTime[0]<100)break;
-        restartTime[0]=ticks;
-        logline("Beacon restarting service");
-        if(!tasks[0].alive)create(0,VIDEO|INPUT|MODE|POWER,0,0);
-        stats.failed&=~1u;stats.late&=~1u;
-        stats.recoveries++;stats.lastRecovery=0;return 0;
-    }
+    case RECOVER:break; // Reserved legacy ABI. No unattended restart.
     case DECIDE:{
-        // Prism asks the user what to do with a failed or hung application.
-        if(current || a<1 || a>10 || a==4 || a==8 || a==9)break;
-        unsigned i=a&15,choice=(a>>8)&255;
-        if(!((stats.failed|stats.late)&(1u<<i)))break;
-        stats.ask&=~(1u<<i);stats.failed&=~(1u<<i);stats.late&=~(1u<<i);
-        if(choice==1){
-            if(ticks-restartTime[i]>3000)attempts[i]=0;
-            if(attempts[i]>=2){tasks[i].alive=stats.proc[i].alive=0;break;}
-            restartTime[i]=ticks;attempts[i]++;
+        unsigned i=a&255,choice=a>>8;
+        if(current || !i || i>=COUNT || i==9 || choice>1)break;
+        unsigned bit=1u<<i;
+        if(!(stats.ask&bit) || !((stats.failed|stats.late)&bit))break;
+        stats.ask&=~bit;stats.failed&=~bit;stats.late&=~bit;
+        pending[i]=0;
+        if(request==i)request=0;
+        if(i>=APP_FIRST)drop_temp(i);
+        if(choice){
             logline("Application restarted by user");
             create(i,tasks[i].caps,0,0);
-            stats.recoveries++;stats.lastRecovery=i;
+            if(!tasks[i].alive)return -1;
         }else{
-            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped"};
-            logline(reason[i]);
-            tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=pending[i]=0;
-            if(request==i)request=0;
-            stats.recoveries++;stats.lastRecovery=i;
+            logline("Process closed by user");
+            tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=0;
         }
         return 0;
     }
+    case QUERY_V1:
     case QUERY:
         if(!current){heartbeat[0]=ticks;stats.late&=~1u;}
-        if(current>10 || !valid(a,sizeof stats,1))break;
+        if(current>=COUNT || !valid(a,op==QUERY_V1?LEGACY_SIZE:sizeof stats,1))break;
         stats.sectors=sectors;stats.uptime=ticks;stats.checks=tests;stats.absolute=input.absolute;
         stats.gpuVendor=video.vendor;stats.gpuDevice=video.device;
         stats.gpuVramKB=video.vramKB;stats.gpuAccel=video.accel;
         stats.gpuResize=video.setmode?1:0;stats.screenW=video.width;stats.screenH=video.height;
-        stats.gpu3d=video.gpu3d;stats.gpuCopy=video.copyPct;
+        stats.gpuCopy=0;
+        stats.has3d=gpu_ready;stats.frames3d=gpu_frames;stats.triangles3d=gpu_triangles;
         stats.gpuVramUsedKB=video.vramUsedKB;stats.gpuSharedTotalKB=video.sharedTotalKB;
         stats.gpuSharedUsedKB=video.sharedUsedKB;stats.gpuCmds=video.commands;
         stats.memTotalKB=mem_total_kb;
@@ -419,7 +601,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         // ticks, the disk census every 100 ticks.
         if(ticks-scanTick>=10){
             scanTick=ticks;
-            memScan=memScan>=10?0:memScan+1;
+            memScan=memScan>=COUNT-1?0:memScan+1;
             stats.proc[memScan].privateKB=tasks[memScan].alive?resident_kb(memScan):0;
         }
         if(!scanDone || ticks-censusTick>=100){
@@ -431,9 +613,21 @@ static int syscall(Task *p,unsigned op,u32 a){
             stats.appsBytes=fs_dir_bytes(0,"/System/Apps");
             stats.driversBytes=fs_dir_bytes(0,"/System/Drivers");
             stats.systemBytes=fs_dir_bytes(0,"/System")-stats.appsBytes-stats.driversBytes;
+            // Installed package list lives in /Apps; report it as its own class.
+            stats.pkgBytes=fs_dir_bytes(0,"/Apps");
+            // Summary so the compositor can list installed packages in the
+            // start menu without asking the store for them.
+            stats.pkgCount=0;
+            for(int k=0;k<PKG_MAX;k++){
+                PkgReq q;q.mask=(unsigned)k;q.result=0;
+                if(pkg_list(k,&q)<0)continue;
+                stats.pkgCount++;
+                for(int c=0;c<28;c++)stats.pkgName[stats.pkgCount-1][c]=q.name[c];
+                stats.pkgSlot[stats.pkgCount-1]=q.slot;
+            }
         }
         {
-            unsigned used=(unsigned)(&bss_end-&bss_start)/1024+4*SIZE/1024;
+            unsigned used=(unsigned)(&bss_end-&bss_start+sizeof tasks)/1024+4*SIZE/1024;
             for(int i=0;i<COUNT;i++)if(tasks[i].alive)used+=stats.proc[i].privateKB;
             stats.memUsedKB=used;
         }
@@ -454,11 +648,12 @@ static int syscall(Task *p,unsigned op,u32 a){
             for(;i+1<sizeof stats.netName && n[i];i++)stats.netName[i]=n[i];
             for(;i<sizeof stats.netName;i++)stats.netName[i]=0;
         }
-        copy((void*)a,&stats,sizeof stats);
-        {Stats *s=(Stats*)a;copy(&s->wm,&wm,sizeof wm);s->focusApp=wm.focus;s->theme=wm.theme;}
+        copy(&stats.wm,&wm,sizeof wm);stats.focusApp=wm.focus;stats.theme=wm.theme;
+        if(op==QUERY_V1)legacy_stats((u8*)a);
+        else copy((void*)a,&stats,sizeof stats);
         return 0;
     case FSSTAT:{
-        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        if(!(caps&FILES) || !perm_ok(PERM_FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
         r->result=fs_stat(r->vol,&r->volume);
@@ -468,6 +663,25 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
+        if(!perm_ok(PERM_FILES)){r->result=-7;break;}
+        {
+            // A package may list a directory on the path to its own subtree,
+            // but only sees the entries that belong to its own /Apps/<id> and
+            // /Data/<id> (so it can find its private directory without being
+            // able to browse the rest of the disk).
+            int idx=pkg_slot_index(current);
+            if(idx>=0){
+                if(!pkg_list_allowed((int)current,(int)r->vol,r->parent)){r->result=-7;break;}
+                r->result=fs_table(r->vol,r->parent,r);
+                if(r->result==0){
+                    unsigned n=0;
+                    for(unsigned k=0;k<r->count;k++)
+                        if(pkg_path_allowed((int)current,(int)r->vol,(int)r->entries[k].inode))r->entries[n++]=r->entries[k];
+                    r->count=n;
+                }
+                return 0;
+            }
+        }
         r->result=fs_table(r->vol,r->parent,r);
         return 0;
     }
@@ -475,6 +689,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
+        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         r->result=fs_read(r->vol,r->inode,r->data,sizeof r->data);
         if(r->result>0)r->size=r->result;
         return 0;
@@ -483,6 +698,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1 || r->size>sizeof r->data)break;
+        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         r->result=fs_write(r->vol,r->inode,r->data,r->size);
         return 0;
     }
@@ -490,6 +706,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
+        if(!fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
         r->result=fs_create(r->vol,r->parent,r->name,r->type==FS_DIR?2:1);
         return 0;
@@ -498,6 +715,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
+        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         r->result=fs_delete(r->vol,r->inode);
         return 0;
     }
@@ -505,6 +723,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
+        if(!fs_ok((int)r->vol,(int)r->inode) || !fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
         // type==2 asks for a move to req.parent (rename + reparent in one step).
         if(r->type==2)r->result=fs_move(r->vol,r->inode,r->parent,r->name);
@@ -525,17 +744,34 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(current)tasks[0].sleeping=0;
         return 0;
     }
-    case LAUNCH:
-        if((caps&FILES) && ((a>=1 && a<=3) || a==5 || a==6 || a==7 || a==10)){request=a;return 0;}
+    case LAUNCH:{
+        // Launching asks the compositor to open a window. A package process may
+        // only launch itself or the package manager.
+        if(!(caps&FILES))break;
+        if(a<1 || a>=APP_FIRST || a==4 || a==8 || a==9)break;
+        if(current>=PKG_SLOT0 && a!=current && a!=PACK_SLOT)break;
+        if(a>=PKG_SLOT0 && !pkg_id(a-PKG_SLOT0)[0])break;
+        request=a;return 0;
         break;
-    case LOADERACK:
-        // The desktop acknowledged the module load error dialog.
-        if(!current && a==stats.loadErrSeq)stats.loadErrPid=0;
-        return 0;
+    }
+    case MSGBOX:{
+        if(!(caps&CLIENT) || !valid(a,sizeof(MessageBox),0))break;
+        const MessageBox *box=(const MessageBox*)a;
+        return post_box(current,box->kind,box->title,box->text);
+    }
+    case MSGNEXT:
+        if(current || !valid(a,sizeof(MessageEvent),1))break;
+        if(!msgCount)return 0;
+        copy((void*)a,&messages[msgHead],sizeof(MessageEvent));
+        return 1;
+    case MSGACK:
+        if(current || !msgCount || a!=messages[msgHead].seq)break;
+        msgHead=(msgHead+1)%MSG_CAP;msgCount--;return 0;
+    case LOADERACK:break;
     case TERMSUBMIT:{
         // Any client program may ask Terminal to run a command line.
         if(!current || current==9)break;
-        if(termCmdBusy)break;
+        if(termCmdBusy || (stats.ask&(1u<<10)))break;
         if(!valid(a,1,0))break;
         unsigned n=0;
         while(n<TERM_CMD && valid(a+n,1,0) && *(const char*)(u64)(a+n)){termCmd[n]=*(const char*)(u64)(a+n);n++;}
@@ -584,21 +820,25 @@ static int syscall(Task *p,unsigned op,u32 a){
         break;
     case CONTROL:{
         unsigned i=(a>>8)&255,action=a&255,expected=a>>16;
-        // Dwm may launch stopped desktop applications and the shell.
-        if(i>10 || i==9)break;
-        if(!(caps&MANAGE) && !(current==0 && action==START && ((i>=1 && i<=3) || (i>=5 && i<=7) || i==8 || i==10)))break;
+        // Dwm may launch stopped desktop applications, the shell and packages.
+        if(i>=COUNT || i==9)break;
+        if(!(caps&MANAGE) && !(current==0 && action==STOP && i>=PKG_SLOT0) && !(current==0 && action==START && ((i>=1 && i<=3) || (i>=5 && i<=7) || i==8 || i==10 || i>=11)))break;
         Process *q=stats.proc+i;
         if(action==START){
-            if(tasks[i].alive)break;
-            stats.failed&=~(1u<<i);stats.late&=~(1u<<i);attempts[i]=0;stats.ask&=~(1u<<i);
-            create(i,i==8?CLIENT:(i==6?CLIENT:(i==7?(CLIENT|FILES):i==10?(CLIENT|FILES):tasks[i].caps)),0,0);
+            if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
+        if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))break;
+            if(i>=APP_FIRST || (i>=PKG_SLOT0 && !pkg_id(i-PKG_SLOT0)[0]))break;
+            stats.failed&=~(1u<<i);stats.late&=~(1u<<i);stats.ask&=~(1u<<i);
+            unsigned rights=i==6?CLIENT:(i==7 || i>=PKG_SLOT0)?CLIENT|FILES:tasks[i].caps;
+            create(i,rights,0,0);
             if(i==2)logline("Notes restarted");
             return 0;
         }
         if(!tasks[i].alive || expected!=(q->instance&65535))break;
         if(action==STOP){
-            const char *reason[]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped"};
-            logline(reason[i]);
+            static const char *reason[COUNT]={"Dwm stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped","Package stopped","Package stopped","Package stopped"};
+            logline(i>=APP_FIRST?"Application stopped":reason[i]);
+            if(i>=APP_FIRST)drop_temp(i);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
             stats.late&=~(1u<<i);stats.failed&=~(1u<<i);stats.ask&=~(1u<<i);
             if(!i){stats.failed|=1;heartbeat[0]=ticks;}
@@ -624,7 +864,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         return 0;
     }
     case CLOCK:{
-        if(valid(a,sizeof(Clock),1)){
+        if(perm_ok(PERM_TIME) && valid(a,sizeof(Clock),1)){
             Clock c;read_rtc(&c);
             copy((void*)a,&c,sizeof c);return 0;
         }
@@ -640,7 +880,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     case WAIT:
         // An input IRQ can preempt a client between its last EVENT and WAIT.
         p->sleeping=!(caps&CLIENT) || head[current]==tail[current];
-        if(current==4)heartbeat[4]=ticks;
+        if(current==4){heartbeat[4]=ticks;stats.late&=~(1u<<4);stats.ask&=~(1u<<4);}
         return 0;
     case WHEELDELTA:{
         // The compositor polls the mouse wheel and forwards notches to apps.
@@ -654,10 +894,15 @@ static int syscall(Task *p,unsigned op,u32 a){
         copy(&wm,(void*)a,sizeof wm);
         return 0;
     }
-    case EXIT:p->alive=0;if(current<COUNT)stats.proc[current].alive=0;return 0;
+    case EXIT:
+        if(current>=APP_FIRST)drop_temp(current);
+        p->alive=stats.proc[current].alive=pending[current]=0;
+        stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
+        tasks[0].sleeping=0;
+        return 0;
     case REGISTER:{
         // An application registers a file extension it can open.
-        if(!current || !(caps&CLIENT) || !valid(a,sizeof(RegReq),1))break;
+        if(!current || !(caps&CLIENT) || !perm_ok(PERM_REGISTRY) || !valid(a,sizeof(RegReq),1))break;
         RegReq *r=(RegReq*)a;
         char ext[8];ext[0]=0;copyreg_ext(ext,r->ext);
         if(ext[0]=='.' && ext[1]){
@@ -700,6 +945,70 @@ static int syscall(Task *p,unsigned op,u32 a){
         o->result=0;
         return 0;
     }
+    case PKGLIST:{
+        // Only system programs read the package store, and only inside their
+        // own request block.
+        if(!(caps&FILES) || current>=PKG_SLOT0 || !valid(a,sizeof(PkgReq),1))break;
+        PkgReq *r=(PkgReq*)a;
+        int idx=(int)r->mask;
+        r->result=pkg_list(idx,r);
+        r->running=idx>=0 && idx<PKG_MAX && tasks[PKG_SLOT0+idx].alive?1u:0u;
+        if(r->result<0){r->id[0]=0;r->files=0;r->bytes=0;}
+        return 0;
+    }
+    case PKGREAD:{
+        // Read one file that an installed package shipped with itself.
+        if(!(caps&FILES) || current>=PKG_SLOT0 || !valid(a,sizeof(PkgReq),1))break;
+        PkgReq *r=(PkgReq*)a;
+        int len=pkg_read((int)r->mask,r->name,r->data,sizeof r->data);
+        r->result=len<0?-5:len;
+        r->dataSize=len<0?0:(unsigned)len;
+        return 0;
+    }
+    case PKGINSPECT:{
+        // Look at a .pkg file before deciding to install it.
+        if(!(caps&FILES) || current>=PKG_SLOT0 || !valid(a,sizeof(PkgReq),1))break;
+        PkgReq *r=(PkgReq*)a;
+        r->pkgPath[63]=0;
+        r->result=pkg_inspect(r->pkgPath,r);
+        return 0;
+    }
+    case PKGINSTALL:{
+        // Install a .pkg file into /Apps/<id>. r->perms is the permission
+        // subset the user approved; the kernel records it and enforces it.
+        if(!(caps&FILES) || current>=PKG_SLOT0 || !valid(a,sizeof(PkgReq),1))break;
+        PkgReq *r=(PkgReq*)a;
+        r->pkgPath[63]=0;
+        if(!r->pkgPath[0]){r->result=-1;break;}
+        int idx=-1;
+        int res=pkg_install(r->pkgPath,r->perms,&idx);
+        r->result=res;
+        if(res==0){
+            r->mask=(unsigned)idx;
+            stats.pkgGen++;
+            logline("Package store updated");
+        }
+        return 0;
+    }
+    case PKGUNINSTALL:{
+        if(!(caps&FILES) || current>=PKG_SLOT0 || !valid(a,sizeof(PkgReq),0))break;
+        PkgReq *r=(PkgReq*)a;
+        int idx=(int)r->mask;
+        if(idx>=0 && idx<PKG_MAX && tasks[PKG_SLOT0+idx].alive){r->result=-8;break;}
+        r->result=pkg_uninstall(idx);
+        if(r->result==0){stats.pkgGen++;logline("Package store updated");}
+        return 0;
+    }
+    case PKGPERMS:{
+        // Change what an installed package is allowed to do, live.
+        if(!(caps&FILES) || current>=PKG_SLOT0 || !valid(a,sizeof(PkgReq),0))break;
+        PkgReq *r=(PkgReq*)a;
+        int idx=(int)r->mask;
+        r->result=pkg_set_perms(idx,r->perms);
+        if(r->result==0 && idx>=0 && idx<PKG_MAX)pkgGrant[idx]=pkg_perms(idx);
+        if(r->result==0)stats.pkgGen++;
+        return 0;
+    }
     case GETOPEN:{
         if(!current || !valid(a,sizeof(OpenReq),1))break;
         OpenReq *o=(OpenReq*)a;
@@ -708,6 +1017,57 @@ static int syscall(Task *p,unsigned op,u32 a){
             for(int i=0;i<28;i++)o->name[i]=openPending.name[i];
             openPending.valid=0;o->result=0;
         }else o->result=-1;
+        return 0;
+    }
+    case FILEDLGOPEN:{
+        // 调用方请求一次文件浏览：记录 owner，唤醒文件管理器作为服务。
+        if(!(caps&FILES) || !valid(a,sizeof(FileDlg),1))break;
+        if(current==3 || current>=PKG_SLOT0)break;   // 服务方与包进程不得发起
+        FileDlg *r=(FileDlg*)a;
+        if(filedlg.active)break;                     // 同一时间只允许一个会话
+        filedlg.active=1;filedlg.mode=r->mode;filedlg.vol=r->vol;
+        filedlg.owner=current;filedlg.taken=0;filedlg.path[0]=0;
+        stats.dlgOwner=current;
+        if(!tasks[3].alive)create(3,CLIENT|FILES,0,0);
+        tasks[3].sleeping=0;tasks[0].sleeping=0;
+        r->owner=current;r->state=FILEDLG_WAIT;
+        return 0;
+    }
+    case FILEDLGREQ:{
+        // Atlas 取请求：有会话就返回 1 并把参数交给它绘制子窗口。
+        if(current!=3 || !valid(a,sizeof(FileDlg),1))break;
+        if(!filedlg.active || filedlg.taken)return 0;
+        FileDlg *r=(FileDlg*)a;
+        r->mode=filedlg.mode;r->vol=filedlg.vol;r->owner=filedlg.owner;
+        r->path[0]=0;r->state=FILEDLG_WAIT;
+        filedlg.taken=1;
+        return 1;
+    }
+    case FILEDLGREPLY:{
+        // Atlas 回复结果：path 为空表示用户取消。
+        if(current!=3 || !valid(a,sizeof(FileDlg),0))break;
+        if(!filedlg.active)break;
+        FileDlg *r=(FileDlg*)a;
+        r->path[63]=0;
+        int n=0;
+        for(int i=0;i<64;i++){filedlg.path[i]=r->path[i];if(r->path[i])n++;}
+        filedlg.active=0;filedlg.taken=0;
+        filedlg.mode=n?FILEDLG_CHOSEN:FILEDLG_CANCELLED;
+        stats.dlgOwner=0;tasks[0].sleeping=0;
+        return 0;
+    }
+    case FILEDLGRESULT:{
+        // 调用方轮询结果：state 与 path 由本会话决定。
+        if(!valid(a,sizeof(FileDlg),1))break;
+        FileDlg *r=(FileDlg*)a;
+        r->path[0]=0;r->owner=filedlg.owner;
+        if(filedlg.active && filedlg.owner==current){r->state=FILEDLG_WAIT;return 0;}
+        if(current!=filedlg.owner)return 0;
+        r->state=(int)filedlg.mode;
+        if(filedlg.mode==FILEDLG_CHOSEN)
+            for(int i=0;i<64;i++)r->path[i]=filedlg.path[i];
+        // 结果被取走一次后回到空闲。
+        if(filedlg.mode!=FILEDLG_IDLE&&!filedlg.active)filedlg.mode=FILEDLG_IDLE;
         return 0;
     }
     }
@@ -719,28 +1079,21 @@ static void tick_housekeeping(void){
         if(i==4 || i==8 || i==9)continue;
         if(tasks[i].alive && !stats.proc[i].paused && (i<2 || pending[i]) && ticks-heartbeat[i]>350){
             stats.late|=1u<<i;
-            if((i>0 && i<8) || i==10)stats.ask|=1u<<i;
+            if((i>0 && i<8) || i==10 || i==11 || i>=PKG_SLOT0)stats.ask|=1u<<i;
         }
     }
-    // The render process is a service: it pulls itself back when it dies or
-    // stops responding, so losing it only costs the window chrome, never the OS.
-    if(tasks[0].alive && ticks-heartbeat[0]>400)stats.late|=1u;
-    if(!tasks[0].alive && ticks-restartTime[0]>50){
-        restartTime[0]=ticks;
-        logline("Render process restarting");
-        create(0,VIDEO|INPUT|MODE|POWER,0,0);
-        stats.failed&=~1u;stats.late&=~1u;
-        stats.recoveries++;stats.lastRecovery=0;
+    // The compositor cannot process input once it has stalled.
+    if(tasks[0].alive && ticks-heartbeat[0]>400){
+        tasks[0].alive=stats.proc[0].alive=0;
+        stats.late|=1u;
     }
     if(tasks[4].alive && ticks-heartbeat[4]>800){
-        logline("Beacon timeout, restarting");
-        tasks[4].alive=stats.proc[4].alive=0;
-        create(4,SUPERVISE,0,0);
+        stats.late|=1u<<4;stats.ask|=1u<<4;
     }
 }
 static void fault_task(unsigned v,Frame *f){
     Task *p=tasks+current;
-    p->alive=0;if(current<10)stats.proc[current].alive=0;
+    p->alive=0;stats.proc[current].alive=stats.proc[current].paused=0;
     u64 fault;
     asm volatile("mov %%cr2,%0":"=r"(fault));
     if(current==6 && !(tests&1) && v==13 && f->ip==BASE+14){
@@ -749,14 +1102,21 @@ static void fault_task(unsigned v,Frame *f){
         tests|=2;logline("PASS read-only code");
     }else if(current==9 && !(tests&4) && v==14 && fault==SIZE && (f->error&7)==4){
         tests|=4;logline("PASS peer RAM unmapped");
-    }else if(current<4 || current==5 || current==6 || current==7 || current==10){
-        stats.failed|=1u<<current;logline("User exception");if(current>0)stats.ask|=1u<<current;
-    }else if(current==4){
-        logline("Beacon exception, restarting");
-        create(4,SUPERVISE,0,0);
-    }else if(current==8){
-        logline("Desktop shell exception, restarting");
-        create(8,CLIENT,0,0);
+    }else if(current!=9){
+        unsigned bit=1u<<current;
+        pending[current]=0;
+        if(request==current)request=0;
+        if(current>=APP_FIRST)drop_temp(current);
+        stats.failed|=bit;stats.late&=~bit;
+        if(current)stats.ask|=bit;
+        tasks[0].sleeping=0;
+        char trace[]="Fault 00 ip=00000000";
+        const char *digits="0123456789ABCDEF";
+        trace[6]=digits[(v>>4)&15];trace[7]=digits[v&15];
+        for(int k=0;k<8;k++)trace[19-k]=digits[(f->ip>>(4*k))&15];
+        logline(trace);
+        logline("User exception awaiting confirmation");
+        return;
     }else logline("Unexpected user fault");
     if(tests==7)logline("Isolation 3/3");
 }
@@ -767,6 +1127,7 @@ Frame *dispatch(Frame *f){
         irq(v-32);
         if(v==32){
             if(f->cs&3)charge();
+            hw_poll(&stats);
             if(ticks%100==0){sample();gpu_sample();}
             tasks[0].sleeping=0;
             if(ticks%50==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
@@ -784,9 +1145,11 @@ Frame *dispatch(Frame *f){
     return schedule();
 }
 void kmain(void){
+    for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     serial_init();logline("Statky 64-bit protected mode");
     tables();devices_init();
     video.map=kmap_phys;
+    gpu_init();hw_init(&stats);gpuStamp=clock_now();
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
     create(1,CLIENT|MANAGE,0,0);create(2,CLIENT,0,0);
     // int 48(KEY), require -1, then attempt OUT. Unexpected success hits UD2.
@@ -799,13 +1162,21 @@ void kmain(void){
     create(6,0,io,sizeof io);create(7,0,ro,sizeof ro);create(9,0,peer,sizeof peer);
     create(8,CLIENT,0,0);
     create(10,CLIENT|FILES,0,0);
+    // The package manager (store + installer) is a system application.
+    create(PACK_SLOT,CLIENT|FILES,0,0);
+    // Read the installed package store from /Apps so a reboot restores every
+    // installed program and its granted permissions.
+    stats.pkgGen=(unsigned)pkg_scan();
+    if(stats.pkgGen)logline("Packages restored");
     registry[0].ext[0]='.';registry[0].ext[1]='t';registry[0].ext[2]='x';registry[0].ext[3]='t';registry[0].ext[4]=0;
     registry[0].app=7;regChosen[0]=0; // 系统默认关联：.txt 由文件查看器打开
     registry[1].ext[0]='.';registry[1].ext[1]='c';registry[1].ext[2]='m';registry[1].ext[3]='d';registry[1].ext[4]=0;
     registry[1].app=10;regChosen[1]=1; // .cmd 脚本由终端直接运行
     registry[2].ext[0]='.';registry[2].ext[1]='s';registry[2].ext[2]='h';registry[2].ext[3]=0;
     registry[2].app=10;regChosen[2]=1; // .sh 脚本由终端直接运行
-    regCount=3;
+    registry[3].ext[0]='.';registry[3].ext[1]='p';registry[3].ext[2]='k';registry[3].ext[3]='g';registry[3].ext[4]=0;
+    registry[3].app=PACK_SLOT;regChosen[3]=1; // .pkg 由包管理中心安装
+    regCount=4;
     period=clock_now();
     Frame *f=activate(0);
     paging=1;

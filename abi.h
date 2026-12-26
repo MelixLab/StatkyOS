@@ -10,10 +10,109 @@ enum { WIDTH=1152, HEIGHT=720, BASE=0x4000000, SIZE=0x400000,
        SW=720, SH=464, SETBUF=TM+0x200000, CW=680, CH=464, TOOLSBUF=PAD+0x100000,
                        VW=700, VH=440, VIEWBUF=ATLAS+0x180000,
        SHOT1=0x6000000, SHOT2=0x6400000, TERMBUF=0x5800000 };
-enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY,WAIT,EXIT,CONTROL,LIST,STORE,LAUNCH,REQUEST,RECOVER,SETMODE,CLOCK,POWEROP,
+enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIST,STORE,LAUNCH,REQUEST,RECOVER,SETMODE,CLOCK,POWEROP,
        FSSTAT,FSTABLE,FSREAD,FSWRITE,FSMKDIR,FSDELETE,FSRENAME,STYLE,DECIDE,
        REGISTER,REGQUERY,OPENFILE,GETOPEN,REGSET,WINMOVE,WHEELDELTA,LOADERACK,
-       TERMSUBMIT,TERMGET,TERMPUT,TERMREAD,TERMDONE };
+         TERMSUBMIT,TERMGET,TERMPUT,TERMREAD,TERMDONE,
+                   PKGLIST,PKGREAD,PKGINSPECT,PKGINSTALL,PKGUNINSTALL,PKGPERMS,
+                                                                               MSGBOX,MSGNEXT,MSGACK,SPAWN,CREATEWINDOW,APPINFO_V1,TEMP_CREATE,QUERY,APPINFO,POST_EVENT,DRAW3D,
+                   FILEDLGOPEN,FILEDLGREQ,FILEDLGREPLY,FILEDLGRESULT };
+// ---- 文件浏览对话框（进程间服务） ------------------------------------------
+// 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
+// 内核邮箱请求一次会话：
+//   FILEDLGOPEN   调用方发起：mode(ANY/PKG) + 起始卷；内核记录 owner 并把
+//                 Atlas 它的子窗口打开（stat.dlgOwner 使调用方窗口模态化）
+//   FILEDLGREQ    Atlas 取请求，返回 1 表示有一份待处理（填 FileDlg）
+//   FILEDLGREPLY  Atlas 回复：path 为选中路径，空字符串 = 用户取消
+//   FILEDLGRESULT 调用方轮询：state 0 等待 / 1 已选 / 2 取消
+enum { FILEDLG_IDLE=0, FILEDLG_WAIT=1, FILEDLG_CHOSEN=2, FILEDLG_CANCELLED=3 };
+#define FILEDLG_ANY 0
+#define FILEDLG_PKG 1
+typedef struct {
+    unsigned mode,vol;      // FILEDLGOPEN: 筛选类型 + 起始卷
+    unsigned owner;         // 内核填写：发起进程
+    int state;              // 见 FILEDLG_* 常量
+    char path[64];          // 结果路径（"D:/dir/name"）
+} FileDlg;
+// MSGBOX copies an asynchronous request. Only Dwm can fetch/acknowledge it.
+enum { MSG_INFO, MSG_ERROR };
+typedef struct { unsigned kind; char title[64],text[256]; } MessageBox;
+typedef struct { unsigned seq,owner; MessageBox box; } MessageEvent;
+// ---- Package system (Statky .pkg, similar to an APK / MSIX) --------------
+// A .pkg file is one container: manifest text + payload files. Installing a
+// package always places it in the fixed system directory /Apps/<id>, and its
+// private data lives in /Data/<id> (Android-style app data). The manifest
+// declares which permissions the program asks for; the installer records what
+// the user granted, and the kernel enforces the grant on every syscall the
+// package process makes.
+#define PKG_MAGIC "STATPKG1"
+#define PKG_MANIFEST_MAX (24*1024)
+#define PKG_FILE_MAX (512*1024)
+// Layout constants. Installed packages live in /Apps/<id> on the system
+// volume, their private data in /Data/<id>. Package processes own a fixed
+// task slot (12, 13); the store app Package.exe owns slot 11. A package
+// draws at PKGSURF, which is the upper 2 MiB of its own task slab; the
+// compositor reads those pages through PACKBUF / PKGBUF0 / PKGBUF1.
+#define PKG_MAX 2
+// Each task has one bit in the recovery masks. V1 callers still receive 16 entries.
+#define TASK_SLOTS 32
+#define LEGACY_SLOTS 16
+#define G3W 320
+#define G3H 192
+#define G3MAX 1536
+// Homogeneous clip coordinates in signed 16.16, packed RGBA vertex color.
+typedef struct { int x,y,z,w; unsigned rgba; } Vertex3D;
+typedef struct { unsigned count,dest; Vertex3D vertices[G3MAX]; } Scene3D;
+typedef struct { unsigned slot,instance,event; } PostedEvent;
+#define PKG_SLOTS TASK_SLOTS
+#define PACK_SLOT 11
+#define PKG_SLOT0 12
+#define APP_FIRST (PKG_SLOT0+PKG_MAX)
+#define APPBUF(i) (0x7800000u+((i)-APP_FIRST)*0x200000u)
+#define APP_MAX_H 480
+typedef struct { unsigned w,h,icon; char title[40]; } WindowSpec;
+typedef struct { unsigned instance; char name[28]; WindowSpec window; } AppInfo;
+typedef struct { AppInfo slot[TASK_SLOTS]; } AppList;
+typedef struct { unsigned vol,inode; } SpawnReq;
+#define PKGW 640
+#define PKGH 420
+#define PACKW 720
+#define PACKH 464
+#define PKGSURF (BASE+0x200000)
+#define PACKBUF 0x6e00000u
+#define PKGBUF0 0x7000000u
+#define PKGBUF1 0x7200000u
+// Permission bits. A package can only use what its manifest asked for AND the
+// user approved at install time.
+enum { PERM_FILES=1u, PERM_ICONS=2u, PERM_TIME=4u, PERM_NET=8u, PERM_REGISTRY=16u,
+       PERM_LAST=32u };
+// Request block for PKGLIST / PKGREAD / PKGINSTALL / PKGUNINSTALL / PKGPERMS.
+// PKGLIST: mask selects the entry (0..installed-1); result = installed count.
+// PKGREAD: reads one payload file of an installed package into data.
+// PKGINSTALL: pkgPath is the .pkg file to install (C: volume path); perms is
+// the subset the user grants; result 0 on success or a negative pkg_error.
+// PKGUNINSTALL / PKGPERMS: id selects the installed package, perms updates it.
+typedef struct {
+    unsigned mask;                       // PKGLIST: entry index
+    unsigned srcVol;                     // PKGINSTALL: volume of pkgPath
+    unsigned perms;                      // in: grant mask / out: requested mask
+    unsigned granted,files,bytes,slot,running; // PKGLIST output
+    int result;
+    char id[28];
+    char name[28];
+    char version[16];
+    char main[28];
+    char pkgPath[64];                    // PKGINSTALL: source .pkg path
+    unsigned dataSize;                   // PKGREAD: bytes returned
+    char data[4096];                     // PKGREAD: file body
+} PkgReq;
+// pkg_error codes returned in PkgReq.result:
+//  -1 bad file, -2 bad manifest, -3 id taken, -4 no space, -5 not installed,
+//  -6 file too big, -7 permission denied, -8 package busy (running), -9 bad name,
+//  -10 no free package slot, -11 too many payload files.
+// Click and key events for package windows travel through the normal POST
+// channel: the compositor posts (slot<<28)|CLICK|x|(y<<12) and keys as
+// (slot<<28)|keycode, for slots 11..13.
 // Per-window chrome style requested by an application. The system border is
 // the default; BORDERLESS asks the compositor to draw no frame at all.
 enum { STYLE_NONE=0, STYLE_FUSED=1, STYLE_BORDERLESS=2 }; // FUSED: title bar takes the app colour and draws no bottom rule
@@ -23,12 +122,15 @@ typedef struct {
 // Window manager layout reported by the compositor (Dwm) to the kernel.
 // A restarted compositor reads it back from Stats and restores every window.
 typedef struct {
-    unsigned x[11],y[11],visible[11],focus,theme,init;
+    unsigned x[PKG_SLOTS],y[PKG_SLOTS],visible[PKG_SLOTS],focus,theme,init;
 } WmState;
 enum { PAUSE=1,RESUME,STOP,START };
 #define ACTION(pid,op) (((pid)<<8)|(op))
 // POST event flags. One WHEEL event is one notch; WHEEL_UP selects the direction.
-enum { CLICK=0x80000000u, RIGHT=0x02000000u, WHEEL=0x08000000u, WHEEL_UP=0x04000000u };
+// XSLOT marks the extended slot encoding used for slots 8..15: bits 28..30
+// hold (slot-8) and bit 31 still means CLICK. Without it a click to slot 11
+// (0xB|CLICK = 0xF) would collide with the plain 4-bit slot nibble.
+enum { CLICK=0x80000000u, RIGHT=0x02000000u, WHEEL=0x08000000u, WHEEL_UP=0x04000000u, XSLOT=0x01000000u };
 // File association registry entry: extension -> application pid.
 typedef struct { char ext[8]; unsigned app,mask,chosen; int result; } RegReq;
 // Pending "open with" request handed to the chosen application.
@@ -44,15 +146,26 @@ typedef struct {
     unsigned alive,paused,runs,cpu,privateKB,updates,instance,compat;
 } Process;
 typedef struct {
-    Process proc[11];
+    Process proc[PKG_SLOTS];
     unsigned recoveries,lastRecovery,failed,late,ask,idleCPU,idleRuns;
     unsigned cpu,frames,blits,sectors,checks,absolute,events,uptime;
     unsigned gpuVendor,gpuDevice,gpuVramKB,gpuAccel,gpuResize,screenW,screenH;
     unsigned gpu3d,gpuCopy,gpuVramUsedKB,gpuSharedTotalKB,gpuSharedUsedKB,gpuCmds;
     unsigned memTotalKB,memUsedKB;
     unsigned disk0Total,disk0Free,disk1Total,disk1Free;
-    unsigned appsBytes,driversBytes,systemBytes;
-    unsigned styleFlags[11],styleColor[11];
+    unsigned appsBytes,driversBytes,systemBytes,pkgBytes;
+    // 正在等待文件浏览对话框的进程（0 = 无）。Dwm 据此把该窗口模态化，
+    // 并把文件浏览子窗口画在它的上方。
+    unsigned dlgOwner;
+    unsigned styleFlags[PKG_SLOTS],styleColor[PKG_SLOTS];
+    // Incremented whenever the installed package list changes, so the
+    // compositor refreshes its start-menu entries.
+    unsigned pkgGen;
+    // Installed package summary (names in install order); slot is the fixed
+    // task slot of each package. Filled by the kernel, read by Dwm.
+    unsigned pkgCount;
+    char pkgName[PKG_MAX][28];
+    unsigned pkgSlot[PKG_MAX];
     char gpuName[24];
     // Network adapter status reported to the desktop (0 = no adapter).
     unsigned netPresent,netLink,netSpeed,netRx,netTx;
@@ -63,11 +176,12 @@ typedef struct {
     // can restore every application window.
     WmState wm;
     unsigned focusApp,theme;
-    // Module load error reported to the compositor (0 = none). The desktop
-    // shows a system error dialog until the user acknowledges it.
-    // loadErrCode: 1 = file not found, 2 = not a valid Win32 application.
+    // Reserved for binaries using the legacy loader dialog layout.
     unsigned loadErrPid,loadErrSeq,loadErrCode;
     char loadErrPath[64];
+    unsigned displayMiB,triangles3d,frames3d,has3d;
+    char cpuModel[49],gpuModel[65],diskModel[41],driverVersion[20],gpuBus[24];
+    unsigned diskCapacityKB,hostSample,hostGpuPct,hostVramMiB,hostUsedMiB,hostTemp;
 } Stats;
 typedef struct {
     unsigned year,month,day,hour,minute,second,weekday;
@@ -107,6 +221,43 @@ typedef struct {
 static inline unsigned call(unsigned op, unsigned arg){
     asm volatile("int $48" : "+a"(op) : "b"(arg) : "memory","cc");
     return op;
+}
+// 打开文件浏览对话框（模态子窗口，由 Atlas 服务绘制）。返回 0 表示请求已被受理。
+static inline int filedlg_open(unsigned mode,unsigned vol){
+    FileDlg r={0};
+    r.mode=mode;r.vol=vol;
+    return (int)call(FILEDLGOPEN,(u32)&r);
+}
+// 等待用户选择：1 = 已选（path 内为路径），2 = 取消，0 = 还在等待。
+static inline int filedlg_wait(char *path,int max){
+    FileDlg r={0};
+    if((int)call(FILEDLGRESULT,(u32)&r)!=0)return 0;
+    if(r.state!=FILEDLG_CHOSEN)return r.state==FILEDLG_CANCELLED?2:0;
+    if(path){int n=0;while(r.path[n] && n<max-1){path[n]=r.path[n];n++;}path[n]=0;}
+    return 1;
+}
+// Resolve a file first, then start that exact directory entry.
+static inline int spawn_file(unsigned vol,unsigned inode){
+    SpawnReq r={vol,inode};
+    return (int)call(SPAWN,(u32)&r);
+}
+static inline int create_window(const char *title,unsigned w,unsigned h,unsigned icon){
+    WindowSpec spec={w,h,icon,{0}};
+    for(unsigned i=0;title && title[i];i++){
+        if(i>=sizeof spec.title-1)return -1;
+        spec.title[i]=title[i];
+    }
+    return (int)call(CREATEWINDOW,(u32)&spec);
+}
+// Returns 0 when accepted, -1 for invalid input, -2 if the queue is full.
+static inline int msgbox(const char *title,const char *text,unsigned kind){
+    MessageBox m={0};
+    if(!title || !text)return -1;
+    m.kind=kind;
+    unsigned i=0;
+    for(;title[i];i++){if(i>=sizeof m.title-1)return -1;m.title[i]=title[i];}
+    for(i=0;text[i];i++){if(i>=sizeof m.text-1)return -1;m.text[i]=text[i];}
+    return (int)call(MSGBOX,(u32)&m);
 }
 #endif
 

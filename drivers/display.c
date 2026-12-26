@@ -7,8 +7,7 @@ static u32 fifo_phys;
 static const char *gpu_name;
 static unsigned scrw=WIDTH, scrh=HEIGHT, stride=WIDTH*4;
 static u32 vram_bytes=16*1024*1024;
-// GPU usage accounting: pixels pushed per interval give the 3D/copy load.
-static unsigned gpuCmds,gpuPixels, copyPixels;
+// Display traffic and submitted FIFO commands, independent of VirtIO 3D.
 static Display *gpuSelf;
 
 static void wrmsr(unsigned reg, u32 lo, u32 hi) {
@@ -69,35 +68,21 @@ static volatile u32 *fifo_view(void) {
     if (gpuSelf && gpuSelf->map) return (volatile u32 *)gpuSelf->map(fifo_phys);
     return (volatile u32 *)(u64)fifo_phys;
 }
-static void svga_update(unsigned x, unsigned y, unsigned w, unsigned h) {
-    volatile u32 *f = fifo_view();
-    u32 mn = f[0], mx = f[1], nx = f[2], st = f[3];
-    if (!mn || mx <= mn + 16 || nx < mn || nx >= mx) return;
-    if (nx + 24 > mx) nx = mn;
-    u32 next = nx + 24;
-    if (next >= mx) next = mn;
-    if (next == st) return;
-    volatile u32 *p = f + (nx >> 2);
-    p[0] = 1; p[1] = x; p[2] = y; p[3] = w; p[4] = h;
-    asm volatile("" ::: "memory");
-    f[2] = next;
-}
-// GPU usage accounting: pixels pushed since the last kernel sample.
-static unsigned gpuCmds,gpuPixels,copyPixels;
-static Display *gpuSelf;
-static void gpu_account(unsigned pixels,int copy){
-    gpuCmds++;
-    gpuPixels+=pixels;
-    if(copy)copyPixels+=pixels;
-    if(gpuSelf){
-        gpuSelf->rawPixels=gpuPixels;
-        gpuSelf->rawCopyPixels=copyPixels;
-        gpuSelf->rawCommands=gpuCmds;
-        unsigned used=scrw*scrh*4/1024;
-        gpuSelf->vramUsedKB=used<vram_bytes/1024?used:vram_bytes/1024;
+static void svga_update(unsigned x,unsigned y,unsigned w,unsigned h){
+    volatile u32 *f=fifo_view();
+    u32 min=f[0],max=f[1],next=f[2],stop=f[3];
+    if(!min || max<=min+20 || next<min || next>=max || stop<min || stop>=max)return;
+    // SVGA_CMD_UPDATE consists of five words. Wrap each word at FIFO_MAX.
+    unsigned freeBytes=stop>next?stop-next:max-next+stop-min;
+    if(freeBytes<=20){svga_write(21,1);return;}
+    const u32 words[]={1,x,y,w,h};
+    for(int i=0;i<5;i++){
+        f[next/4]=words[i];
+        next+=4;if(next==max)next=min;
     }
+    asm volatile("sfence":::"memory");
+    f[2]=next;gpuSelf->rawCommands++;
 }
-
 static void SYSV paint(const u32 *buf, Rect *r) {
     for (unsigned j = 0; j < r->h; j++) {
         unsigned srcOff = (r->y + j) * scrw + r->x;
@@ -108,7 +93,8 @@ static void SYSV paint(const u32 *buf, Rect *r) {
     }
     asm volatile("sfence" ::: "memory");
     if (vmware) svga_update(r->x, r->y, r->w, r->h);
-    gpu_account(r->w*r->h,vmware);
+    gpuSelf->rawPixels+=r->w*r->h;
+    gpuSelf->vramUsedKB=stride*scrh/1024;
 }
 
 static int qemu_mode(unsigned w, unsigned h) {

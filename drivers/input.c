@@ -41,6 +41,7 @@ static void keyboard(u8 b){
     if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
     if(b>=sizeof map || !map[b])return;
     char c=map[b];
+    if(shift && c==';')c=':';
     if(shift && c>='a' && c<='z') c-=32;
     if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
 }

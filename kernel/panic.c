@@ -34,7 +34,7 @@ void fatal(const char *reason,unsigned v,unsigned error,unsigned ip,unsigned add
     vw=video.width?video.width:WIDTH;vh=video.height?video.height:HEIGHT;
     if(screen){
         for(unsigned j=0;j<vw*vh;j++)screen[j]=0x163c82;
-        print(100,64,"Statky OS",4);
+        print(100,64,":（  Statky OS Panic！",4);
         print(104,177,reason,2);
         print(104,226,"The system stopped to protect your data.",2);
     }

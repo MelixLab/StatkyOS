@@ -85,3 +85,7 @@ restore:
 .section .rodata
 .global emergency
 emergency: .incbin "build/emergency.bin"
+
+.balign 4
+.global font
+font: .incbin "build/rescue-font.bin"

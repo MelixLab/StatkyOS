@@ -9,7 +9,14 @@ static int pausable(void){return selected==2 || selected==3;}
 static const u32 colors[]={BLUE,0x8651db,0x008f86,0xd0742b,0x2b8fd0,0xc2577a};
 static const char *names[]={"CPU","内存","显示合成","磁盘读取","GPU"};
 static const char *units[]={"%"," MiB"," 帧/秒"," KiB/s"};
-static const char *files[]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe","Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe","测试","Terminal.exe"};
+static AppList apps;
+static const char *process_name(int i){return apps.slot[i].name;}
+static unsigned last3d,lastTriangles,triRate;
+static int process_icon(int i){
+    if(i>=APP_FIRST)return apps.slot[i].window.icon;
+    if(i>=PACK_SLOT)return 5;
+    return i==4?6:i==5?8:i==6?9:i==7?5:i==8?3:i;
+}
 static char gpu_sub[32];
 
 static int put(char *d,int n,const char *s){
@@ -61,13 +68,9 @@ static void update(void){
     history[1][59]=(st.memUsedKB*10+512)/1024;
     history[2][59]=(st.frames-frames)*100/dt;
     history[3][59]=(st.sectors-reads)*50/dt;
-    // Total GPU occupancy: 3D plus Copy, capped at 100%.
-    {
-        unsigned g=st.gpu3d+st.gpuCopy;
-        if(g>100)g=100;
-        history[4][59]=st.gpuAccel?g:0;
-    }
-    history[5][59]=st.gpuCopy;
+    history[4][59]=last?(st.frames3d-last3d)*100/dt:0;
+    triRate=last?(st.triangles3d-lastTriangles)*100/dt:0;
+    last3d=st.frames3d;lastTriangles=st.triangles3d;
     if(!last)history[2][59]=history[3][59]=0;
     frames=st.frames;reads=st.sectors;last=st.uptime;
     traffic=st.blits;
@@ -91,27 +94,6 @@ static void chart(int x,int y,int w,int h,int k,int large){
         prev=v;
     }
 }
-static void gpu_chart(int x,int y,int w,int h){
-    // Shared 0..100% scale, with the 3D load filled and Copy overlaid as a line.
-    unsigned high=100;
-    for(int j=0;j<=5;j++)box(x,y+j*h/5,w,1,0,LINE);
-    for(int j=0;j<=12;j++)box(x+j*(w-1)/12,y,1,h,0,LINE);
-    int prev=h,prevC=h;
-    for(int i=0;i<w;i++){
-        unsigned a=i*59/(w-1),b=(i*59)%(w-1);
-        unsigned v3=history[4][a]*(w-1-b)+history[4][a+(a<59)]*b;
-        unsigned vc=history[5][a]*(w-1-b)+history[5][a+(a<59)]*b;
-        int v=h-(int)(v3*(h-2)/((w-1)*high));
-        int c=h-(int)(vc*(h-2)/((w-1)*high));
-        for(int j=v+1;j<=h;j++)blend(x+i,y+j,colors[4],38-(j-v)*24/h);
-        if(i){
-            line(x+i-1,y+prev,x+i,y+v,colors[4]);
-            line(x+i-1,y+prev-1,x+i,y+v-1,colors[4]);
-            line(x+i-1,y+prevC,x+i,y+c,colors[5]);
-        }
-        prev=v;prevC=c;
-    }
-}
 static void gpu_meter(int x,int y,int w,const char *title,unsigned usedKB,unsigned totalKB,u32 c){
     label(x,y,title,DIM,0);
     char buf[40];int n=putnum(buf,0,usedKB/1024," MiB");
@@ -127,21 +109,16 @@ static void gpu_meter(int x,int y,int w,const char *title,unsigned usedKB,unsign
 static void gpu_stats(void){
     label(244,76,"GPU",INK,3);
     rlabel(811,87,st.gpuName[0]?st.gpuName:"未识别显卡",DIM,0);
-    label(245,130,"引擎使用率",DIM,0);
-    // Legend right-aligned on the chart header line.
-    box(690,135,10,10,3,colors[4]);label(706,131,"3D",DIM,0);
-    box(748,135,10,10,3,colors[5]);label(764,131,"Copy",DIM,0);
-    gpu_chart(246,162,565,128);
+    label(245,130,st.has3d?"VirGL 渲染帧率":"未启用 3D 加速",DIM,0);
+    chart(246,162,565,128,4,1);
+    char scale[24];putnum(scale,0,peak," FPS");rlabel(810,130,scale,DIM,0);
     label(244,298,"60 秒",DIM,0);label(800,298,"0",DIM,0);
-    // Three stat columns matching the other performance pages.
-    label(245,328,"3D 引擎",DIM,0);label(428,328,"Copy 引擎",DIM,0);label(611,328,"驱动",DIM,0);
-    number(245,354,st.gpuAccel?st.gpu3d:0,"%",INK,2);
-    number(428,354,st.gpuAccel?st.gpuCopy:0,"%",INK,2);
-    label(611,365,st.gpuAccel?"SVGA 命令队列":"线性帧缓冲",INK,1);
-    // Dedicated VRAM and the shared-memory fallback; both meters stay inside
-    // the 245..811 content column.
+    label(245,328,"3D 渲染",DIM,0);label(428,328,"三角形 / 秒",DIM,0);label(611,328,"显示写入",DIM,0);
+    number(245,354,history[4][59]," FPS",INK,2);
+    number(428,354,triRate,"",INK,2);
+    number(611,354,st.displayMiB," MiB/s",INK,2);
     gpu_meter(245,404,270,"专用显存",st.gpuVramUsedKB,st.gpuVramKB,BLUE);
-    gpu_meter(545,404,266,"共享显存",st.gpuSharedUsedKB,st.gpuSharedTotalKB,0x8651db);
+    label(550,404,"3D 设备",DIM,0);label(550,425,st.has3d?"VirtIO GPU / VirGL":"不可用",INK,1);
 }
 static void performance(void){
     gpu_sub[0]=0;put(gpu_sub,0,st.gpuName[0]?st.gpuName:"未识别显卡");
@@ -153,7 +130,7 @@ static void performance(void){
         chart(26,y+12,62,32,k,0);
         label(100,y+10,names[k],INK,1);
         if(k==1)num1(100,y+32,history[k][59],units[k],DIM,0);
-        else if(k==4)number(100,y+32,history[k][59],"%",DIM,0);
+        else if(k==4)number(100,y+32,history[k][59]," FPS",DIM,0);
         else number(100,y+32,history[k][59],units[k],DIM,0);
     }
     
@@ -187,7 +164,7 @@ static void performance(void){
     else number(245,397,history[k][59],units[k],INK,2);
     if(k==0){
         int alive=0;
-        for(int i=0;i<11;i++)if(i!=9)alive+=!!st.proc[i].alive;
+        for(int i=0;i<TASK_SLOTS;i++)if(i!=9)alive+=!!st.proc[i].alive;
         number(428,397,alive,"",INK,2);
         unsigned t=st.uptime/100;
         char clock[]="00:00:00";
@@ -214,10 +191,10 @@ static void row(int i,int y){
     box(580,y,112,ROW_H,0,mix(base,0x55b4ff,cpu*2));
     box(693,y,130,ROW_H,0,mix(base,0x55b4ff,clamp(mem/42,0,190)));
     if(sel)box(214,y+7,3,20,1,BLUE);
-                    icon(238,y+5,i==4?6:i==5?8:i==6?9:i==7?5:i==8?3:i,24);
-    int ex=label(270,y+6,files[i],INK,0);
-    if(p->compat)label(ex+8,y+8,"兼容模式",DIM,0);
-    if(p->paused)label(460,y+6,"已暂停",DIM,0);
+                    icon(238,y+5,process_icon(i),24);
+    label(270,y+6,process_name(i),INK,0);
+    number(500,y+6,p->instance,"",DIM,0);
+    if(p->paused)label(425,y+6,"已暂停",DIM,0);
     char buf[16];
     putnum(buf,0,cpu,"%");
     rlabel(680,y+6,buf,!p->alive?DIM:INK,0);
@@ -233,41 +210,41 @@ static void confirm_dialog(void){
     for(int j=0;j<TW*TH;j++)surface[j]=mix(surface[j],0x0f173b,86);
     box(196,150,452,208,16,0xcfd8e8);
     box(197,151,450,206,15,0xffffff);
-    icon(224,180,selected==4?6:selected==5?8:selected==6?9:selected==7?5:selected==8?3:selected,36);
+    icon(224,180,process_icon(selected),36);
     label(272,187,"结束任务",INK,2);
     int n=label(224,238,"确定要结束 ",INK,1);
-    n=label(n,238,files[selected],INK,1);
+    n=label(n,238,process_name(selected),INK,1);
     label(n,238," 吗？",INK,1);
     label(224,270,"如果结束该进程，未保存的数据可能会丢失。",DIM,0);
     button(418,306,108,40,"取消",0xeef2f7,INK);
     button(536,306,88,40,"结束任务",0xd93a46,WHITE);
 }
-static int rows[10],rowCount,rowY[10],appCount,sysCount;
+static int rows[TASK_SLOTS],rowCount,rowY[TASK_SLOTS],scroll,appCount,sysCount;
 // Only live processes are listed; stopped ones disappear like in Windows.
 static void build_rows(void){
-    static const int appIds[]={1,2,3,5,6,7,10};
-    static const int sysIds[]={0,4,8};
-    int y=FIRST_Y;
     rowCount=0;
     for(int groupId=0;groupId<2;groupId++){
-        const int *ids=groupId?sysIds:appIds;
         int first=rowCount;
-        for(int k=0;k<(groupId?3:7);k++){
-            if(!st.proc[ids[k]].alive)continue;
-            if(rowCount==first)y+=GROUP_H;
-            rows[rowCount]=ids[k];
-            rowY[rowCount++]=y;
-            y+=ROW_H;
+        for(int i=0;i<TASK_SLOTS;i++){
+            if(i==9 || !st.proc[i].alive || groupId!=(i==0 || i==4 || i==8))continue;
+            rows[rowCount++]=i;
         }
         if(groupId)sysCount=rowCount-first;
         else appCount=rowCount-first;
+    }
+    scroll=clamp(scroll,0,rowCount>9?rowCount-9:0);
+    int y=FIRST_Y;
+    for(int k=0;k<rowCount;k++){
+        if(k<scroll || k>=scroll+9){rowY[k]=-100;continue;}
+        if(k==scroll || k==appCount)y+=GROUP_H;
+        rowY[k]=y;y+=ROW_H;
     }
 }
 static void processes(void){
     build_rows();
     box(230,54,593,38,5,0xf5f7fa);
     label(238,62,"名称",DIM,0);
-    label(460,62,"状态",DIM,0);
+    label(500,62,"PID",DIM,0);
     label(590,62,"CPU",DIM,0);
     label(703,62,"内存",DIM,0);
     char usage[16];
@@ -277,9 +254,10 @@ static void processes(void){
         putnum(usage,0,st.memUsedKB*100/st.memTotalKB,"%");
         rlabel(810,62,usage,INK,0);
     }
-    if(appCount)group("应用",appCount,FIRST_Y);
-    if(sysCount)group("系统进程",sysCount,rowY[appCount]-GROUP_H);
-    for(int k=0;k<rowCount;k++)row(rows[k],rowY[k]);
+    if(scroll<appCount)group("应用",appCount,FIRST_Y);
+    if(sysCount && appCount<scroll+9)group("系统进程",sysCount,scroll>=appCount?FIRST_Y:rowY[appCount]-GROUP_H);
+    if(rowCount>9)box(832,FIRST_Y+scroll*350/rowCount,5,3150/rowCount,2,DIM);
+    for(int k=0;k<rowCount;k++)if(rowY[k]>=0)row(rows[k],rowY[k]);
     if(!rowCount)label(238,140,"没有运行中的进程",DIM,1);
     if(selected>=0 && confirm)confirm_dialog();
 }
@@ -288,10 +266,12 @@ void app(void){
     view=0;
     for(;;){
         call(QUERY,(u32)&st);
+        call(APPINFO,(u32)&apps);
         if(confirm && (!st.proc[selected].alive || confirm!=st.proc[selected].instance))confirm=0;
         if(selected>=0 && !st.proc[selected].alive)selected=-1;
         unsigned e;
         while((e=call(EVENT,0))){
+            if(!confirm && !view && (e&WHEEL)){scroll+=(e&WHEEL_UP)?-1:1;continue;}
             if(!(e&CLICK))continue;
             int x=e&4095,y=(e>>12)&4095;
             if(confirm){

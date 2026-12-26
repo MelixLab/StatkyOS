@@ -81,7 +81,8 @@ static void out(const char *s,int kind){
     if(n){line[n]=0;out_line(line,kind);}
 }
 static void err2(const char *a,const char *b){
-    char s[220];int n=0;cat(s,&n,a);cat(s,&n,b);out(s,1);
+    char s[256];int n=0;cat(s,&n,a);cat(s,&n,b);out(s,1);
+    msgbox("终端",s,MSG_ERROR);
 }
 
 // ---- filesystem helpers ---------------------------------------------------
@@ -96,15 +97,16 @@ static int parent_of(int vol,int inode);
 // Resolve a path (absolute, or relative to basePath) on vol.
 static int resolve_at(int vol,const char *want,const char *basePath,int *outInode,char *outPath){
     int node=0;
-    char work[64];
+    char work[128];
     if(want[0]!='/' && basePath && basePath[0]){
         int wn=0;
         norm_path(work,basePath);
         wn=slen(work);
         if(wn==1 && work[0]=='/')wn=0;
-        if(wn+(int)slen(want)+2<64){
+        if(wn+(int)slen(want)+2>128)return -1;
+        {
             work[wn++]='/';
-            while(*want && wn<63)work[wn++]=*want++;
+            while(*want && wn<127)work[wn++]=*want++;
             work[wn]=0;
             want=work;
         }
@@ -114,6 +116,7 @@ static int resolve_at(int vol,const char *want,const char *basePath,int *outInod
     while(*p){
         char comp[28];int cn=0;
         while(*p && *p!='/' && cn<27)comp[cn++]=*p++;
+        if(*p && *p!='/')return -1;
         comp[cn]=0;
         while(*p=='/')p++;
         if(scmp(comp,".")==0)continue;
@@ -276,13 +279,28 @@ static void do_mkdir(const char *name){
     if(dreq.result<0){err2("新建目录失败: ",name);lastError=1;}
 }
 static int run_program(const char *name){
-    static const char *mods[]={"Pulse.exe","Memo.exe","Atlas.exe","Settings.exe","Tools.exe","Viewer.exe","Terminal.exe"};
-    static const int ids[]={1,2,3,5,6,7,10};
-    int m=-1;
-    for(int i=0;i<7;i++)if(scmp(name,mods[i])==0){m=i;break;}
-    if(m<0){err2("不是有效的应用: ",name);lastError=1;return 0;}
-    call(LAUNCH,ids[m]);
+    int vol=cvol,node,bare=1;
+    const char *base=cwd;
+    if(name[0] && name[1]==':'){
+        if(lower(name[0])!='c' && lower(name[0])!='d')goto missing;
+        vol=lower(name[0])=='d';name+=2;base="/";bare=0;
+    }
+    char path[128];int n=0;
+    for(;name[n];n++){
+        if(n>=127)goto missing;
+        path[n]=name[n]=='\\'?'/':name[n];
+        if(path[n]=='/')bare=0;
+    }
+    path[n]=0;
+    if(!n)goto missing;
+    if(resolve_at(vol,path,base,&node,0)<0){
+        if(!bare || resolve_at(0,path,"/System/Apps",&node,0)<0)goto missing;
+        vol=0;
+    }
+    if(spawn_file(vol,node)<0){out("启动失败",1);lastError=1;return 0;}
     return 1;
+missing:
+    err2("找不到应用: ",name);lastError=1;return 0;
 }
 
 // ---- script interpreter ---------------------------------------------------
@@ -441,9 +459,9 @@ static int runLine(const char *raw){
     char *cmd=line+s;
     if(cmd[0]=='@'){cmd++;while(*cmd==' ')cmd++;}
 
-    char tok[40];int tn=0;
+    char tok[TERM_CMD+1];int tn=0;
     const char *p=cmd;
-    while(*p && *p!=' ' && *p!='\t' && tn<39)tok[tn++]=*p++;
+    while(*p && *p!=' ' && *p!='\t' && tn<TERM_CMD)tok[tn++]=*p++;
     tok[tn]=0;
     while(*p==' ' || *p=='\t')p++;
     char *rest=(char*)p;
@@ -457,9 +475,26 @@ static int runLine(const char *raw){
         cvol=v;cinode=0;cwd[0]='/';cwd[1]=0;
         return 0;
     }
+    if(!scmp(tok,"msgbox")){
+        unsigned kind=MSG_INFO;
+        char flag[8];int k=0;
+        while(rest[k] && rest[k]!=' ' && rest[k]!=9 && k<7){flag[k]=rest[k];k++;}
+        flag[k]=0;
+        if(!scmp(flag,"/error") || !scmp(flag,"/info")){
+            if(!scmp(flag,"/error"))kind=MSG_ERROR;
+            rest+=k;while(*rest==' ' || *rest==9)rest++;
+        }
+        int len=slen(rest);
+        if(len>=2 && rest[0]=='"' && rest[len-1]=='"'){rest[len-1]=0;rest++;}
+        if(!*rest){out("用法: msgbox [/error | /info] 消息内容",1);return lastError=1;}
+        int result=msgbox("终端",rest,kind);
+        if(result)out(result==-2?"弹窗队列已满":"消息内容无效",1);
+        return lastError=result!=0;
+    }
     if(!scmp(tok,"help")){
         out("内置命令: help cls ver date dir cd type del mkdir echo set if for goto rem exit",0);
         out("系统工具: tasklist run <应用>  |  *.cmd 与 *.sh 脚本可直接运行",0);
+        out("弹窗: msgbox Hello  |  msgbox /error File not found",0);
         out("示例: set NAME=Statky        echo %NAME%",0);
         out("      for %%i in (a b c) do echo %%i",0);
         return 0;
@@ -514,15 +549,18 @@ static int runLine(const char *raw){
     if(!scmp(tok,"exit")){exitReq=1;return 0;}
     if(!scmp(tok,"tasklist")){
         call(QUERY,(u32)&st);
-        static const char *nm[]={"Dwm.exe","Pulse.exe","Memo.exe","Atlas.exe","Beacon.exe","Settings.exe","Tools.exe","Viewer.exe","Desktop.exe","Peer","Terminal.exe"};
+        static AppList apps;
+        call(APPINFO,(u32)&apps);
         char b[120];int n=0;
-        cat(b,&n,"  名称                内存");
+        cat(b,&n,"PID  名称                内存");
         out(b,0);
-        for(int i=0;i<11;i++){
+        for(int i=0;i<TASK_SLOTS;i++){
             if(i==9 || !st.proc[i].alive)continue;
             n=0;
-            cat(b,&n,"  ");cat(b,&n,nm[i]);
-            int pad=20-slen(nm[i]);
+            const char *name=apps.slot[i].name;
+            catn(b,&n,st.proc[i].instance);
+            cat(b,&n,"  ");cat(b,&n,name);
+            int pad=20-slen(name);
             for(int k=0;k<pad;k++)cat(b,&n," ");
             catn(b,&n,st.proc[i].privateKB);
             cat(b,&n," KiB");
@@ -531,10 +569,11 @@ static int runLine(const char *raw){
         return 0;
     }
     if(!scmp(tok,"run") || !scmp(tok,"start")){
-        char app[40];int n=0;
-        while(*rest && *rest!=' ' && n<39)app[n++]=*rest++;
+        char app[132];int n=0;
+        if(slen(rest)>127){err2("路径过长","");return lastError=1;}
+        while(*rest)app[n++]=*rest++;
         app[n]=0;
-        if(!endsWith(app,".exe") && n+4<40){
+        if(!endsWith(app,".exe") && n+4<132){
             app[n]='.';app[n+1]='e';app[n+2]='x';app[n+3]='e';app[n+4]=0;
         }
         run_program(app);
@@ -577,10 +616,10 @@ static void prompt_line(void){}
 static void submit(void){
     input[inputN]=0;
     char cmd[COLS+1];copyb(cmd,input,inputN+1);
-    inputN=0;
+    inputN=0;input[0]=0;
     if(!cmd[0]){prompt_line();return;}
     // Echo the typed line into the scrollback, like a real terminal.
-    char full[130];int fn=0;
+    char full[256];int fn=0;
     prompt_text(full,&fn);
     cat(full,&fn,cmd);
     out_line(full,3);

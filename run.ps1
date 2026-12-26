@@ -1,4 +1,4 @@
-param([switch]$Test,[switch]$Rom,[string]$Qemu=$env:STATKY_QEMU,[string]$Accel=$env:STATKY_ACCEL)
+param([switch]$No3D,[switch]$Test,[switch]$Rom,[string]$Qemu=$env:STATKY_QEMU,[string]$Accel=$env:STATKY_ACCEL)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if (!(Test-Path 'build/Statky.img')) { & ./build.ps1 }
@@ -24,20 +24,19 @@ if (Test-Path "$firmware\bios-256k.bin") { $opts+=@("-L",$firmware) }
 if ($Rom) { $opts+=@('-bios','build/test.rom') }
 $opts+=@('-drive','file=build/Statky.img,format=raw,if=ide,snapshot=on','-boot','c')
 if($Test) { $disk='build/test-data.img' } else { $disk='Documents.img' }
+# 测试包：放进个人盘（D:），供包管理中心的文件选择器选选并安装。
+$pkgs=@()
+foreach ($p in 'demo','notes') {
+    if (Test-Path "$PWD\build\$p.pkg") { $pkgs += ,@("$PWD\build\$p.pkg", "/$p.pkg") }
+}
 if ($Test) {
-    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048
+    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048 @($pkgs | ForEach-Object { "$($_[0])=$($_[1])" })
     if ($LASTEXITCODE) { throw 'mkfs failed' }
 } elseif (!(Test-Path $disk)) {
-    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048
+    & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048 @($pkgs | ForEach-Object { "$($_[0])=$($_[1])" })
     if ($LASTEXITCODE) { throw 'mkfs failed' }
-} else {
-    try {
-        $h=[IO.File]::ReadAllBytes("$PWD\$disk")
-        if ($h.Length -lt 2048*512 -or $h[446+4] -ne 0x7a -or [Text.Encoding]::ASCII.GetString($h,2048*512,8) -ne 'STATFS01') {
-            & node tools/mkfs.js "$PWD\$disk" 1 --mbr=2048
-        }
-    } catch { Write-Host "Documents.img is busy; using it as is" }
 }
+# Existing personal disks must never be reformatted when launching the VM.
 $opts+=@('-drive',"file=$disk,format=raw,if=ide,index=1")
 
 if ($Test) { & node tools/test.js $Qemu @opts }
@@ -45,7 +44,19 @@ else {
     $log='build/statky-04.log'
     try { $fs=[IO.File]::Open((Join-Path $PWD $log),'OpenOrCreate','Write','None'); $fs.Close() }
     catch { $log="build/statky-04-$(Get-Date -Format HHmmss).log" }
-    & $Qemu @opts -display gtk -name Statky-0.4 "-serial" "file:$log"
+    # The boot framebuffer remains on SVGA. VirGL is an offscreen renderer.
+    $display='gtk'
+    if (!$No3D -and ((& $Qemu -device help 2>&1 | Out-String) -match 'virtio-gpu-gl-pci')) {
+        $opts+=@('-device','virtio-gpu-gl-pci')
+        $display='gtk,gl=on,zoom-to-fit=off'
+    }
+    $opts+=@('-display',$display,'-name','Statky-0.4','-serial',"file:$log")
+    $meter=Get-Command nvidia-smi.exe -ErrorAction Ignore
+    if ($display -ne 'gtk' -and $meter -and (Get-Command node.exe -ErrorAction Ignore)) {
+        & node tools/gpu-host.js $meter.Source $Qemu @opts
+    } else {
+        & $Qemu @opts
+    }
 }
 if ($LASTEXITCODE) { throw "QEMU run failed ($LASTEXITCODE)" }
 
