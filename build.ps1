@@ -1,8 +1,11 @@
-﻿param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang,[switch]$TestCrash)
+param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang,[switch]$TestCrash)
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if (!$Bin) {
-    $Bin = Get-ChildItem 'D:\Android\Sdk\ndk\*\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe' -ErrorAction Ignore | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty DirectoryName
+    # Prefer our known-good local LLVM toolchain; NDK clang can crash on this setup.
+    $own = Join-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) 'tools_llvm\dist\llvm-mingw-20261215-ucrt-x86_64\bin'
+    if (Test-Path (Join-Path $own 'clang.exe')) { $Bin = $own }
+    if (!$Bin) { $Bin = Get-ChildItem 'D:\Android\Sdk\ndk\*\toolchains\llvm\prebuilt\windows-x86_64\bin\clang.exe' -ErrorAction Ignore | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty DirectoryName }
     if (!$Bin) { $Bin = Split-Path (Get-Command clang.exe).Source }
 }
 function Invoke-Compiler($tool, [string[]]$options) {
@@ -10,7 +13,8 @@ function Invoke-Compiler($tool, [string[]]$options) {
     if ($LASTEXITCODE) { throw "$tool failed" }
 }
 New-Item -ItemType Directory build -Force | Out-Null
-if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools,docs -Recurse -File -ErrorAction Ignore | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+if ($RefreshFont -or !(Test-Path build/fontmono.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/fontmono.bin).LastWriteTime)) { & ./tools/fontmono.ps1 }
 $flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
 function New-Binary($name,$sources,$link,[switch]$Kernel64) {
     $objs = foreach($src in $sources){
@@ -22,7 +26,7 @@ function New-Binary($name,$sources,$link,[switch]$Kernel64) {
         $obj
     }
     $em=if($Kernel64){'elf_x86_64'}else{'elf_i386'}
-    Invoke-Compiler ld.lld (@('-m',$em,'--build-id=none','-o',"build/$name.elf")+$link+@($objs))
+    Invoke-Compiler ld.lld (@('-m',$em,'--build-id=none','--image-base=0','-o',"build/$name.elf")+$link+@($objs))
     Invoke-Compiler llvm-objcopy @('-O','binary',"build/$name.elf","build/$name.bin")
 }
 New-Binary boot @('boot/start.S') @('-Ttext=0x7c00')
@@ -61,11 +65,12 @@ New-StatkyModule Memo.stx user/notes.c 0x4000000 app
 New-StatkyModule Atlas.stx user/files.c 0x4000000 app
 New-StatkyModule Pulse.stx user/taskmgr.c 0x4000000 app
 New-StatkyModule Settings.stx user/settings.c 0x4000000 app
-New-StatkyModule Tools.stx build/bl.c 0x4000000 app
+New-StatkyModule Tools.stx user/tools.c 0x4000000 app
 New-StatkyModule Viewer.stx user/viewer.c 0x4000000 app
 New-StatkyModule Terminal.stx user/terminal.c 0x4000000 app
 New-StatkyModule Bench.stx user/bench.c 0x4000000 app
 New-StatkyModule Package.stx user/package.c 0x4000000 app
+New-StatkyModule Browser.stx user/browser.c 0x4000000 app
 New-StatkyModule NetSvc.stx user/netsvc.c 0x4000000 app
 New-StatkyModule Hello.stx user/hello.c 0x4000000 app
 New-StatkyModule ClickLab.stx user/clicklab.c 0x4000000 app
@@ -94,7 +99,12 @@ $payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")
 if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 262144) {throw 'Invalid image layout'}
 function New-Volume($offsetSectors,$mods){
     $vol="$PWD\build\vol.img"
-    & node tools/mkfs.js $vol 63 "--mbr=1024" @($mods | ForEach-Object { "$($_[0])=$($_[1])" }) | Out-Host
+    $rel=@($mods | ForEach-Object {
+        $p=$_[0]
+        if($p.StartsWith($PWD.Path+'\')){$p=$p.Substring($PWD.Path.Length+1)}
+        "$p=$($_[1])"
+    })
+    & node tools/mkfs.js $vol 63 "--mbr=1024" @rel 2>&1 | Out-Host
     if ($LASTEXITCODE) {throw "mkfs failed"}
     $bytes=[IO.File]::ReadAllBytes($vol)
     $off=$offsetSectors*512
@@ -125,6 +135,8 @@ $mods=@(
     @("$PWD\build\system\Terminal.stx",'/System/Apps/Terminal.stx'),
     @("$PWD\build\system\Bench.stx",'/System/Apps/Bench.stx'),
     @("$PWD\build\system\Package.stx",'/System/Apps/Package.stx'),
+    @("$PWD\build\system\Browser.stx",'/System/Apps/Browser.stx'),
+    @("$PWD\docs\demo.html",'/System/Docs/demo.html'),
     @("$PWD\build\system\NetSvc.stx",'/System/Apps/NetSvc.stx'),
     @("$PWD\build\system\Hello.stx",'/System/Apps/Hello.stx')
 )
@@ -143,7 +155,7 @@ $mods+=,@("$PWD/linux/welcome.txt",'/Linux/welcome.txt')
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIC','-Os','-Wall','-Werror','-c','linux/libstatky.c','-o','build/libstatky.o')
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-soname','libstatky.so','--build-id=none','-o','build/libstatky.so','build/libstatky.o')
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-Os','-Wall','-Werror','-c','linux/dynmain.c','-o','build/dynmain.o')
-Invoke-Compiler clang @('--target=x86_64-linux-gnu','-nostdlib','-no-pie','-Wl,--image-base=0x400000,-build-id=none','-o','build/dynmain.elf','build/linux-start.o','build/dynmain.o','build/libstatky.so')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-nostdlib','-no-pie','--image-base=0x400000','--build-id=none','-o','build/dynmain.elf','build/linux-start.o','build/dynmain.o','build/libstatky.so')
 $mods+=,@("$PWD/build/dynmain.elf",'/Linux/bin/dynmain.elf')
 $mods+=,@("$PWD/build/libstatky.so",'/Linux/lib/libstatky.so')
 $image=$null

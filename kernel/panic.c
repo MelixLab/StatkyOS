@@ -29,6 +29,7 @@ static void field(int y,const char *s,u32 value){
 }
 void fatal(const char *reason,unsigned v,unsigned error,unsigned ip,unsigned address,unsigned pid){
     asm volatile("cli; cld");
+    if(video.panic_begin)video.panic_begin();
     logline("STATKY STOP");logline(reason);
     screen=(volatile u32*)video.base;
     vw=video.width?video.width:WIDTH;vh=video.height?video.height:HEIGHT;
@@ -47,6 +48,7 @@ void fatal(const char *reason,unsigned v,unsigned error,unsigned ip,unsigned add
     if(v==14)field(450,"Fault address",address);
     if(pid!=~0u)field(498,"Active PID",pid);
     if(screen)print(104,604,"Press R to restart the virtual machine.",2);
+    if(video.panic_flush)video.panic_flush();
     // The panels above wrote straight into VRAM, which does not refresh by
     // itself on VMware/QEMU SVGA. Flush the whole frame through the display
     // driver so the blue screen actually shows up.

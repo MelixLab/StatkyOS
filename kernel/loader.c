@@ -1,6 +1,7 @@
 #include "drivers.h"
 #include "../drivers/io.h"
 // STX / SKD, Linux ELF and older Statky client images from StatFS.
+
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
 unsigned loaded_pe32; // 1 when the last loaded module is a 32-bit PE32 image
 unsigned sectors;
@@ -234,9 +235,10 @@ u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *p
     if(h[0]==0x31585453 || h[0]==0x31444b53){
         // STX1 user image or SKD1 kernel driver. All offsets are relative to base.
         u32 entry=h[3],code=h[4],rw=h[5],file=h[6],mem=h[7];
-        if(h[0]!=(pt?0x31585453u:0x31444b53u) || h[1]!=1 || h[2]!=base ||
-           entry<4096 || entry>=code || code>rw || (rw&4095) ||
-           rw>file || file!=size || file>mem || mem>limit)return 0;
+        if(h[0]!=(pt?0x31585453u:0x31444b53u) || h[1]!=1 || h[2]!=base)return 0;
+        if(entry<4096 || entry>=code || code>rw || (rw&4095) || rw>file)return 0;
+        if(file!=size)return 0;
+        if(file>mem || mem>limit)return 0;
         if(fs_read_at(vol,inode,4096,(void*)(dest+4096),file-4096)<0)return 0;
         for(unsigned i=file;i<mem;i++)*(u8*)(dest+i)=0;
         if(pt)for(unsigned i=0;i<rw;i+=4096)pt[i>>12]&=~2ULL;
@@ -258,7 +260,7 @@ u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *p
     unsigned opt=pe+24,magic=*(u16*)(buf+opt);
     int pe64=magic==0x20b;
     unsigned optional=*(u16*)(buf+pe+20);
-    if((pt && pe64) || optional<(pe64?128u:112u) || optional>head-opt)return 0;
+    if(optional<(pe64?128u:112u) || optional>head-opt)return 0;
     if(pe64!=(mach==0x8664) || (mach!=0x14c && mach!=0x8664) || !(magic==0x10b || pe64))return 0;
     if(*(u32*)(buf+opt+(pe64?24:28))!=base || *(u32*)(buf+opt+32)!=4096 ||
        *(u32*)(buf+opt+56)>limit || *(u32*)(buf+opt+60)<2 ||

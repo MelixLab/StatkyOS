@@ -35,8 +35,8 @@ static int order[ORDER_N];
 static AppList apps;
 static unsigned shown[TASK_SLOTS];
 static const char *titles[]={"桌面","活动监视器","便笺","文件管理器","切换壁纸","设置","工具","文件查看器","桌面","测试","终端","包管理中心"};
-static int dock[TASK_SLOTS]={3,1,2,5,6,10,11,4};
-static int lift[TASK_SLOTS],dockCount=8;
+static int dock[TASK_SLOTS]={3,1,2,5,6,10,11,4,BROWSER_SLOT};
+static int lift[TASK_SLOTS],dockCount=9;
 enum { ANIM_NONE=0, ANIM_OPEN, ANIM_MIN, ANIM_CLOSE };
 static const unsigned animDur[]={0,22,20,16};
 static unsigned animKind[PKG_SLOTS],anim[PKG_SLOTS];
@@ -344,9 +344,13 @@ static int scale_for(int w,int h){
 }
 static int scaled(int n){return (n*windowScale+512)/1024;}
 static int win_w(Window *p){return scaled(p->w);}
-// The Terminal (slot 10) has no system title bar: its tab strip lives in its
-// own surface and is painted by the app itself.
-static int chrome_h(Window *p){return (p-win)==10?0:46;}
+// The Terminal (slot 10) and the WebDeck browser have no system title bar:
+// their own tab strip is the top row of the window and holds the controls.
+static int browser_win(Window *p){
+    int i=(int)(p-win);
+    return i>=APP_FIRST && i<TASK_SLOTS && (i==BROWSER_SLOT || apps.slot[i].window.icon==21);
+}
+static int chrome_h(Window *p){return ((p-win)==10 || browser_win(p))?0:46;}
 static int win_h(Window *p){return scaled(p->h+chrome_h(p));}
 static int title_control(Window *p,int x,int y){
     int w=win_w(p),h=win_h(p);
@@ -458,9 +462,9 @@ static void draw_window(int i,Window *cover){
         target(frame,w,h);
         const u32 *src=i==5?(const void*)SETBUF:i==6?(const void*)TOOLSBUF:i==7?(const void*)VIEWBUF:i==10?(const void*)TERMBUF:
             i==11?(const void*)PACKBUF:i>=APP_FIRST?(const void*)APPBUF(i):i==PKG_SLOT0?(const void*)PKGBUF0:pkg_slot(i)?(const void*)PKGBUF1:(const void*)(TM+(i-1)*SIZE);
-        if(i==10){
-            // Terminal draws its own tab strip and its own controls: the whole
-            // surface is the window, no system title bar on top.
+        if(i==10 || browser_win(p)){
+            // Terminal / WebDeck browser draw their own tab strip and window
+            // controls in the top row: the whole surface is the window.
             blit(frame,src,p->w*p->h);
         }else{
         blit(frame+46*w,src,p->w*p->h);
@@ -648,8 +652,9 @@ static void render_desktop(void){
     for(int i=0;i<dockCount;i++){
         int x=dock_icon_x(i),id=dock[i];
         int running=id!=4 && win[id].visible;
-        if(hover==i || (running && focus==id))box(x+24-tile/2,by+5,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
-                 icon(x+24-size/2,by+26-size/2,app_icon(id),size);
+        int rise=(lift[i]*4+3)/7;
+        if(hover==i || (running && focus==id))box(x+24-tile/2,by+5-rise/2,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
+        icon(x+24-size/2,by+26-size/2-rise,app_icon(id),size);
         if(running){
             int w=focus==id?16:6;
             box(x+24-w/2,by+44,w,3,1,focus==id?BLUE:0x838c96);
@@ -658,14 +663,15 @@ static void render_desktop(void){
     int sx=dock_start_x();
     if(startOpen || start_hover(mx,my))box(sx+24-tile/2,by+5,tile,42,5,WHITE);
     icon(sx+24-size/2,by+26-size/2,0,size);
-    if(hover>=0 && lift[hover]>=6){
+    if(hover>=0 && lift[hover]>=4){
         int x=dock_icon_x(hover),id=dock[hover];
         int w=id>=PKG_SLOT0?text_w(title_of(id),14,8)+26:id==2?54:id==4?84:id==5?66:id==6?54:id==10?42:98;
         int tx=x+24-w/2;
         if(tx<6)tx=6;
         if(tx+w>sw-6)tx=sw-6-w;
-        box(tx,by-44,w,33,11,0x17233b);
-        label(tx+13,by-39,title_of(id),WHITE,0);
+        int ty=by-44+(7-lift[hover])*3;
+        box(tx,ty,w,33,11,0x17233b);
+        label(tx+13,ty+5,title_of(id),WHITE,0);
     }
 
 }
@@ -851,9 +857,9 @@ static void resolve_ask(int choice){
 // Start menu: search, pinned apps and a power button with a submenu.
 // Installed packages join the pinned list automatically: the kernel reports
 // their slot and name in Stats.
-static const int startApps[]={1,2,3,5,6,7,10,11};
-static const char *startKeys[]={"pulse","memo","atlas","settings","tools","viewer","terminal","package"};
-#define PIN_N 8
+static const int startApps[]={1,2,3,5,6,7,10,11,BROWSER_SLOT};
+static const char *startKeys[]={"pulse","memo","atlas","settings","tools","viewer","terminal","package","browser"};
+#define PIN_N 9
 #define START_N (PIN_N+PKG_MAX)
 #define SM_W 440
 #define SM_H 536
@@ -1072,7 +1078,7 @@ static void open_window(int i){
 // A first frame publishes a window. Minimized windows stay in the dock.
 static void sync_apps(void){
     call(APPINFO,(u32)&apps);
-    int count=8;
+    int count=9;
     for(int i=PKG_SLOT0;i<TASK_SLOTS;i++){
         Process *p=&st.proc[i];
         if(!p->alive || !p->updates)continue;
@@ -1089,8 +1095,12 @@ static void sync_apps(void){
                 open_window(i);
             }
         }
-        if(dock[count]!=i)refresh=1;
-        dock[count++]=i;
+        int have=0;
+        for(int k=0;k<count;k++)if(dock[k]==i){have=1;break;}
+        if(!have){
+            if(dock[count]!=i)refresh=1;
+            dock[count++]=i;
+        }
     }
     if(count!=dockCount){dockCount=count;hover=-1;refresh=1;}
 }
@@ -1106,7 +1116,7 @@ static void close_window(int i){
     if(!p->visible && animKind[i]==ANIM_NONE)return;
     // Closing a package window stops its process; the store decides whether
     // to keep it installed. System apps keep running (minimised) as before.
-    if(i>=PKG_SLOT0 && st.proc[i].alive)call(CONTROL,ACTION(i,STOP)|(st.proc[i].instance<<16));
+    if(i>=PKG_SLOT0 && i!=BROWSER_SLOT && st.proc[i].alive)call(CONTROL,ACTION(i,STOP)|(st.proc[i].instance<<16));
     animKind[i]=ANIM_CLOSE;anim[i]=st.uptime;p->visible=0;
     if(drag==i)drag=0;
     finish_focus(i);refresh=1;
@@ -1132,6 +1142,14 @@ static void click(void){
             if(x>=p->w-50)close_window(i);
             else if(x>=p->w-92)minimize_window(i);
             else{drag=i;dx=mx-p->x;dy=my-p->y;}
+        }else if(browser_win(p) && y<36){
+            // Edge-style immersive tab strip: controls live at the right end;
+            // tabs and the new-tab button receive clicks themselves, while the
+            // empty strip right of the tabs (x >= 676) drags the window.
+            if(x>=p->w-50)close_window(i);
+            else if(x>=p->w-92)minimize_window(i);
+            else if(x>=676){drag=i;dx=mx-p->x;dy=my-p->y;}
+            else post_event(i,(rclick?RIGHT:0)|CLICK|x|(y<<12));
         }else if(y<ch){
             if(x>=p->w-50)close_window(i);
             else if(x>=p->w-92)minimize_window(i);
@@ -1552,11 +1570,12 @@ void app(void){
         if(!(m&0x1000000))drag=0;
         // The focused client is opaque and already on top. Preserve its rounded
         // bottom corners and the cursor, and avoid recompositing the desktop.
+        if(clientUpdate && chrome_h(win+clientUpdate)==0)refresh=1;
         if(clientUpdate && !refresh && m==old && !drag && !startOpen && !panel &&
            !powerMenu && !topmenu && !netmenu && !askFor && !msgOpen && !viewer &&
            !locked && !notifCount && windowScale==1024 && hover<0){
             Window *p=win+clientUpdate;
-            int x=p->x,y=p->y+46,w=p->w,h=p->h;
+            int x=p->x,y=p->y+chrome_h(p),w=p->w,h=p->h;
             if(x>=0 && y>=0 && x+w<=sw && y+h<=sh && h>9){
                 cursor(0);
                 const u32 *src=(const u32*)APPBUF(clientUpdate);

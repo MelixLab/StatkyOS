@@ -4,8 +4,8 @@
 // Layout inside a partition: superblock, inode table, block bitmap, data blocks.
 // Files are stored as a contiguous block extent recorded in the inode.
 
-#define INODES 256
-#define INODE_BLOCKS 26
+#define INODES 512
+#define INODE_BLOCKS 52
 #define MAX_BMAP 64
 #define FS_MAGIC "STATFS01"
 #define PART_TYPE 0x7a
@@ -43,7 +43,13 @@ static int streq(const char *a,const char *b){
 }
 static int slen(const char *s){int n=0;while(s[n])n++;return n;}
 
-// ---- ATA PIO ----
+// ---- ATA PIO / ISO RAM disk ----
+// El Torito ISO boot has no IDE disk: the boot loader copies the disk 0 image
+// to high memory (physical base at 0x504) and the kernel maps its ISO window
+// at virtual 0x10000000 (see core.c task page tables).
+#define ISO_MAGIC 0x314f5349u
+#define ISO_WINDOW 0x10000000u
+static int iso_mode(void){return *(volatile u32*)0x500==ISO_MAGIC;}
 static int ata_wait(u16 port,int drq){
     for(int n=0;n<200000;n++){
         u8 s=inb(port+7);
@@ -59,6 +65,16 @@ static u8 device(int vol){return (vol&1)?0xf0:0xe0;}
 // READ/WRITE then costs one command instead of one per 512 bytes. Without this
 // a sequential transfer is limited by per-command overhead, not by the drive.
 static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
+    if(iso_mode()){
+        if(vol || write)return 0;
+        u32 total=*(volatile u32*)0x508;
+        if(lba>=total || count>total-lba)return 0;
+        const volatile u8 *src=(const volatile u8*)(ISO_WINDOW+lba*512u);
+        u8 *dst=(u8*)buf;
+        for(u32 i=0;i<count*512u;i++)dst[i]=src[i];
+        sectors+=count;
+        return 1;
+    }
     if((unsigned)vol>=IDE_SLOTS || lba>=0x10000000u || count>0x10000000u-lba)return 0;
     u16 port=vol<2?0x1f0:0x170;
     while(count){
@@ -102,6 +118,17 @@ int ata_identify(int vol,DiskInfo *out){
     if((unsigned)vol>=IDE_SLOTS)return 0;
     u16 port=vol<2?0x1f0:0x170;
     zero(out,sizeof *out);
+    if(iso_mode()){
+        if(vol)return 0;
+        const char *m="Statky ISO 0.6";int i=0;
+        while(m[i] && i<40){out->model[i]=m[i];i++;}
+        const char *sn="STATKY-ISO-0001";
+        for(i=0;sn[i] && i<20;i++)out->serial[i]=sn[i];
+        out->sectors=*(volatile u32*)0x508;
+        out->type=1;
+        capacity[vol]=out->sectors;
+        return 1;
+    }
     outb(port+6,device(vol));
     for(int j=0;j<4;j++)inb(port+0x206);
     outb(port+2,0);outb(port+3,0);outb(port+4,0);outb(port+5,0);
@@ -134,6 +161,35 @@ int ata_identify(int vol,DiskInfo *out){
     return size!=0;
 }
 
+// ---- Ownership & permissions ---------------------------------------------
+// Old volumes leave the inode mode byte zero (it used to be padding). Treat
+// those entries as SYSTEM-owned with the default ACL; items in the system
+// tree on C: become protected, while folders on the personal volume D: let
+// any signed-in user create entries (each new entry is owned by its creator).
+static int under_system(VolumeState *v,u32 node){
+    u32 first=0,p=node;
+    for(int guard=0;p && p<INODES && guard<32;guard++){
+        if(p==0)break;
+        first=p;p=v->inode[p].parent;
+    }
+    return first>0 && v->inode[first].type==TYPE_DIR && streq(v->inode[first].name,"System");
+}
+static void migrate_attrs(VolumeState *v,int vol){
+    for(u32 i=0;i<INODES;i++){
+        Inode *n=&v->inode[i];
+        if(!n->type)continue;
+        if(n->mode==0){
+            n->owner=0;
+            n->mode=(u8)FM_DEFAULT;
+            n->flags=0;
+            if(vol==0 && i!=0 && under_system(v,i))n->flags=IF_PROTECTED;
+            if(vol==1 && n->type==TYPE_DIR)n->mode|=(FM_WRITE<<4);
+        }
+    }
+    Inode *root=&v->inode[0];
+    if(vol==1 && root->type==TYPE_DIR)root->mode|=(FM_WRITE<<4);
+}
+
 // ---- Mount ----
 static int fs_mount_vol(int vol){
     VolumeState *v=&vols[vol];
@@ -149,7 +205,7 @@ static int fs_mount_vol(int vol){
         if(!v->start || !v->sectors || v->start>=v->info.sectors || v->sectors>v->info.sectors-v->start)continue;
         if(!vol_read(vol,0,secbuf))continue;
         copyb(&v->sb,secbuf,sizeof v->sb);
-        static const char magic[8]=FS_MAGIC;
+        static const char magic[8]={'S','T','A','T','F','S','0','1'};
         int ok=1;for(int i=0;i<8;i++)if(((u8*)&v->sb.magic)[i]!=magic[i])ok=0;
         if(!ok || v->sb.version!=1 || v->sb.inodeCount!=INODES || v->sb.inodeBlocks!=INODE_BLOCKS)continue;
         if(v->sb.bitmapBlocks>MAX_BMAP || v->sb.blocks>v->sectors ||
@@ -163,6 +219,7 @@ static int fs_mount_vol(int vol){
         }
         for(u32 b=0;b<v->sb.bitmapBlocks;b++)
             if(!vol_read(vol,v->sb.bitmapStart+b,v->bitmap+b*512))return 0;
+        migrate_attrs(v,vol);
         v->present=1;v->dirtyBmap=0;
         return 1;
     }
@@ -309,6 +366,7 @@ int fs_table(int vol,u32 parent,FsReq *t){
         zero(e,sizeof *e);
         copyb(e->name,n->name,28);e->size=n->size;e->first=n->first;
         e->parent=n->parent;e->inode=i;e->type=n->type;e->used=1;
+        e->owner=n->owner;e->mode=n->mode;e->flags=n->flags;e->rsvd=0;
     }
     return 0;
 }
@@ -388,7 +446,7 @@ static int free_inode(int vol,int idx){
     zero(n,sizeof *n);
     return write_inode_block(vol,idx);
 }
-static int new_inode(int vol,u32 parent,const char *name,u8 type){
+static int new_inode(int vol,u32 parent,const char *name,u8 type,unsigned uid){
     VolumeState *v=&vols[vol];
     if(!name[0] || slen(name)>27)return -1;
     for(u32 i=1;i<INODES;i++)
@@ -400,6 +458,12 @@ static int new_inode(int vol,u32 parent,const char *name,u8 type){
     zero(n,sizeof *n);
     copyb(n->name,name,slen(name)+1);
     n->parent=parent;n->magic=INODE_MAGIC;n->type=type;
+    // New entries are owned by the creating account (SYSTEM uid 0 creates
+    // protected system items). Default ACL: owner read/write/delete/exec,
+    // everyone else read/exec only.
+    n->owner=(u8)uid;
+    n->mode=(u8)FM_DEFAULT;
+    n->flags=(uid==0)?(u8)IF_PROTECTED:0;
     if(!write_inode_block(vol,slot) || !flush_bitmap(vol))return -4;
     return slot;
 }
@@ -454,11 +518,11 @@ int fs_delete_tree(int vol,const char *path){
     if(delete_tree(vol,inode)<0)return -1;
     return flush_bitmap(vol)?0:-1;
 }
-int fs_create(int vol,u32 parent,const char *name,u8 type){
+int fs_create(int vol,u32 parent,const char *name,u8 type,unsigned uid){
     if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];
     if(parent>=INODES || v->inode[parent].type!=TYPE_DIR)return -1;
-    return new_inode(vol,parent,name,type);
+    return new_inode(vol,parent,name,type,uid);
 }
 int fs_delete(int vol,u32 inode){
     if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=INODES)return -1;
@@ -500,6 +564,88 @@ int fs_move(int vol,u32 inode,u32 parent,const char *name){
         if(i!=inode && v->inode[i].type && v->inode[i].parent==parent && streq(v->inode[i].name,name))return -2;
     n->parent=(u16)parent;
     zero(n->name,28);copyb(n->name,name,slen(name)+1);
+    if(!write_inode_block(vol,(int)inode))return -1;
+    return flush_bitmap(vol)?0:-1;
+}
+
+// Effective access check for a file/directory. SYSTEM (特殊权限) bypasses
+// everything; protected files reject even administrators until they take
+// ownership; otherwise the owner ACL wins, administrators manage any
+// unprotected entry, and other users only get what the "other" nibble grants
+// (folders on D: grant write so users can create their own entries).
+int fs_perm(int vol,u32 inode,unsigned uid,unsigned role,unsigned op){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=INODES)return 0;
+    Inode *n=&vols[vol].inode[inode];
+    if(!n->type)return 0;
+    if(role==ROLE_SYSTEM)return 1;
+    unsigned mode=n->mode,flags=n->flags;
+    int owner=(uid!=0 && uid==n->owner);
+    if(op==FM_READ){
+        if(owner && (mode&FM_READ))return 1;
+        if(mode&(FM_READ<<4))return 1;
+        if(role==ROLE_ADMIN && !(flags&IF_PROTECTED))return 1;
+        return 0;
+    }
+    if(flags&IF_PROTECTED)return 0;
+    if(op==FM_EXEC){
+        if(owner)return (mode&FM_EXEC)!=0;
+        if(mode&(FM_EXEC<<4))return 1;
+        return role==ROLE_ADMIN;
+    }
+    if(op==FM_WRITE){
+        if(owner)return (mode&FM_WRITE)!=0;
+        if(role==ROLE_ADMIN)return 1;
+        if(role<ROLE_USER)return 0;
+        return (mode&(FM_WRITE<<4))!=0;
+    }
+    if(op==FM_DELETE){
+        if(owner)return (mode&FM_DELETE)!=0;
+        if(role==ROLE_ADMIN)return 1;
+        if(role<ROLE_USER)return 0;
+        return n->type==TYPE_FILE && (mode&(FM_DELETE<<4))!=0;
+    }
+    return 0;
+}
+int fs_attr(int vol,u32 inode,FsReq *r){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(!n->type)return -1;
+    copyb(r->name,n->name,28);r->name[27]=0;
+    r->size=n->size;r->first=n->first;r->blocks=n->blocks;
+    r->parent=n->parent;r->type=n->type;
+    r->ownerUid=n->owner;r->mode=n->mode;r->flags=n->flags;
+    char base[64];base[0]=0;
+    if(inode==0){base[0]='/';base[1]=0;}
+    else dir_path(v,n->parent,base,sizeof base);
+    int bl=slen(base),nl=slen(n->name),o=0;
+    for(int i=0;i<bl && o<63;i++)r->path[o++]=base[i];
+    if(o==0){r->path[o++]='/';}
+    if(inode!=0){
+        if(o==0 || r->path[o-1]!='/'){if(o<63)r->path[o++]='/';}
+        for(int i=0;i<nl && o<63;i++)r->path[o++]=n->name[i];
+    }
+    r->path[o]=0;
+    return 0;
+}
+int fs_chmod(int vol,u32 inode,unsigned mode){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(!n->type)return -1;
+    // ACL nibbles (owner 0..2, other 4..6); execute bits are kept as-is.
+    n->mode=(u8)((n->mode&0x88u)|(mode&0x77u));
+    if(!write_inode_block(vol,(int)inode))return -1;
+    return flush_bitmap(vol)?0:-1;
+}
+int fs_takeover(int vol,u32 inode,unsigned uid){
+    if(vol<0||vol>=IDE_SLOTS||!vols[vol].present||inode==0||inode>=INODES)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(!n->type)return -1;
+    n->owner=(u8)uid;
+    n->flags=(uid==0)?(u8)IF_PROTECTED:0;
+    n->mode=(u8)((n->mode&0xF0u)|0x0Fu); // new owner gets full control
     if(!write_inode_block(vol,(int)inode))return -1;
     return flush_bitmap(vol)?0:-1;
 }
@@ -635,7 +781,7 @@ int temp_io(unsigned i,unsigned op,FsReq *r){
             if(size){
                 if(!alloc_run(v,need,&first))continue;
             }
-            int ino=fs_create(v,0,name,FS_FILE);
+            int ino=fs_create(v,0,name,FS_FILE,0);
             if(ino<=0)continue;
             if(!size)mark_run(v,0,0,0);          // keeps the compiler honest; no-op
             n=ino;useVol=v;

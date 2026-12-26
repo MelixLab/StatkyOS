@@ -4,16 +4,20 @@
 // (TERMSUBMIT / TERMREAD) to run command lines and read the output back.
 static u32 surface[TW*TH];
 static Stats st;
-static FsReq dreq, rreq;
+static FsReq dreq, rreq, areq;
 
-#define COLS 100
+#define COLS 80
 #define ROWS 20
 #define LINES 400
 #define LINE_H 20
-static char scr[LINES][COLS+1];
-static u8 scrKind[LINES];         // 0 output, 1 error, 2 prompt, 3 input echo
+#define CELL_W 10
+#define MAXB 200
+extern const u8 fontmono[];
+static char scr[LINES][MAXB];
+static u8 scrCol[LINES][MAXB];    // 0 = 用 scrKind 的默认色，否则调色板索引
+static u8 scrKind[LINES];         // 0 output, 1 error, 2 prompt, 3 input echo, 4 heading
 static int scrN, scrScroll;
-static char input[COLS+1];
+static char input[MAXB];
 static int inputN;
 static char cwd[64];
 static int cvol, cinode;
@@ -26,6 +30,25 @@ static int capN, capMax;
 
 static int slen(const char *s){int n=0;while(s[n])n++;return n;}
 static int lower(int c){return c>='A'&&c<='Z'?c+32:c;}
+static void cathex(char *d,int *n,unsigned v,int digits){
+    const char *hx="0123456789abcdef";
+    for(int i=digits-1;i>=0;i--){if(*n<250)d[(*n)++]=hx[(v>>(i*4))&15];}
+    d[*n]=0;
+}
+static int parse_word(const char **p,char *out,int max){
+    while(**p==' ' || **p=='\t')(*p)++;
+    int n=0;
+    while(**p && **p!=' ' && **p!='\t' && n<max-1){out[n++]=**p;(*p)++;}
+    out[n]=0;
+    return n;
+}
+static const char *role_name(unsigned r){return r==ROLE_SYSTEM?"特殊权限":r==ROLE_ADMIN?"管理员":r==ROLE_USER?"普通用户":"来宾";}
+static void acct_zero(AccountReq *r){
+    u8 *b=(u8*)r;for(unsigned i=0;i<sizeof *r;i++)b[i]=0;
+}
+// Set while Terminal serves a TERMSUBMIT mailbox command: account management
+// and session changes are refused for non-interactive callers.
+static int inApi;
 static int scmp(const char *a,const char *b){
     while(*a && lower(*a)==lower(*b)){a++;b++;}
     return lower(*a)-lower(*b);
@@ -50,14 +73,31 @@ static int endsWith(const char *s,const char *t){
 }
 
 // ---- console buffer -------------------------------------------------------
-static void out_line(const char *s,int kind){
+// UTF-8 解码：返回码点并写回字节数。终端按 80 列等宽网格排版，中文占 2 列。
+static int utf_cp(const char *s,int *len){
+    const u8 *p=(const u8*)s;
+    if(p[0]<0x80){*len=1;return p[0];}
+    if((p[0]&0xE0)==0xC0 && p[1]){*len=2;return ((p[0]&31)<<6)|(p[1]&63);}
+    if((p[0]&0xF0)==0xE0 && p[1] && p[2]){*len=3;return ((p[0]&15)<<12)|((p[1]&63)<<6)|(p[2]&63);}
+    *len=1;return '?';
+}
+static int cp_cells(int cp){return cp>=0x2E80?2:1;}
+static int dispw(const char *s){
+    int w=0;
+    while(*s){int l,cp=utf_cp(s,&l);w+=cp_cells(cp);s+=l;}
+    return w;
+}
+static void push_raw(const char *s,int n,int kind,const u8 *cols){
+    if(n>MAXB-1)n=MAXB-1;
     if(scrN>=LINES){
-        for(int i=1;i<LINES;i++){copyb(scr[i-1],scr[i],COLS+1);scrKind[i-1]=scrKind[i];}
+        for(int i=1;i<LINES;i++){
+            copyb(scr[i-1],scr[i],MAXB);copyb(scrCol[i-1],scrCol[i],MAXB);
+            scrKind[i-1]=scrKind[i];
+        }
         scrN=LINES-1;
     }
-    int n=0;
-    while(*s && n<COLS)scr[scrN][n++]=*s++;
-    scr[scrN][n]=0;
+    copyb(scr[scrN],s,n);scr[scrN][n]=0;
+    if(cols)copyb(scrCol[scrN],cols,n);else for(int i=0;i<n;i++)scrCol[scrN][i]=0;
     scrKind[scrN]=(u8)kind;
     scrN++;
     if(capBuf){
@@ -65,24 +105,31 @@ static void out_line(const char *s,int kind){
         if(capN<capMax-2)capBuf[capN++]='\n';
     }
 }
-// Print text, wrapping at the console width. kind: 0 output, 1 error.
+static void out_line(const char *s,int kind){
+    int n=slen(s);if(n>MAXB-1)n=MAXB-1;
+    push_raw(s,n,kind,0);
+}
+// Print text, wrapping at display column 80 without splitting UTF-8 sequences.
 static void out(const char *s,int kind){
-    char line[COLS+1];int n=0;
+    char line[MAXB];int n=0,col=0;
     while(*s){
         if(*s=='\n'){
-            line[n]=0;
             if(n)out_line(line,kind);
-            n=0;s++;continue;
+            n=0;col=0;s++;continue;
         }
         if(*s=='\r'){s++;continue;}
-        if(n>=COLS){line[n]=0;out_line(line,kind);n=0;}
-        line[n++]=*s++;
+        int l,cp=utf_cp(s,&l),w=cp_cells(cp);
+        if(col+w>COLS || n+l>=MAXB-1){
+            line[n]=0;out_line(line,kind);
+            n=0;col=0;
+        }
+        for(int i=0;i<l;i++)line[n++]=*s++;
+        col+=w;
     }
     if(n){line[n]=0;out_line(line,kind);}
 }
 static void err2(const char *a,const char *b){
     char s[256];int n=0;cat(s,&n,a);cat(s,&n,b);out(s,1);
-    dialog("终端",s,MSG_ERROR);
 }
 
 // ---- filesystem helpers ---------------------------------------------------
@@ -134,9 +181,11 @@ static int resolve_at(int vol,const char *want,const char *basePath,int *outInod
     }
     if(outInode)*outInode=node;
     if(outPath){
-        dreq.vol=vol;dreq.parent=node;dreq.count=0;dreq.result=0;
-        if(call(FSTABLE,(u32)&dreq) || dreq.result<0)return -1;
-        norm_path(outPath,dreq.path);
+        // FSATTR returns the absolute path for both files and directories
+        // (a file cannot be passed to FSTABLE, which lists a directory).
+        areq.vol=vol;areq.inode=(u32)node;areq.result=0;
+        if(call(FSATTR,(u32)&areq) || areq.result<0)return -1;
+        norm_path(outPath,areq.path);
     }
     return 0;
 }
@@ -278,6 +327,72 @@ static void do_mkdir(const char *name){
     call(FSMKDIR,(u32)&dreq);
     if(dreq.result<0){err2("新建目录失败: ",name);lastError=1;}
 }
+static void do_touch(const char *name){
+    if(!name || !name[0]){out("用法: touch <文件>",1);lastError=1;return;}
+    areq.vol=cvol;areq.parent=(u32)cinode;areq.type=FS_FILE;areq.result=0;
+    for(int k=0;k<28;k++)areq.name[k]=0;
+    int n=0;while(name[n] && name[n]!=' ' && n<27){areq.name[n]=name[n];n++;}
+    call(FSMKDIR,(u32)&areq);
+    if(areq.result==-2)return; // already exists
+    if(areq.result==-5){out("权限不足：无权在该目录创建文件。",1);lastError=1;return;}
+    if(areq.result<0){err2("无法创建: ",name);lastError=1;}
+}
+static void append_perms(char *b,int *n,unsigned bits){
+    int first=1;
+    if(bits&FM_READ){cat(b,n,first?"读":"/读");first=0;}
+    if(bits&FM_WRITE){cat(b,n,first?"写":"/写");first=0;}
+    if(bits&FM_DELETE){cat(b,n,first?"删除":"/删除");first=0;}
+    if(bits&FM_EXEC){cat(b,n,first?"运行":"/运行");first=0;}
+    if(first)cat(b,n,"无");
+}
+static void do_stat(const char *name){
+    if(!name || !name[0]){out("用法: stat <文件或目录>",1);lastError=1;return;}
+    int node;char np[64];
+    if(resolve_at(cvol,name,cwd,&node,np)<0){err2("找不到: ",name);lastError=1;return;}
+    areq.vol=cvol;areq.inode=(u32)node;areq.result=0;
+    if(call(FSATTR,(u32)&areq) || areq.result<0){out("无法读取属性。",1);lastError=1;return;}
+    char b[220];int n=0;
+    cat(b,&n,"  名称: ");cat(b,&n,areq.name);
+    cat(b,&n,areq.type==FS_DIR?"  [文件夹]":"  [文件]");out(b,0);
+    n=0;cat(b,&n,"  位置: ");cat(b,&n,areq.path);out(b,0);
+    n=0;cat(b,&n,"  大小: ");catn(b,&n,areq.size);cat(b,&n," 字节   占用: ");
+    catn(b,&n,areq.blocks*512);cat(b,&n," 字节");out(b,0);
+    n=0;cat(b,&n,"  所有者: ");cat(b,&n,areq.ownerName);cat(b,&n,"（");
+    cat(b,&n,role_name(areq.ownerRole));cat(b,&n,"）  UID ");catn(b,&n,areq.ownerUid);out(b,0);
+    n=0;cat(b,&n,"  权限: 所有者[");append_perms(b,&n,areq.mode&15);
+    cat(b,&n,"]  其他用户[");append_perms(b,&n,(areq.mode>>4)&15);cat(b,&n,"]");
+    if(areq.flags&IF_PROTECTED)cat(b,&n,"  [受系统保护]");
+    out(b,0);
+}
+static void do_takeown(const char *name){
+    if(!name || !name[0]){out("用法: takeown <文件或目录>",1);lastError=1;return;}
+    int node;char np[64];
+    if(resolve_at(cvol,name,cwd,&node,np)<0){err2("找不到: ",name);lastError=1;return;}
+    areq.vol=cvol;areq.inode=(u32)node;areq.result=0;
+    if(call(FSTAKEOVER,(u32)&areq) || areq.result<0){
+        out(areq.result==-5?"取得所有权失败：需要管理员或特殊权限。":"取得所有权失败。",1);
+        lastError=1;return;
+    }
+    out("已取得所有权，现在可以修改权限或删除该对象。",0);
+}
+static void do_chmod(const char *rest){
+    const char *q=rest;
+    char name[64],own[8],oth[8];
+    if(!parse_word(&q,name,sizeof name) || !parse_word(&q,own,sizeof own) || !parse_word(&q,oth,sizeof oth)){
+        out("用法: chmod <文件> <所有者权限> <其他用户权限>  (1=读 2=写 4=删除，如 7 1)",1);
+        lastError=1;return;
+    }
+    int o=0,t=0;
+    for(int k=0;own[k];k++){if(own[k]<'0'||own[k]>'7'){out("权限值应为 0-7 的数字。",1);lastError=1;return;}o=o*8+(own[k]-'0');}
+    for(int k=0;oth[k];k++){if(oth[k]<'0'||oth[k]>'7'){out("权限值应为 0-7 的数字。",1);lastError=1;return;}t=t*8+(oth[k]-'0');}
+    int node;char np[64];
+    if(resolve_at(cvol,name,cwd,&node,np)<0){err2("找不到: ",name);lastError=1;return;}
+    areq.vol=cvol;areq.inode=(u32)node;areq.mode=(u32)(o|(t<<4));areq.result=0;
+    call(FSCHMOD,(u32)&areq);
+    if(areq.result==-5){out("修改权限失败：需要是文件所有者或拥有特殊权限。",1);lastError=1;return;}
+    if(areq.result<0){out("修改权限失败。",1);lastError=1;return;}
+    out("权限已更新。",0);
+}
 static int run_program(const char *name,const char *args){
     int vol=cvol,node,bare=1;
     const char *base=cwd;
@@ -368,6 +483,7 @@ static void run_script(const char *name){
         if(line[0]=='@'){                    // @ line: strip the at sign
             for(int i=0;i+1<=slen(line);i++)line[i]=line[i+1];
         }
+        if(echoOn)out(line,3);
         runLine(line);
         if(exitReq)break;
     }
@@ -452,7 +568,80 @@ static void do_for(char *rest){
     }
 }
 
+static void help_head(const char *s){out(s,4);}
+static void help_add(char *b,int *n,u8 *cols,const char *s,int color){
+    while(*s && *n<MAXB-2){b[*n]=*s++;cols[*n]=(u8)color;(*n)++;}
+}
+static void help_row(const char *cmd,const char *desc){
+    char b[MAXB];u8 c[MAXB];int n=0,col=0;
+    help_add(b,&n,c,cmd,5);
+    col=dispw(cmd);
+    if(col<32){while(col<32 && n<MAXB-2){b[n]=' ';c[n]=0;n++;col++;}}
+    else{help_add(b,&n,c,"  ",0);col+=2;}
+    int avail=COLS-32;
+    int lineCol=0;
+    const char *s=desc;
+    while(*s){
+        int l,cp=utf_cp(s,&l),cw=cp_cells(cp);
+        if(lineCol+cw>avail && lineCol>0){
+            push_raw(b,n,0,c);
+            n=0;lineCol=0;
+            while(lineCol<32 && n<MAXB-2){b[n]=' ';c[n]=0;n++;lineCol++;}
+        }
+        for(int i=0;i<l && n<MAXB-2;i++){b[n]=s[i];c[n]=0;n++;}
+        s+=l;lineCol+=cw;
+    }
+    push_raw(b,n,0,c);
+}
+static void do_help(void){
+    help_head("=== Statky 终端指令帮助（不区分大小写）===");
+    help_head("[系统与窗口]");
+    help_row("/help, help","显示本帮助：全部指令与中文说明");
+    help_row("ver","查看系统与终端版本");
+    help_row("date","显示当前日期和时间");
+    help_row("cls","清空屏幕");
+    help_row("gpu","查看显卡、显存与 3D 合成状态");
+    help_row("tasklist","列出正在运行的应用和内存占用");
+    help_row("exit","关闭终端");
+    help_row("pause","脚本暂停，等待按键继续");
+    help_head("[文件与目录]");
+    help_row("dir [路径], ls","列出目录内容");
+    help_row("cd <路径>","切换目录，支持 .. 返回上级");
+    help_row("type <文件>, cat","显示文本文件内容");
+    help_row("mkdir <目录>, md","新建文件夹");
+    help_row("touch <文件>","新建空文件");
+    help_row("del <路径>, rm","删除文件或空目录");
+    help_row("stat <路径>","查看大小、所有者与权限");
+    help_row("chmod <路径> <所有者> <其他>","修改权限位：1 读  2 写  4 删除（可相加）");
+    help_row("takeown <路径>","管理员/特殊权限取得所有权");
+    help_head("[账户与权限]");
+    help_row("whoami","显示当前账户与角色");
+    help_row("users","列出全部账户与角色");
+    help_row("login <账户> [密码]","切换登录账户");
+    help_row("logout","注销并切到只读来宾账户");
+    help_row("useradd <账户> <密码> [角色]","新建账户（需管理员）");
+    help_row("角色","user 普通用户 / admin 管理员 / system 特殊权限 / guest 来宾");
+    help_row("userdel <账户>","删除账户（需管理员）");
+    help_row("passwd <新密码>","修改自己的密码");
+    help_row("passwd <旧密码> <新密码>","校验旧密码后修改");
+    help_row("passwd <账户> <新密码>","管理员重置他人密码");
+    help_head("[磁盘、程序与脚本]");
+    help_row("c:, d:","切换到系统盘或 个人盘根目录");
+    help_row("run <程序>, start","启动应用，可省略 .exe 后缀（如 run bench）");
+    help_row("程序名.exe","直接运行当前目录或 /System/Apps 下的程序");
+    help_row("msgbox <文本>","弹出消息框；可加 /error 显示错误样式");
+    help_row("脚本.cmd/.sh/.bat","直接运行脚本");
+    help_row("echo 文本","输出文本；echo off/on 开关回显");
+    help_row("set 名称=值","设置变量，用 %名称% 引用");
+    help_row("if ...","if exist 文件 指令 / if 值1==值2 指令，支持 not");
+    help_row("for %%x in (列表) do 指令","逐项循环执行");
+    help_row("goto 标签","跳转到 :标签（仅脚本）");
+    help_row("rem 文本","注释，不执行");
+    help_row("@指令","脚本中静默该行命令");
+    out("示例：/help   dir D:\\   login Guest   滚轮上翻可查看历史",8);
+}
 static int runLine(const char *raw){
+
     char expanded[240];
     expand(expanded,raw);
     char line[240];int ln=0;
@@ -465,9 +654,9 @@ static int runLine(const char *raw){
     char *cmd=line+s;
     if(cmd[0]=='@'){cmd++;while(*cmd==' ')cmd++;}
 
-    char tok[TERM_CMD+1];int tn=0;
+    char tok[64];int tn=0;
     const char *p=cmd;
-    while(*p && *p!=' ' && *p!='\t' && tn<TERM_CMD)tok[tn++]=*p++;
+    while(*p && *p!=' ' && *p!='\t' && tn<63)tok[tn++]=*p++;
     tok[tn]=0;
     while(*p==' ' || *p=='\t')p++;
     char *rest=(char*)p;
@@ -481,7 +670,8 @@ static int runLine(const char *raw){
         cvol=v;cinode=0;cwd[0]='/';cwd[1]=0;
         return 0;
     }
-    if(!scmp(tok,"dialog")){
+    if(!scmp(tok,"help") || !scmp(tok,"/help")){do_help();return 0;}
+    if(!scmp(tok,"msgbox") || !scmp(tok,"dialog")){
         unsigned kind=MSG_INFO;
         char flag[8];int k=0;
         while(rest[k] && rest[k]!=' ' && rest[k]!=9 && k<7){flag[k]=rest[k];k++;}
@@ -497,6 +687,156 @@ static int runLine(const char *raw){
         if(result)out(result==-2?"弹窗队列已满":"消息内容无效",1);
         return lastError=result!=0;
     }
+    if(!scmp(tok,"cls") || !scmp(tok,"clear")){scrN=0;scrScroll=0;return 0;}
+    if(!scmp(tok,"ver") || !scmp(tok,"version")){out("Statky OS 0.6  [版本 0.6.0]   终端 0.6  (x86-64 内核 / 多账户权限)",0);return 0;}
+    if(!scmp(tok,"whoami")){
+        AccountInfo info;
+        for(unsigned k=0;k<sizeof info;k++)((u8*)&info)[k]=0;
+        int role=call(WHOAMI,(u32)&info);
+        char b[80];int n=0;
+        cat(b,&n,info.name);
+        cat(b,&n,"  [");cat(b,&n,role_name(role>=0?(unsigned)role:0));cat(b,&n,"]");
+        out(b,0);
+        return 0;
+    }
+    if(!scmp(tok,"users")){
+        static AccountList list;
+        call(USERS,(u32)&list);
+        char b[120];
+        for(int i=0;i<MAXACCT;i++){
+            AccountInfo *a=&list.item[i];
+            if(!a->name[0])continue;
+            int n=0;
+            cat(b,&n,"  ");cat(b,&n,a->name);
+            for(int k=slen(a->name);k<18;k++)cat(b,&n," ");
+            cat(b,&n,role_name(a->role));
+            if(a->flags&ACCT_BUILTIN)cat(b,&n,"  [内置]");
+            if(a->flags&ACCT_DISABLED)cat(b,&n,"  [已禁用]");
+            out(b,0);
+        }
+        return 0;
+    }
+    if(!scmp(tok,"gpu")){
+        call(QUERY,(u32)&st);
+        char b[140];int n=0;
+        cat(b,&n,"GPU: ");cat(b,&n,st.gpuName[0]?st.gpuName:"未检测到");
+        out(b,0);
+        n=0;cat(b,&n,"  供应商: ");cathex(b,&n,st.gpuVendor,4);
+        cat(b,&n,"  设备: ");cathex(b,&n,st.gpuDevice,4);
+        cat(b,&n,"  显存: ");catn(b,&n,st.gpuVramKB);cat(b,&n," KiB");
+        out(b,0);
+        n=0;cat(b,&n,"  2D 加速: ");cat(b,&n,st.gpuAccel?"可用 (FIFO 更新)":"软件帧缓冲");
+        cat(b,&n,"  当前模式: ");catn(b,&n,st.screenW);cat(b,&n,"x");catn(b,&n,st.screenH);
+        out(b,0);
+        n=0;cat(b,&n,"  3D 引擎 (SVGA3D): ");
+        if(st.gpu3dCap&1){
+            cat(b,&n,"硬件支持");
+            cat(b,&n,(st.gpu3dCap&2)?"（SVGA_CAP_3D + GB Objects）":"（仅 SVGA_CAP_3D）");
+            cat(b,&n,(st.gpu3dCap&4)?"，已启用":"，驱动未启用");
+        }else cat(b,&n,"不可用");
+        out(b,0);
+        n=0;cat(b,&n,"  合成后端: ");
+        cat(b,&n,(st.gpu3dCap&4)?"GPU 3D（SVGA3D GB 表面 + 屏幕目标）":"软件合成（2D FIFO）");
+        out(b,0);
+        return 0;
+    }
+    if(!scmp(tok,"login")){
+        if(inApi){out("login 只能在交互式终端中使用。",1);lastError=1;return 1;}
+        char nm[16],pw[ACCT_MAX_PASS];
+        nm[0]=pw[0]=0;
+        const char *q=rest;
+        if(!parse_word(&q,nm,sizeof nm)){out("用法: login <账户> [密码]",1);lastError=1;return 1;}
+        parse_word(&q,pw,sizeof pw);
+        AccountReq r;acct_zero(&r);
+        for(int k=0;k<15 && nm[k];k++)r.name[k]=nm[k];
+        for(int k=0;k<ACCT_MAX_PASS-1 && pw[k];k++)r.password[k]=pw[k];
+        call(AUTH,(u32)&r);
+        if(r.result<0){
+            out(r.result==-3?"登录失败次数过多，请稍后再试。":"用户名或密码错误。",1);
+            lastError=1;return 1;
+        }
+        call(QUERY,(u32)&st);
+        {char b[80];int n=0;cat(b,&n,"登录成功: ");cat(b,&n,r.name);cat(b,&n," (");cat(b,&n,role_name((unsigned)r.result));cat(b,&n,")");out(b,0);}
+        return 0;
+    }
+    if(!scmp(tok,"logout")){
+        if(inApi){out("logout 只能在交互式终端中使用。",1);lastError=1;return 1;}
+        // Drop to the unprivileged Guest account: no password, no write access.
+        AccountReq r;acct_zero(&r);
+        for(int k=0;k<5;k++)r.name[k]="Guest"[k];
+        call(AUTH,(u32)&r);
+        if(r.result<0){out("无法注销到来宾账户。",1);lastError=1;return 1;}
+        call(QUERY,(u32)&st);
+        out("已注销到来宾 (Guest) 账户，系统盘与个人盘均为只读。",0);
+        return 0;
+    }
+    if(!scmp(tok,"useradd")){
+        if(inApi){out("useradd 只能在交互式终端中使用。",1);lastError=1;return 1;}
+        char nm[16],pw[ACCT_MAX_PASS],rl[16];
+        nm[0]=pw[0]=rl[0]=0;
+        const char *q=rest;
+        if(!parse_word(&q,nm,sizeof nm)){out("用法: useradd <账户> <密码> [system|admin|user|guest]",1);lastError=1;return 1;}
+        parse_word(&q,pw,sizeof pw);
+        parse_word(&q,rl,sizeof rl);
+        AccountReq r;acct_zero(&r);
+        for(int k=0;k<15 && nm[k];k++)r.name[k]=nm[k];
+        for(int k=0;k<ACCT_MAX_PASS-1 && pw[k];k++)r.password[k]=pw[k];
+        r.role=ROLE_USER;
+        if(!scmp(rl,"system") || !scmp(rl,"special"))r.role=ROLE_SYSTEM;
+        else if(!scmp(rl,"admin"))r.role=ROLE_ADMIN;
+        else if(!scmp(rl,"guest"))r.role=ROLE_GUEST;
+        call(USERADD,(u32)&r);
+        if(r.result<0){
+            out(r.result==-2?"账户表已满，无法再创建。":"创建失败：需要管理员权限，或名称重复 / 无效。",1);
+            lastError=1;return 1;
+        }
+        {char b[80];int n=0;cat(b,&n,"已创建账户: ");cat(b,&n,nm);cat(b,&n," (");cat(b,&n,role_name(r.role));cat(b,&n,")");out(b,0);}
+        return 0;
+    }
+    if(!scmp(tok,"userdel")){
+        if(inApi){out("userdel 只能在交互式终端中使用。",1);lastError=1;return 1;}
+        char nm[16];nm[0]=0;
+        const char *q=rest;
+        if(!parse_word(&q,nm,sizeof nm)){out("用法: userdel <账户>",1);lastError=1;return 1;}
+        AccountReq r;acct_zero(&r);
+        for(int k=0;k<15 && nm[k];k++)r.name[k]=nm[k];
+        call(USERDEL,(u32)&r);
+        if(r.result<0){
+            out("删除失败：需要管理员权限，且不能删除内置账户、当前登录账户或最后一个管理员。",1);
+            lastError=1;return 1;
+        }
+        out("账户已删除。",0);
+        return 0;
+    }
+    if(!scmp(tok,"passwd")){
+        if(inApi){out("passwd 只能在交互式终端中使用。",1);lastError=1;return 1;}
+        char a1[ACCT_MAX_PASS],a2[ACCT_MAX_PASS];
+        a1[0]=a2[0]=0;
+        const char *q=rest;
+        if(!parse_word(&q,a1,sizeof a1)){out("用法: passwd <新密码>  |  passwd <旧密码> <新密码>  |  passwd <账户> <新密码>",1);lastError=1;return 1;}
+        parse_word(&q,a2,sizeof a2);
+        AccountReq r;acct_zero(&r);
+        r.role=ROLE_ADMIN;
+        if(!a2[0]){
+            for(int k=0;k<ACCT_MAX_PASS-1 && a1[k];k++)r.password[k]=a1[k];
+        }else{
+            static AccountList list;
+            call(USERS,(u32)&list);
+            int isAcct=0;
+            for(int i=0;i<MAXACCT;i++)if(list.item[i].name[0] && scmp(list.item[i].name,a1)==0){isAcct=1;break;}
+            if(isAcct){
+                for(int k=0;k<15 && a1[k];k++)r.name[k]=a1[k];
+                for(int k=0;k<ACCT_MAX_PASS-1 && a2[k];k++)r.password[k]=a2[k];
+            }else{
+                for(int k=0;k<ACCT_MAX_PASS-1 && a1[k];k++)r.old[k]=a1[k];
+                for(int k=0;k<ACCT_MAX_PASS-1 && a2[k];k++)r.password[k]=a2[k];
+            }
+        }
+        call(PASSWD,(u32)&r);
+        if(r.result<0){out("修改失败：需要管理员权限，或旧密码不正确。",1);lastError=1;return 1;}
+        out("密码已更新。",0);
+        return 0;
+    }
     if(!scmp(tok,"disks")){
         static DiskList drives;
         if(call(DISK_LIST,(u32)&drives))return lastError=1;
@@ -509,16 +849,6 @@ static int runLine(const char *raw){
         }
         return lastError=0;
     }
-    if(!scmp(tok,"help")){
-        out("内置命令: help clear version date ls cd cat rm mkdir echo set if for goto rem exit",0);
-        out("系统工具: disks | ps  |  run <应用>  |  linux <命令> [参数]  |  .sh 脚本",0);
-        out("弹窗: dialog Hello  |  dialog /error File not found",0);
-        out("示例: linux uname -a     linux ls /     cd /home",0);
-        out("      run bench          dialog Hello",0);
-        return 0;
-    }
-    if(!scmp(tok,"clear")){scrN=0;scrScroll=0;return 0;}
-    if(!scmp(tok,"version")){out("Statky OS 0.5  [版本 0.5.1]   终端 0.5",0);return 0;}
     if(!scmp(tok,"date")){
         Clock c;
         if(call(CLOCK,(u32)&c)==0){
@@ -553,6 +883,10 @@ static int runLine(const char *raw){
         return lastError;
     }
     if(!scmp(tok,"mkdir") || !scmp(tok,"md")){do_mkdir(rest);return lastError;}
+    if(!scmp(tok,"touch")){do_touch(rest);return lastError;}
+    if(!scmp(tok,"stat")){do_stat(rest);return lastError;}
+    if(!scmp(tok,"takeown")){do_takeown(rest);return lastError;}
+    if(!scmp(tok,"chmod")){do_chmod(rest);return lastError;}
     if(!scmp(tok,"echo")){
         if(lower(rest[0])=='o' && lower(rest[1])=='f' && lower(rest[2])=='f' && (!rest[3] || rest[3]==' ')){echoOn=0;return 0;}
         if(lower(rest[0])=='o' && lower(rest[1])=='n' && (!rest[2] || rest[2]==' ')){echoOn=1;return 0;}
@@ -631,72 +965,178 @@ static int runLine(const char *raw){
 }
 
 // ---- window ---------------------------------------------------------------
-static void prompt_text(char *p,int *n){
-    cat(p,n,volume_prefix(cvol));
-    if(!cvol || cwd[1])cat(p,n,slen(cwd)>36?"/...":cwd);
-    cat(p,n," $ ");
+// Classic terminal: 80x20 monospace cell grid, dark title/tab strip and
+// colored prompt. Text is drawn from the Consolas+Noto mono atlas, one glyph
+// per fixed 10x20 cell (ASCII 1 cell, CJK 2 cells), never proportional layout.
+static void disp_path(char *out,const char *p){
+    int n=0;
+    while(*p && n<100){
+        if(*p=='/' && p[1]==0){p++;continue;}
+        out[n++]=(*p=='/')?'\\':*p;p++;
+    }
+    out[n]=0;
 }
-// The prompt is not stored in the scrollback: paint() draws it, together with
-// the text being typed, right after the last output line.
-static void prompt_line(void){} 
+static void build_prompt_parts(char *user,int *un,char *rest,int *rn){
+    *un=0;*rn=0;
+    if(st.sessionName[0]){cat(user,un,st.sessionName);cat(user,un,"@");}
+    char dp[100];disp_path(dp,cwd);
+    char full[256];int fn=0;
+    cat(full,&fn,cvol?"D:":"C:");cat(full,&fn,dp);
+    if(dispw(user)+dispw(full)+2>42){cat(rest,rn,"...> ");}
+    else{cat(rest,rn,full);cat(rest,rn,"> ");}
+}
+static void prompt_text(char *p,int *n){
+    char u[80],q[120];int un=0,rn=0;
+    build_prompt_parts(u,&un,q,&rn);
+    *n=0;cat(p,n,u);cat(p,n,q);
+}
+static int last_gt(const char *s){
+    int g=-1;
+    for(int i=0;s[i];i++)if(s[i]=='>')g=i;
+    return g;
+}
+// ---- monospace glyph renderer (build/fontmono.bin) ------------------------
+static int mono_index(int cp){
+    int lo=0,hi=*(const int*)fontmono;
+    const u16 *keys=(const u16*)(fontmono+4);
+    while(lo<hi){
+        int mid=(lo+hi)/2;
+        if(keys[mid]==cp)return mid;
+        if(keys[mid]<cp)lo=mid+1;else hi=mid;
+    }
+    return -1;
+}
+static void mono_glyph(int x,int y,int cp,u32 color,int clipW){
+    int idx=mono_index(cp);
+    if(idx<0)return;
+    int count=*(const int*)fontmono;
+    const u8 *p=fontmono+4+count*2+idx*(1+18*22/2);
+    p++; // skip advance
+    for(int j=0;j<22;j++){
+        for(int i=0;i<18;i+=2){
+            int a=*p++;
+            int hi=(a>>4)*17,lo=(a&15)*17;
+            if(hi && i<clipW)blend(x+i,y+j,color,hi);
+            if(lo && i+1<clipW)blend(x+i+1,y+j,color,lo);
+        }
+    }
+}
+static int mono_text(int x,int y,const char *s,u32 color){
+    while(*s){
+        int l,cp=utf_cp(s,&l);
+        int cw=cp_cells(cp)*CELL_W;
+        if(cp!=' ')mono_glyph(x,y-1,cp,color,cw);
+        x+=cw;s+=l;
+    }
+    return x;
+}
+static u32 palette(int k){
+    switch(k){
+        case 1:return 0xff6b6b; // error red
+        case 3:return 0xf2f2f2; // echo white
+        case 4:return 0x56d4dd; // heading cyan
+        case 5:return 0xffd479; // command yellow
+        case 6:return 0x3fb950; // prompt user green
+        case 7:return 0x58a6ff; // path blue
+        case 8:return 0x8b949e; // dim
+        default:return 0xcccccc; // output light gray
+    }
+}
+static void draw_line(int x,int y,const char *s,const u8 *cols,int kind){
+    const char *start=s;
+    int cx=x;
+    while(*s){
+        int l,cp=utf_cp(s,&l);
+        int cw=cp_cells(cp)*CELL_W;
+        if(cp!=' '){
+            int c=cols?cols[s-start]:0;
+            mono_glyph(cx,y-1,cp,palette(c?c:kind),cw);
+        }
+        cx+=cw;s+=l;
+    }
+}
+static void push_echo(const char *cmd){
+    char u[80],q[120],b[MAXB];u8 c[MAXB];int un=0,rn=0,n=0;
+    build_prompt_parts(u,&un,q,&rn);
+    help_add(b,&n,c,u,6);
+    int g=last_gt(q);
+    if(g<0){help_add(b,&n,c,q,7);}
+    else{
+        char pre[120];int k=0;
+        for(int i=0;i<g && k<119;i++)pre[k++]=q[i];
+        pre[k]=0;
+        help_add(b,&n,c,pre,7);
+        help_add(b,&n,c,q+g,3);
+    }
+    help_add(b,&n,c,cmd,3);
+    push_raw(b,n,0,c);
+}
+static int draw_prompt(int x,int y){
+    char u[80],q[120];int un=0,rn=0;
+    build_prompt_parts(u,&un,q,&rn);
+    x=mono_text(x,y,u,0x3fb950);
+    int g=last_gt(q);
+    if(g<0){return mono_text(x,y,q,0x58a6ff);}
+    char pre[120];int k=0;
+    for(int i=0;i<g && k<119;i++)pre[k++]=q[i];
+    pre[k]=0;
+    x=mono_text(x,y,pre,0x58a6ff);
+    return mono_text(x,y,q+g,0xd0d0d0);
+}
+static void prompt_line(void){}
 static void submit(void){
     input[inputN]=0;
-    char cmd[COLS+1];copyb(cmd,input,inputN+1);
+    char cmd[MAXB];copyb(cmd,input,inputN+1);
     inputN=0;input[0]=0;
     if(!cmd[0]){prompt_line();return;}
-    // Echo the typed line into the scrollback, like a real terminal.
-    char full[256];int fn=0;
-    prompt_text(full,&fn);
-    cat(full,&fn,cmd);
-    out_line(full,3);
+    push_echo(cmd);
     runLine(cmd);
     if(exitReq){exitReq=0;out("会话继续运行。",0);}
     prompt_line();
 }
 #define TABH 38
+#define PADX 16
+#define PADY 10
 static void paint(void){
     box(0,0,TW,TH,0,0x0c0c0c);
-    // Tab strip.
-    box(0,0,TW,TABH,0,0x202020);
+    // Tab strip: dark, active tab slightly lighter, 1px bottom rule.
+    box(0,0,TW,TABH,0,0x161616);
     int tx=0,tw=236;
-    box(tx,0,tw,TABH,0,0x2d2d2d);
-    box(tx,0,tw,1,0,0x3a3a3a);
+    box(tx,0,tw,TABH,0,0x252526);
+    box(tx,0,tw,1,0,0x3c3c3c);
     lib_icon(tx+14,11,IL_TERMINAL,18,0xd4d4d4);
-    label(tx+40,10,"Statky 终端",0xf2f2f2,0);
+    mono_text(tx+40,9,"Statky 终端",0xf2f2f2);
     int cx=tx+tw-22,cy=TABH/2;
     for(int j=-4;j<=4;j++){dot(cx+j,cy+j,0xb0b0b0);dot(cx+j,cy-j,0xb0b0b0);}
-    box(tx+tw-1,0,1,TABH,0,0x1a1a1a);
+    box(tx+tw-1,0,1,TABH,0,0x101010);
+    box(0,TABH,TW,1,0,0x2b2b2b);
     // Window controls on the right of the strip (dwm maps clicks here to
     // minimise / close): minimise then close.
     box(TW-86,TABH/2-1,12,2,0,0xd4d4d4);
     {int qx=TW-23,qy=TABH/2;for(int j=-5;j<=5;j++){dot(qx+j,qy+j,0xd4d4d4);dot(qx+j,qy-j,0xd4d4d4);}}
 
-    // Console: output flows from the top, and the prompt with the text being
-    // typed follows the last output line, right where the typing happens.
-    int top=TABH+10;
+    // Console: 80 columns x 20 rows of 10x20 cells. Output flows from the top,
+    // prompt follows the last output line.
+    int top=TABH+PADY;
     int maxLines=(TH-top-8)/LINE_H;if(maxLines<2)maxLines=2;
     int histVis=maxLines-1;
     int last=scrN-1-scrScroll;if(last>=scrN)last=scrN-1;
     int first=last-histVis+1;if(first<0)first=0;
     int y=top;
     for(int i=first;i<=last && y+LINE_H<=TH-6;i++){
-        int kind=scrKind[i];
-        u32 col=kind==1?0xf4877a:(kind==2?0xd4d4d4:(kind==3?0xffffff:0xcccccc));
-        if(scr[i][0])label(14,y+1,scr[i],col,0);
+        draw_line(PADX,y,scr[i],scrCol[i],scrKind[i]);
         y+=LINE_H;
     }
-    char p[120];int pn=0;
-    prompt_text(p,&pn);
-    int startx=label(14,y+1,p,0xd4d4d4,0);
-    int ex=label(startx,y+1,input,0xffffff,0);
-    if((st.uptime/25)%2==0)box(ex+1,y+3,9,17,0,0xf2f2f2);
-    if(scrN>maxLines){
+    int ex=draw_prompt(PADX,y);
+    ex=mono_text(ex,y,input,0xf2f2f2);
+    if((st.uptime/25)%2==0)box(ex,y+2,8,18,0,0xf2f2f2);
+    if(scrN>histVis){
         int trackH=TH-top-6;
-        int thumbH=trackH*maxLines/scrN;if(thumbH<24)thumbH=24;
-        int maxScroll=scrN-maxLines;if(maxScroll<1)maxScroll=1;
+        int thumbH=trackH*(histVis+1)/(scrN+1);if(thumbH<24)thumbH=24;
+        int maxScroll=scrN-histVis;if(maxScroll<1)maxScroll=1;
         int ty=top+(trackH-thumbH)*(maxScroll-scrScroll)/maxScroll;
-        box(TW-8,top,4,trackH,2,0x1f1f1f);
-        box(TW-8,ty,4,thumbH,2,0x5a6572);
+        box(TW-10,top,5,trackH,2,0x1f1f1f);
+        box(TW-10,ty,5,thumbH,2,0x5a6572);
     }
 }
 
@@ -710,7 +1150,9 @@ static void api_serve(void){
     apiCmd[len]=0;
     capBuf=apiOut;capN=0;capMax=TERM_TEXT-1;
     lastError=0;
+    inApi=1;
     runLine(apiCmd);
+    inApi=0;
     capBuf=0;
     apiOut[capN]=0;
     call(TERMPUT,(u32)apiOut);
@@ -723,8 +1165,8 @@ void app(void){
     call(STYLE,(u32)&style);
     cvol=0;cinode=0;cwd[0]='/';cwd[1]=0;inputN=0;scrN=0;scrScroll=0;
     call(QUERY,(u32)&st);
-    out("Statky 终端 0.5",0);
-    out("输入 help 查看命令。",0);
+    out("Statky 终端 0.6",0);
+    out("版权所有 (C) Statky OS。保留所有权利。",0);
     out_line("",0);
     prompt_line();
     for(;;){
@@ -740,9 +1182,12 @@ void app(void){
             // Plain key codes arrive as POST events (slot 10 uses no flags).
             int c=(int)(e&0xffff);
             if(c==10 || c==13){submit();continue;}
-            if(c==8 || c==127){if(inputN>0)inputN--;input[inputN]=0;continue;}
+            if(c==8 || c==127){if(inputN>0){do{inputN--;}while(inputN>0 && (((u8)input[inputN]&0xC0)==0x80));}input[inputN]=0;continue;}
             if(c==27)continue;
-            if(c>=32 && c<127 && inputN<COLS-1){input[inputN++]=(char)c;input[inputN]=0;}
+            if(c>=32 && c<127 && inputN<MAXB-2){
+                char pb[180];int pn=0;prompt_text(pb,&pn);
+                if(dispw(pb)+dispw(input)+1<=COLS){input[inputN++]=(char)c;input[inputN]=0;}
+            }
         }
         ConsoleChunk chunk;
         while((int)call(CONSOLE_READ,(u32)&chunk)>0)out(chunk.text,0);

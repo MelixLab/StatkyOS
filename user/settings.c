@@ -4,6 +4,17 @@
 static Stats st;
 static u32 surface[SW*SH];
 static int nav,page;
+static AccountList ulist;
+static int udlg;                 // 1 = add account, 2 = delete confirm
+static char uname[16],upass[20],uconfirm[16],umsg[120];
+static int ufield,arole,umsgErr;
+static int slen(const char *s){int n=0;while(s[n])n++;return n;}
+static int same(const char *a,const char *b){while(*a&&*a==*b){a++;b++;}return *a==*b;}
+static const char *role_text(unsigned r){return r==ROLE_SYSTEM?"特殊权限":r==ROLE_ADMIN?"管理员":r==ROLE_USER?"普通用户":"来宾";}
+static u32 role_color(unsigned r){return r==ROLE_SYSTEM?0x9a6700:r==ROLE_ADMIN?BLUE:r==ROLE_USER?0x42506a:0x6b7688;}
+static u32 role_bg(unsigned r){return r==ROLE_SYSTEM?0xfdf1d6:r==ROLE_ADMIN?0xe7efff:0xedf1f7;}
+static const unsigned uroles[4]={ROLE_USER,ROLE_ADMIN,ROLE_SYSTEM,ROLE_GUEST};
+static const char *urole_labels[4]={"普通用户","管理员","特殊权限","来宾"};
 static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
 static const char *ratios[4]={"4:3","16:10","16:9","16:10"};
 #define CHROME 0xf3f5fa
@@ -97,16 +108,16 @@ static void navcard(int y,int id,const char *title,const char *sub){
     chevron(OX+OW-30,y+23+OY,0x8a99b3);
 }
 static void sidebar(void){
-    const int ys[]={24,72,120,168};
-    const int ids[]={IL_SETTINGS,IL_MONITOR,IL_HDD,IL_INFO};
-    const char *items[]={"系统","显示","存储","关于"};
-    for(int i=0;i<4;i++){
+    const int ys[]={24,72,120,168,216};
+    const int ids[]={IL_SETTINGS,IL_MONITOR,IL_HDD,IL_INFO,IL_LOCK};
+    const char *items[]={"系统","显示","存储","关于","账户"};
+    for(int i=0;i<5;i++){
         int on=(i==0 && nav==0) || (i>0 && nav==i);
         if(on){box(10,ys[i],162,38,10,CARD);box(10,ys[i]+9,3,20,1,BLUE);}
         lib_icon(24,ys[i]+7,ids[i],24,INK);
         label(58,ys[i]+9,items[i],on?INK:0x42506a,1);
     }
-    label(22,436,"Statky 设置  0.5",DIM,0);
+    label(22,436,"Statky 设置  0.6",DIM,0);
 }
 static void system_page(void){
     char gpu[40];
@@ -300,6 +311,188 @@ static void multitask_page(void){
         if(i<4)box(OX+20,y+48+OY,OW-40,1,0,0xeef1f6);
     }
 }
+// ---- Accounts (Windows-style user tiers) ----------------------------------
+#define UDW 408
+#define UDH 328
+static int user_deletable(AccountInfo *a){
+    if(a->flags&ACCT_BUILTIN)return 0;
+    if(same(a->name,st.sessionName))return 0;
+    if(a->role>=ROLE_ADMIN && st.acctAdmins<=1)return 0;
+    return 1;
+}
+static void accounts_page(void){
+    call(USERS,(u32)&ulist);
+    int acctN=0,adminN=0;
+    for(int i=0;i<MAXACCT;i++){
+        if(!ulist.item[i].name[0])continue;
+        acctN++;
+        if(ulist.item[i].role>=ROLE_ADMIN)adminN++;
+    }
+    heading("账户",1);
+    panel(OX,32,OW,42);
+    char line[100];
+    int n=put(line,0,"当前会话  ");n=put(line,n,st.sessionName);
+    n=put(line,n,"  ·  ");n=put(line,n,role_text(st.sessionRole));
+    n=put(line,n,"      账户 ");n=putnum(line,n,(unsigned)acctN,"");
+    n=put(line,n,"  ·  管理员 ");n=putnum(line,n,(unsigned)adminN,"");
+    lab(OX+16,44,line,INK,0);
+    int k=0;
+    for(int i=0;i<MAXACCT;i++){
+        AccountInfo *a=&ulist.item[i];
+        if(!a->name[0])continue;
+        int ry=78+k*38+OY;
+        card(OX,ry,OW,34);
+        u32 rc=role_color(a->role);
+        box(OX+12,ry+7,20,20,10,rc);
+        char ini[2]={a->name[0],0};
+        int iw=mtext(ini,0);
+        label(OX+12+(20-iw)/2,ry+8,ini,WHITE,0);
+        int nx=label(OX+42,ry+5,a->name,INK,1);
+        if(same(a->name,st.sessionName))label(nx+10,ry+7,"当前会话",BLUE,0);
+        const char *rt=role_text(a->role);
+        int tw=mtext(rt,0);
+        box(OX+278,ry+7,tw+16,20,10,role_bg(a->role));
+        label(OX+286,ry+8,rt,rc,0);
+        if(a->flags&ACCT_BUILTIN)label(OX+366,ry+7,"内置",DIM,0);
+        if(user_deletable(a))label(OX+OW-52,ry+7,"删除",0xc32943,0);
+        k++;
+    }
+    int by=378+OY;
+    int can=st.sessionRole>=ROLE_ADMIN;
+    box(OX,by,OW,30,10,can?BLUE:0xdfe6f2);
+    const char *al="+  添加账户";int aw=mtext(al,0);
+    label(OX+(OW-aw)/2,by+6,al,can?WHITE:0x8b96a8,0);
+    if(umsg[0])lab(OX,412,umsg,umsgErr?0xc32943:0x0f7b0f,0);
+    else lab(OX,412,"普通用户只能管理自己的文件；管理员可取得所有权；特殊权限可管理系统对象。",DIM,0);
+}
+static void accounts_click(int x,int y){
+    int k=0;
+    for(int i=0;i<MAXACCT;i++){
+        AccountInfo *a=&ulist.item[i];
+        if(!a->name[0])continue;
+        int ry=78+k*38+OY;
+        if(hit(x,y,OX+OW-72,ry+2,72,30)){
+            if(user_deletable(a)){
+                int j=0;while(a->name[j] && j<15){uconfirm[j]=a->name[j];j++;}uconfirm[j]=0;
+                udlg=2;umsg[0]=0;umsgErr=0;
+            }
+            return;
+        }
+        k++;
+    }
+    if(hit(x,y,OX,378+OY,OW,30)){
+        if(st.sessionRole<ROLE_ADMIN){put(umsg,0,"需要管理员或特殊权限才能管理账户。");umsgErr=1;return;}
+        udlg=1;uname[0]=upass[0]=0;ufield=0;arole=ROLE_USER;umsg[0]=0;umsgErr=0;
+    }
+}
+static void submit_add(void){
+    AccountReq r;u8 *b=(u8*)&r;for(unsigned i=0;i<sizeof r;i++)b[i]=0;
+    for(int i=0;i<15 && uname[i];i++)r.name[i]=uname[i];
+    for(int i=0;i<ACCT_MAX_PASS-1 && upass[i];i++)r.password[i]=upass[i];
+    r.role=(unsigned)arole;r.result=-1;
+    call(USERADD,(u32)&r);
+    if(r.result==0){
+        int n=put(umsg,0,"已创建账户 ");n=put(umsg,n,uname);
+        n=put(umsg,n,"（");n=put(umsg,n,role_text((unsigned)arole));n=put(umsg,n,"）");
+        umsgErr=0;udlg=0;
+    }else{
+        if(r.result==-2)put(umsg,0,"账户表已满，无法再创建。");
+        else put(umsg,0,"创建失败：需管理员权限、名称有效且唯一。");
+        umsgErr=1;
+    }
+}
+static void submit_del(void){
+    AccountReq r;u8 *b=(u8*)&r;for(unsigned i=0;i<sizeof r;i++)b[i]=0;
+    for(int i=0;i<15 && uconfirm[i];i++)r.name[i]=uconfirm[i];
+    r.result=-1;
+    call(USERDEL,(u32)&r);
+    if(r.result==0){int n=put(umsg,0,"已删除账户 ");put(umsg,n,uconfirm);umsgErr=0;}
+    else{put(umsg,0,"删除失败：不能删除内置账户、当前会话或最后一个管理员。");umsgErr=1;}
+    udlg=0;
+}
+static void udlg_key(unsigned e){
+    if(udlg==1){
+        if(e==27){udlg=0;umsg[0]=0;return;}
+        if(e==10 || e==13){submit_add();return;}
+        if(e==9){ufield^=1;return;}
+        char *buf=ufield?upass:uname;int max=ufield?ACCT_MAX_PASS-1:15;int n=slen(buf);
+        if(e==8 && n)buf[n-1]=0;
+        else if(e>=32 && e<127 && n<max){buf[n]=(char)e;buf[n+1]=0;}
+    }else if(udlg==2){
+        if(e==27){udlg=0;return;}
+        if(e==10 || e==13)submit_del();
+    }
+}
+static void udlg_field(int x,int y,int w,const char *val,int pw,int focus){
+    box(x-1,y-1,w+2,38,9,focus?BLUE:0xcfd8e6);
+    box(x+1,y+1,w-2,34,8,WHITE);
+    char tmp[24];int n=0;
+    while(val[n] && n<22){tmp[n]=pw?'*':val[n];n++;}
+    if(focus && n<22)tmp[n++]='_';
+    tmp[n]=0;
+    label(x+12,y+9,tmp,INK,0);
+}
+static void udlg_click(int x,int y){
+    if(udlg==1){
+        int W=UDW,H=UDH,mx=(SW-W)/2,my=(SH-H)/2;
+        if(hit(x,y,mx+24,my+84,360,34)){ufield=0;return;}
+        if(hit(x,y,mx+24,my+148,360,34)){ufield=1;return;}
+        for(int i=0;i<4;i++){
+            if(hit(x,y,mx+24+i*86,my+210,82,30)){
+                if(i==2 && st.sessionRole<ROLE_SYSTEM)return;
+                arole=(int)uroles[i];return;
+            }
+        }
+        if(hit(x,y,mx+W-24-96,my+274,96,34)){submit_add();return;}
+        if(hit(x,y,mx+W-24-96-8-96,my+274,96,34)){udlg=0;umsg[0]=0;return;}
+    }else if(udlg==2){
+        int W=372,H=180,mx=(SW-W)/2,my=(SH-H)/2;
+        if(hit(x,y,mx+W-24-96,my+H-50,96,34)){submit_del();return;}
+        if(hit(x,y,mx+W-24-96-8-96,my+H-50,96,34)){udlg=0;return;}
+    }
+}
+static void draw_udlg(void){
+    if(udlg==1){
+        int W=UDW,H=UDH,mx=(SW-W)/2,my=(SH-H)/2;
+        box(mx-2,my-2,W+4,H+4,14,0xd6dfee);
+        box(mx,my,W,H,13,CARD);
+        label(mx+24,my+18,"添加账户",INK,1);
+        label(mx+24,my+62,"用户名",DIM,0);
+        udlg_field(mx+24,my+84,360,uname,0,ufield==0);
+        label(mx+24,my+126,"密码",DIM,0);
+        udlg_field(mx+24,my+148,360,upass,1,ufield==1);
+        label(mx+24,my+190,"账户类型",DIM,0);
+        for(int i=0;i<4;i++){
+            int cx=mx+24+i*86,cy=my+210;
+            int dis=(i==2 && st.sessionRole<ROLE_SYSTEM);
+            int on=arole==(int)uroles[i];
+            box(cx,cy,82,30,8,on?BLUE:0xeef2f8);
+            int tw=mtext(urole_labels[i],0);
+            label(cx+(82-tw)/2,cy+6,urole_labels[i],on?WHITE:(dis?0xaab4c4:0x42506a),0);
+        }
+        if(umsg[0])label(mx+24,my+250,umsg,umsgErr?0xc32943:0x0f7b0f,0);
+        else label(mx+24,my+250,st.sessionRole>=ROLE_SYSTEM?"特殊权限可管理系统保护对象":"特殊权限账户仅可由特殊权限账户创建",DIM,0);
+        int bx=mx+W-24-96-8-96;
+        box(bx,my+274,96,34,9,0xeef2f8);
+        int tw=mtext("取消",0);label(bx+(96-tw)/2,my+281,"取消",INK,0);
+        box(mx+W-24-96,my+274,96,34,9,BLUE);
+        tw=mtext("创建",0);label(mx+W-24-96+(96-tw)/2,my+281,"创建",WHITE,0);
+    }else if(udlg==2){
+        int W=372,H=180,mx=(SW-W)/2,my=(SH-H)/2;
+        box(mx-2,my-2,W+4,H+4,14,0xd6dfee);
+        box(mx,my,W,H,13,CARD);
+        label(mx+24,my+18,"删除账户",INK,1);
+        char q[80];int n=put(q,0,"确定要删除账户 “");
+        n=put(q,n,uconfirm);n=put(q,n,"” 吗？");
+        label(mx+24,my+64,q,INK,0);
+        label(mx+24,my+90,"该账户创建的文件仍保留原所有者。",DIM,0);
+        int bx=mx+W-24-96-8-96;
+        box(bx,my+H-50,96,34,9,0xeef2f8);
+        int tw=mtext("取消",0);label(bx+(96-tw)/2,my+H-43,"取消",INK,0);
+        box(mx+W-24-96,my+H-50,96,34,9,0xc32943);
+        tw=mtext("删除",0);label(mx+W-24-96+(96-tw)/2,my+H-43,"删除",WHITE,0);
+    }
+}
 // Page transitions: the content sheet fades in and slides a few pixels from
 // the right, while chrome and sidebar stay put.
 #define ANIM_T 16
@@ -336,9 +529,11 @@ static void paint(void){
     else if(nav==1 || page==1)display_page();
     else if(nav==2 || page==4)storage_page();
     else if(nav==3 || page==5)about_page();
+    else if(nav==4 || page==6)accounts_page();
     else if(page==2)gpu_page();
     else multitask_page();
     animate();
+    if(udlg)draw_udlg();
 }
 static void go(int n,int p){
     if(nav==n && page==p)return;
@@ -354,6 +549,11 @@ void app(void){
         call(QUERY,(u32)&st);
         unsigned e;
         while((e=call(EVENT,0))){
+            if(udlg){
+                if(e&CLICK)udlg_click(e&4095,(e>>12)&4095);
+                else{unsigned k=e&0xff;if(k)udlg_key(k);}
+                continue;
+            }
             if(!(e&CLICK))continue;
             int x=e&4095,y=(e>>12)&4095;
             if(x<182){
@@ -361,11 +561,13 @@ void app(void){
                 else if(hit(x,y,10,72,164,38))go(1,0);
                 else if(hit(x,y,10,120,164,38))go(2,0);
                 else if(hit(x,y,10,168,164,38))go(3,0);
+                else if(hit(x,y,10,216,164,38))go(4,0);
                 continue;
             }
-            if(nav>0 && nav!=1)continue;
-            if(page>0 || nav==1){
+            if(nav>0 && nav!=1 && nav!=4)continue;
+            if(page>0 || nav==1 || nav==4){
                 if(hit(x,y,200,16,40,34))go(0,0);
+                else if(nav==4)accounts_click(x,y);
                 else if((page==1 || nav==1) && st.gpuResize){
                     for(int k=0;k<4;k++) if(hit(x,y,OX+246,106+OY+k*74,246,62)){
                         unsigned w=modes[k][0],h=modes[k][1];

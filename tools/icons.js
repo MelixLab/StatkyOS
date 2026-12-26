@@ -1,7 +1,7 @@
 // Original filled app icons (0..9) and Lucide system symbols (10..19).
 // Lucide (ISC, https://lucide.dev). Rasterize each size independently.
 const fs=require('fs');
-const COUNT=21,TINT=0x2563eb,STROKE=1.75,SCALE=2;
+const COUNT=22,TINT=0x2563eb,STROKE=1.75,SCALE=2;
 // Filled symbols in a common 24-unit view box. The small system glyphs
 // below stay monochrome so they can sit next to labels.
 function artwork(id,x,y){
@@ -105,6 +105,30 @@ function artwork(id,x,y){
   if(seg(10.4,12.6,7.2,15.6)<0.68)return 0xeaf2ff;
   if(rect(12.2,14.95,4.8,1.3,0.65))return 0xeaf2ff;
   return body;
+ }
+ case 21:{
+  // Sun Valley / Fluent 3D globe: glossy blue sphere with soft green landmasses.
+  const dx=x-12,dy=y-12,r=Math.sqrt(dx*dx+dy*dy);
+  if(r>11.0)return 0;
+  const t=Math.max(0,Math.min(1,(dx*0.30+dy*0.55+10.5)/21));
+  let c=ramp(0x9be7ff,0x0a55d8,t);
+  const hx=dx+3.8,hy=dy+4.2,hd=Math.sqrt(hx*hx+hy*hy);
+  if(hd<4.6)c=ramp(c,0xffffff,(1-hd/4.6)*0.5);
+  const na=(dx+4.3)*(dx+4.3)/13.0+(dy+3.0)*(dy+3.0)/8.0<1;
+  const sa=(dx+1.6)*(dx+1.6)/5.5+(dy-4.8)*(dy-4.8)/12.0<1;
+  const eu=(dx-3.4)*(dx-3.4)/5.2+(dy+3.8)*(dy+3.8)/3.6<1;
+  const af=(dx-3.2)*(dx-3.2)/6.4+(dy-2.7)*(dy-2.7)/10.0<1;
+  const isl=(dx+0.6)*(dx+0.6)/0.8+(dy+0.3)*(dy+0.3)/0.7<1;
+  if(na||sa||eu||af||isl){
+   const lt=Math.max(0,Math.min(1,(y+dx*0.25)/24));
+   c=ramp(0x86eb9a,0x12a26b,lt);
+  }
+  if(r>9.3){
+   const sh=Math.max(0,Math.min(1,(r-9.3)/1.7))*(dx+dy>4?0.36:0.08);
+   c=ramp(c,0x0a3c9c,sh);
+  }
+  if(r>10.2 && dx+dy<-8)c=ramp(c,0xc8f2ff,0.35);
+  return c;
  }
  }
 }
@@ -232,7 +256,7 @@ const out=[];
 for(const size of [48,36,24,20]){
  for(let id=0;id<COUNT;id++){
   for(let y=0;y<size;y++)for(let x=0;x<size;x++){
-   if(id<11){
+   if(id<11||id==21){
     let r=0,g=0,b=0,n=0;
     for(let j=0;j<4;j++)for(let i=0;i<4;i++){
      const c=artwork(id,(x+(i+.5)/4)*24/size,(y+(j+.5)/4)*24/size);
