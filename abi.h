@@ -88,6 +88,8 @@ typedef struct {
 // Network service (user-mode 网络服务). The service host runs in the first
 // standalone slot; applications reach the Internet only through this service.
 #define SVC_SLOT APP_FIRST
+// StatkyOS WebDeck browser host: reserved slot next to the network service.
+#define BROWSER_SLOT (SVC_SLOT+1)
 enum { NET_OP_TIME=1, NET_OP_PING=2 };
 typedef struct { unsigned op,ip,result,value; char text[28]; } NetReq;
 typedef struct { unsigned present,link,speed,timeOk,localTime,ip,gw; u8 mac[6]; } NetInfo;

@@ -7,19 +7,24 @@
 #include "webdeck.h"
 
 enum { W=840,H=476,TAB_H=36,BAR_H=38,VIEW_Y=74,VIEW_BOT=H,VIEW_H=VIEW_BOT-VIEW_Y };
-enum { SV_ACCENT=0x0067C0,SV_TEXT=0x1B1B1B,SV_SUB=0x5C5C5C,SV_LINE=0xDFE5EE,SV_MICA=0xEEF3F9,SV_SURF=0xFFFFFF };
-enum { MAX_TABS=4, HIST_MAX=8, SCROLL_STEP=44 };
+enum { SV_ACCENT=0x0067C0,SV_TEXT=0x1B1B1B,SV_SUB=0x5C5C5C,SV_LINE=0xDFE5EE,SV_MICA=0xE9EFF7,SV_SURF=0xFFFFFF };
+enum { MAX_TABS=4, TAB_W=152, TAB_STEP=160, HIST_MAX=8, SCROLL_STEP=44 };
+enum { TAB_OPEN_MS=14, TAB_CLOSE_MS=12, PAGE_ANIM_MS=16, RING_ANIM_MS=10 };
 static u32 *const surface=(void*)PKGSURF;
 
 typedef struct {
     char url[180],title[64];
     char hist[HIST_MAX][180];
     int histN,histPos,scroll;
+    unsigned bornAt,animAt;
     WdPage page;
 } Tab;
 static Tab tabs[MAX_TABS];
 static int tabN=1,active=0;
 static int editing=1,addrFresh=1,addrN=0;
+static unsigned editAt=0;
+static int closing=-1;
+static unsigned closingAt=0;
 static char addr[180];
 static int compatibleFirst=1;
 typedef struct { char host[64]; } SiteRule;
@@ -92,7 +97,7 @@ static void build_home(Tab *t){
     wd_add_link_rect(p,120,34,600,46,"statky://action/focus-address");
     wd_add_text(p,40,108,"快捷访问",0x4B5563,0);
     struct { const char *title,*desc,*href; int icon; u32 tint; } cards[4]={
-        {"WebDeck 设置","外部网页与站点规则","statky://settings",8,0xE8F2FC},
+        {"StatkyOS WebDeck","设置与外部网页策略","statky://settings",8,0xE8F2FC},
         {"本地 HTML 示例","通过 StatkyFS 读取","file:///C:/System/Docs/demo.html",5,0xE9F7EF},
         {"下载管理","下载任务队列","statky://downloads",6,0xFFF4E1},
         {"关于 WebDeck","运行时与内核边界","statky://about",21,0xF1ECFB}
@@ -107,7 +112,7 @@ static void build_home(Tab *t){
         wd_add_text(p,x+16,y+94,cards[i].desc,0x6B7280,0);
         wd_add_link_rect(p,x,y,w,h,cards[i].href);
     }
-    const char *foot="Statky WebDeck 0.2 · Sun Valley · HTML / CSS / JS";
+    const char *foot="StatkyOS WebDeck 0.2 · Sun Valley · HTML / CSS / JS";
     int fw=wd_measure(foot,0);
     wd_add_text(p,(W-fw)/2,330,foot,0x8A94A6,0);
     p->contentH=372;
@@ -115,43 +120,43 @@ static void build_home(Tab *t){
 static void build_settings(Tab *t){
     char h[3000];int n=0;h[0]=0;
     scat(h,sizeof h,&n,doc_css);
-    scat(h,sizeof h,&n,"<div class=\"card\"><h1>WebDeck 设置</h1>");
-    scat(h,sizeof h,&n,"<p class=\"muted\">StatkyOS Sun Valley 设计语言 · StatkyWeb 0.2</p>");
+    scat(h,sizeof h,&n,"<div class=\"card\"><h1>StatkyOS WebDeck 设置</h1>");
+    scat(h,sizeof h,&n,"<p class=\"muted\">Sun Valley 设计语言 · StatkyOS WebDeck 0.2</p>");
     scat(h,sizeof h,&n,"<p>外部网页策略：<b>");
-    scat(h,sizeof h,&n,compatibleFirst?"兼容后端优先（推荐）":"自研 StatkyWeb 内核优先");
+    scat(h,sizeof h,&n,compatibleFirst?"兼容后端优先（推荐）":"自研 StatkyOS WebDeck 内核优先");
     scat(h,sizeof h,&n,"</b></p>");
     scat(h,sizeof h,&n,"<p>当前构建尚未接入 Chromium 兼容层与 HTTP 传输。打开外部地址时，浏览器会在窗口内显示与 Chromium 风格一致的本地错误页，任务栏和窗口框架保持不变。</p>");
     scat(h,sizeof h,&n,"<p><a href=\"statky://action/policy\">切换外部网页策略</a> · <a href=\"statky://home\">返回新标签页</a></p></div>");
     scat(h,sizeof h,&n,"<div class=\"card\"><h2>站点规则</h2>");
     if(ruleN){
-        scat(h,sizeof h,&n,"<p class=\"muted\">以下站点已固定由 StatkyWeb 处理：</p><ul>");
+        scat(h,sizeof h,&n,"<p class=\"muted\">以下站点已固定由 StatkyOS WebDeck 处理：</p><ul>");
         for(int i=0;i<ruleN;i++){
             scat(h,sizeof h,&n,"<li><b>");
             scat(h,sizeof h,&n,rules[i].host);
-            scat(h,sizeof h,&n,"</b> <span class=\"muted\">固定使用 StatkyWeb</span></li>");
+            scat(h,sizeof h,&n,"</b> <span class=\"muted\">固定使用 StatkyOS WebDeck</span></li>");
         }
         scat(h,sizeof h,&n,"</ul>");
     }else{
-        scat(h,sizeof h,&n,"<p class=\"muted\">暂无站点规则。可在外部网页的错误页中把站点固定到 StatkyWeb。</p>");
+        scat(h,sizeof h,&n,"<p class=\"muted\">暂无站点规则。可在外部网页的错误页中把站点固定到 StatkyOS WebDeck。</p>");
     }
     scat(h,sizeof h,&n,"<p><a href=\"statky://action/clear-rules\">清除站点规则</a></p></div>");
     scat(h,sizeof h,&n,"<div class=\"card\"><h2>渲染与脚本能力</h2>");
     scat(h,sizeof h,&n,"<ul><li>HTML：标题、段落、div/section、列表、链接、图片占位、引用、代码、span/b/strong 等</li>");
     scat(h,sizeof h,&n,"<li>CSS：元素/类/ID 选择器，颜色、背景、边框、圆角、内外边距、最大宽度、对齐、字号与行距</li>");
     scat(h,sizeof h,&n,"<li>JavaScript：document.title、document.write、getElementById 的 innerHTML/textContent（加载期）</li></ul></div>");
-    wd_reset(&t->page,"WebDeck 设置");
+    wd_reset(&t->page,"StatkyOS WebDeck 设置");
     wd_render_html(&t->page,h);
     if(t->page.title[0])wd_page_title(t,t->page.title);
-    wd_page_title(t,"WebDeck 设置");
+    wd_page_title(t,"StatkyOS WebDeck 设置");
 }
 static void build_downloads(Tab *t){
     char h[1600];int n=0;h[0]=0;
     scat(h,sizeof h,&n,doc_css);
     scat(h,sizeof h,&n,"<div class=\"card\"><h1>下载管理</h1>");
-    scat(h,sizeof h,&n,"<p class=\"muted\">由 WebDeck Host 统一管理的下载中心</p>");
+    scat(h,sizeof h,&n,"<p class=\"muted\">由 StatkyOS WebDeck Host 统一管理的下载中心</p>");
     scat(h,sizeof h,&n,"<p>当前版本尚未接入实际下载任务队列。后续将提供：</p>");
     scat(h,sizeof h,&n,"<ul><li>下载任务与实时进度</li><li>保存位置与文件名确认</li><li>从下载项直接打开本地文件</li></ul>");
-    scat(h,sizeof h,&n,"<p><a href=\"statky://home\">返回新标签页</a> · <a href=\"statky://settings\">WebDeck 设置</a></p></div>");
+    scat(h,sizeof h,&n,"<p><a href=\"statky://home\">返回新标签页</a> · <a href=\"statky://settings\">StatkyOS WebDeck 设置</a></p></div>");
     wd_reset(&t->page,"下载管理");
     wd_render_html(&t->page,h);
     wd_page_title(t,"下载管理");
@@ -161,11 +166,11 @@ static void build_about(Tab *t){
     scat(h,sizeof h,&n,doc_css);
     scat(h,sizeof h,&n,"<div class=\"card\"><h1>关于 StatkyOS WebDeck</h1>");
     scat(h,sizeof h,&n,"<p class=\"muted\">StatkyOS 系统级 Web 运行时 · Sun Valley 界面语言</p>");
-    scat(h,sizeof h,&n,"<p>WebDeck 的定位类似 Windows 的 WebView2：既服务系统界面和本地页面，也向外部程序提供嵌入与调用接口。</p>");
+    scat(h,sizeof h,&n,"<p>StatkyOS WebDeck 的定位类似 Windows 的 WebView2：既服务系统界面和本地页面，也向外部程序提供嵌入与调用接口。</p>");
     scat(h,sizeof h,&n,"<h2>分层架构</h2><ul><li><b>内核地基</b>：窗口表面、输入路由、共享内存、权限</li>");
-    scat(h,sizeof h,&n,"<li><b>WebDeck Host</b>：View 生命周期、导航、站点规则与错误页</li>");
-    scat(h,sizeof h,&n,"<li><b>可插拔 Backend</b>：StatkyWeb 轻量内核 / 兼容后端</li></ul>");
-    scat(h,sizeof h,&n,"<h2>当前构建</h2><p>StatkyWeb 0.2 · 单个标签页对应一个独立 WebDeck View · 不启用远程渲染。</p>");
+    scat(h,sizeof h,&n,"<li><b>StatkyOS WebDeck Host</b>：View 生命周期、导航、站点规则与错误页</li>");
+    scat(h,sizeof h,&n,"<li><b>可插拔 Backend</b>：StatkyOS WebDeck 轻量渲染器 / 兼容后端</li></ul>");
+    scat(h,sizeof h,&n,"<h2>当前构建</h2><p>StatkyOS WebDeck 0.2 · 单个标签页对应一个独立 WebDeck View · 不启用远程渲染。</p>");
     scat(h,sizeof h,&n,"<p><a href=\"statky://home\">返回新标签页</a> · <a href=\"file:///C:/System/Docs/demo.html\">打开本地 HTML 示例</a></p></div>");
     wd_reset(&t->page,"关于 WebDeck");
     wd_render_html(&t->page,h);
@@ -218,7 +223,7 @@ static void build_external(Tab *t){
     wd_add_rect(p,bx,by+258,116,36,6,SV_ACCENT);
     wd_add_text(p,bx+28,by+266,"重新加载",0xFFFFFF,1);
     wd_add_link_rect(p,bx,by+258,116,36,"statky://action/reload");
-    wd_add_text(p,bx,by+318,"StatkyWeb 本地错误页 · 仅在浏览器窗口内显示",0x8A94A6,0);
+    wd_add_text(p,bx,by+318,"StatkyOS WebDeck 本地错误页 · 仅在浏览器窗口内显示",0x8A94A6,0);
     scpy(p->title,64,"无法访问此网站");
 }
 // ---- local file:// loader -------------------------------------------------
@@ -324,13 +329,14 @@ static void load_url(Tab *t,const char *raw,int push){
     load_inner(t);
 }
 static void load_inner(Tab *t){
+    t->animAt=st.uptime;
     if(!t->url[0] || ceq(t->url,"statky://home")){build_home(t);return;}
     if(ceq(t->url,"statky://settings")){build_settings(t);return;}
     if(ceq(t->url,"statky://downloads")){build_downloads(t);return;}
     if(ceq(t->url,"statky://about")){build_about(t);return;}
     if(sw(t->url,"statky://")){
         build_notice(t,"无法打开系统页面",
-            "<p>未知的 statky:// 地址。系统页面只由 StatkyWeb 渲染。</p>"
+            "<p>未知的 statky:// 地址。系统页面只由 StatkyOS WebDeck 渲染。</p>"
             "<p><a href=\"statky://home\">返回主页</a></p>");
         scpy(t->page.title,64,"无法打开");
         return;
@@ -358,7 +364,7 @@ static void goto_tab(Tab *t,const char *raw){
 static void tab_home(Tab *t){
     scpy(t->hist[0],180,"statky://home");t->histN=1;t->histPos=0;
     scpy(t->url,180,"statky://home");
-    t->scroll=0;build_home(t);
+    t->scroll=0;t->bornAt=st.uptime;t->animAt=st.uptime;build_home(t);
 }
 static void back(Tab *t){
     if(t->histPos<=0)return;
@@ -393,7 +399,7 @@ static int badge_kind(Tab *t){
 }
 static const char *badge_text(Tab *t){
     int k=badge_kind(t);
-    if(k==0)return "StatkyWeb";
+    if(k==0)return "StatkyOS WebDeck";
     if(k==1)return "站点规则";
     return (!st.netPresent || !st.netLink)?"离线":"无法访问";
 }
@@ -401,33 +407,82 @@ static u32 badge_bg(Tab *t){int k=badge_kind(t);return k==0?0xE7F3EC:k==1?0xFFF3
 static u32 badge_fg(Tab *t){int k=badge_kind(t);return k==0?0x107C41:k==1?0x8A5300:0xC42B1C;}
 static u32 dot_color(Tab *t){int k=badge_kind(t);return k==0?SV_ACCENT:k==1?0xB06A00:k==2&&(st.netPresent&&st.netLink)?0xC42B1C:0x8A94A6;}
 
+static int ease_out(int t,int d){
+    if(t<0)t=0;if(t>d)t=d;
+    int v=256-t*256/d;
+    return 256-v*v*v/65536;
+}
+static int ease_io(int t,int d){
+    if(t<0)t=0;if(t>d)t=d;
+    int u=t*256/d;
+    return u*u*(768-2*u)/65536;
+}
+static int tab_width(int i){
+    if(i==closing){
+        int e=ease_io((int)(st.uptime-closingAt),TAB_CLOSE_MS);
+        return TAB_W-TAB_W*e/256;
+    }
+    int e=ease_out((int)(st.uptime-tabs[i].bornAt),TAB_OPEN_MS);
+    return 14+(TAB_W-14)*e/256;
+}
+static int tab_left(int idx){
+    int x=4;
+    for(int i=0;i<idx;i++)x+=tab_width(i)+8;
+    return x;
+}
+// Each tab carries the icon of the page it shows instead of one shared dot:
+// Fluent 3D globe for the new-tab/external page, gear for settings, chip for
+// downloads and a document for local/about pages.
+static int tab_icon_id(Tab *t){
+    if(ceq(t->url,"statky://settings"))return 8;
+    if(ceq(t->url,"statky://downloads"))return 6;
+    if(ceq(t->url,"statky://about"))return 5;
+    if(sw(t->url,"file:///"))return 5;
+    return 21;
+}
 static void draw_tabs(void){
     box(0,0,W,H,0,0xF8FAFD);
+    // Edge-style immersive tab strip: it occupies the window's title-bar row
+    // (DWM gives the browser no separate system caption), with the window
+    // controls drawn at the right end of the same strip.
     box(0,0,W,TAB_H,0,SV_MICA);
-    box(0,0,W,1,0,0xF7FAFD);
+    int x=4;
     for(int i=0;i<tabN;i++){
-        int x=6+i*172,y=4,w=164,h=TAB_H-y;
+        int w=tab_width(i),y=4,h=TAB_H-y;
+        if(w<2){x+=w+8;continue;}
         int act=i==active;
-        if(act){
+        if(act && w>26){
             // Fluent/Chromium tab: rounded top corners, square bottom corners
             // flowing straight into the white toolbar below.
             box(x,y,w,h+12,10,SV_SURF);
             box(x,y+h-10,w,10+12,0,SV_SURF);
-        }else{
-            box(x+w+3,y+11,1,h-20,0,0xD9E1EC);
+        }else if(act){
+            box(x,y,w,h+12,4,SV_SURF);
+        }else if(w>28){
+            box(x+w+3,y+11,1,h-20,0,0xD5DEEA);
         }
-        box(x+13,y+11,8,8,4,dot_color(&tabs[i]));
-        char title[64];fit_text(title,sizeof title,tabs[i].page.title[0]?tabs[i].page.title:"新标签页",124,0,0);
-        label(x+27,y+8,title,act?SV_TEXT:0x4A5563,0);
-        int cx=x+w-18,cy=y+11;
-        line(cx,cy,cx+8,cy+8,act?0x5F6368:0x6B7684);
-        line(cx+8,cy,cx,cy+8,act?0x5F6368:0x6B7684);
+        if(w>66){
+            icon(x+10,y+6,tab_icon_id(&tabs[i]),20);
+            char title[64];fit_text(title,sizeof title,tabs[i].page.title[0]?tabs[i].page.title:"新标签页",w-58,0,0);
+            label(x+34,y+8,title,act?SV_TEXT:0x4A5563,0);
+        }
+        if(i!=closing && w>42){
+            int cx=x+w-18,cy=y+11;
+            line(cx,cy,cx+8,cy+8,act?0x5F6368:0x6B7684);
+            line(cx+8,cy,cx,cy+8,act?0x5F6368:0x6B7684);
+        }
+        x+=w+8;
     }
-    int nx=6+tabN*172;
-    if(tabN<MAX_TABS){
-        box(nx,5,28,26,7,0xE7EEF7);
+    if(tabN<MAX_TABS && closing<0){
+        int nx=x;
+        box(nx,5,28,26,7,0xDCE6F2);
         box(nx+13,11,2,14,1,0x3B4655);box(nx+7,17,14,2,1,0x3B4655);
     }
+    // Minimise and close stay inside the right 92px, the same hit zones DWM
+    // maps to the compositor's window controls.
+    box(W-86,TAB_H/2-1,12,2,1,0x3B4655);
+    {int qx=W-25,qy=TAB_H/2;
+     for(int j=-5;j<=5;j++){dot(qx+j,qy+j,0x3B4655);dot(qx+j,qy-j,0x3B4655);}}
 }
 static void draw_toolbar(Tab *t){
     box(0,TAB_H,W,BAR_H,0,SV_SURF);
@@ -437,7 +492,9 @@ static void draw_toolbar(Tab *t){
     nav_icon(88,42,2,0x2F3B48);
     int ax=126,ay=41,aw=702,ah=28;
     if(editing){
-        box(ax-2,ay-2,aw+4,ah+4,15,SV_ACCENT);
+        int e=ease_out((int)(st.uptime-editAt),RING_ANIM_MS);
+        u32 ring=mix(0xA9C6E8,SV_ACCENT,e);
+        box(ax-2,ay-2,aw+4,ah+4,15,ring);
         box(ax,ay,aw,ah,13,SV_SURF);
     }else{
         box(ax,ay,aw,ah,14,0xDCE3EC);
@@ -465,7 +522,9 @@ static void draw_page(Tab *t){
     box(0,VIEW_Y,W,VIEW_BOT-VIEW_Y,0,t->page.bgColor);
     clip_to(surface,0,VIEW_Y,W,VIEW_BOT,W,H);
     box(0,VIEW_Y,W,VIEW_BOT-VIEW_Y,0,t->page.bgColor);
-    wd_draw(&t->page,VIEW_Y,VIEW_H,t->scroll);
+    int pe=ease_out((int)(st.uptime-t->animAt),PAGE_ANIM_MS);
+    int poff=(256-pe)*16/256;
+    wd_draw(&t->page,VIEW_Y+poff,VIEW_H,t->scroll);
     set_clip(surface,0,0,0,0,0);
     int maxScroll=t->page.contentH>VIEW_H?t->page.contentH-VIEW_H:0;
     if(maxScroll>0){
@@ -485,7 +544,7 @@ static void paint(void){
 
 // ---- input ----------------------------------------------------------------
 static void start_edit(const char *seed){
-    editing=1;addrFresh=1;scpy(addr,sizeof addr,seed?seed:"");addrN=slen(addr);
+    editing=1;addrFresh=1;editAt=st.uptime;scpy(addr,sizeof addr,seed?seed:"");addrN=slen(addr);
 }
 static int in_rect(int x,int y,int rx,int ry,int rw,int rh){return hit(x,y,rx,ry,rw,rh);}
 static void click_at(int x,int y){
@@ -496,21 +555,22 @@ static void click_at(int x,int y){
     }
     editing=0;
     if(y<TAB_H){
+        if(closing>=0)return;
+        int tx=4;
         for(int i=0;i<tabN;i++){
-            int tx=6+i*172;
-            if(in_rect(x,y,tx,6,164,30)){
-                if(x>=tx+144 && tabN>1){
-                    for(int k=i;k<tabN-1;k++)tabs[k]=tabs[k+1];
-                    tabN--;
-                    if(active>=tabN)active=tabN-1;
-                    if(i<active)active--;
+            int tw=tab_width(i);
+            if(in_rect(x,y,tx,4,tw,32)){
+                if(x>=tx+tw-20 && tabN>1){
+                    closing=i;closingAt=st.uptime;
                 }else{
-                    active=i;scpy(addr,sizeof addr,t->url);addrN=slen(addr);
+                    active=i;scpy(addr,sizeof addr,tabs[i].url);addrN=slen(addr);
+                    tabs[i].animAt=st.uptime;
                 }
                 return;
             }
+            tx+=tw+8;
         }
-        if(x>=6+tabN*172 && x<6+tabN*172+28 && y>=8 && y<=34 && tabN<MAX_TABS){
+        if(x>=tx && x<tx+28 && y>=5 && y<=31 && tabN<MAX_TABS){
             Tab *nt=&tabs[tabN];
             memset(nt,0,sizeof *nt);
             tab_home(nt);tabN++;active=tabN-1;
@@ -559,6 +619,16 @@ static void key_input(unsigned e){
     int c=(int)(e&0xffff);
     if(c=='/'){start_edit("");return;}
 }
+static void finish_closing(void){
+    if(closing<0 || st.uptime-closingAt < TAB_CLOSE_MS)return;
+    int i=closing;closing=-1;
+    for(int k=i;k<tabN-1;k++)tabs[k]=tabs[k+1];
+    tabN--;
+    if(active>=tabN)active=tabN-1;
+    if(i<active)active--;
+    scpy(addr,sizeof addr,tabs[active].url);addrN=slen(addr);
+    tabs[active].animAt=st.uptime;
+}
 static void handle_event(unsigned e){
     Tab *t=&tabs[active];
     if(e&WHEEL){
@@ -575,6 +645,8 @@ static void handle_event(unsigned e){
 void app(void){
     if(create_window("Statky 浏览器",W,H,21))return;
     target(surface,W,H);
+    static WinStyle style={STYLE_FUSED,0xE9EFF7};
+    call(STYLE,(u32)&style);
     call(QUERY,(u32)&st);
     memset(tabs,0,sizeof tabs);
     tab_home(&tabs[0]);
@@ -583,6 +655,7 @@ void app(void){
     editing=1;addrFresh=1;
     for(;;){
         call(QUERY,(u32)&st);
+        finish_closing();
         for(unsigned e;(e=call(EVENT,0));)handle_event(e);
         paint();
         call(COMMIT,(u32)surface);
