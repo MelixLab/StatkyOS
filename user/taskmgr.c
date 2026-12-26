@@ -118,7 +118,10 @@ static void gpu_stats(void){
     number(428,354,triRate,"",INK,2);
     number(611,354,st.displayMiB," MiB/s",INK,2);
     gpu_meter(245,404,270,"专用显存",st.gpuVramUsedKB,st.gpuVramKB,BLUE);
-    label(550,404,"3D 设备",DIM,0);label(550,425,st.has3d?"VirtIO GPU / VirGL":"不可用",INK,1);
+gpu_meter(545,404,266,"共享显存",st.gpuSharedUsedKB,st.gpuSharedTotalKB,0x8651db);
+    // Capability bits probed by Canvas.sys (SVGA_CAP_3D / guest-backed objects).
+    label(245,440,(st.gpu3dCap&4)?"3D 引擎: SVGA3D GB 表面 + 屏幕目标 · GPU 3D 合成已启用":st.gpu3dCap&1?"3D 引擎: SVGA3D 硬件支持 · 未启用（软件合成 2D FIFO）":"3D 引擎: 不可用 · 软件合成 (2D FIFO)",DIM,0);
+    label(550,440,st.has3d?"3D 设备: VirGL":"3D 设备: 不可用",DIM,0);
 }
 static void performance(void){
     gpu_sub[0]=0;put(gpu_sub,0,st.gpuName[0]?st.gpuName:"未识别显卡");

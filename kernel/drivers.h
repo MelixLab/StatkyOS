@@ -12,6 +12,9 @@ typedef struct {
     unsigned gpu3d,copyPct,vramUsedKB,sharedTotalKB,sharedUsedKB,commands;
     unsigned rawPixels,rawCopyPixels,rawCommands;
     void *(SYSV *map)(u32 phys); // map a physical MMIO page into a kernel window
+    unsigned caps3d;             // bit0 SVGA_CAP_3D, bit1 SVGA_CAP_GBOBJECTS
+    void (SYSV *panic_begin)(void); // switch display to a path panic can draw to
+    void (SYSV *panic_flush)(void); // push the panic screen to the display
 } Display;
 typedef struct {void (SYSV *irq)(void); unsigned (SYSV *pointer)(void); int (SYSV *key)(void); int (SYSV *wheel)(void); unsigned absolute; unsigned width,height;} Input;
 typedef struct {
@@ -45,10 +48,15 @@ int fs_lookup(int,const char *,u32 *);
 int fs_read(int,u32,void *,u32);
 u32 fs_size(int,u32);
 int fs_write(int,u32,const void *,u32);
-int fs_create(int,u32,const char *,u8);
+int fs_create(int,u32,const char *,u8,unsigned);
 int fs_delete(int,u32);
 int fs_rename(int,u32,const char *);
 int fs_move(int,u32,u32,const char *);
+int fs_perm(int,u32,unsigned,unsigned,unsigned);
+int fs_attr(int,u32,FsReq *);
+int fs_chmod(int,u32,unsigned);
+int fs_takeover(int,u32,unsigned);
+int fs_read_image(int,const char *,void **);
 int fs_read_at(int,u32,u32,u8 *,u32);
 u32 fs_dir_bytes(int,const char *);
 int fs_parent(int,u32,u32 *);

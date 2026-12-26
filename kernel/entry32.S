@@ -24,6 +24,24 @@ _start:
     add $8,%edi
     dec %ecx
     jnz .Lboot
+    # El Torito boot: the loader puts the disk image in high memory and leaves
+    # its 2 MiB aligned physical base at 0x504. Map the 0x8000000..0x9800000
+    # (24 MiB) window onto it so kernel code can use one address in every
+    # page table.
+    cmpl $0x314f5349,0x500
+    jne .Lnoiso
+    mov 0x504,%eax
+    or $0x83,%eax
+    lea 0xa000+512,%edi       # PD0[64] -> VA 0x8000000
+    mov $12,%ecx
+.Liso:
+    mov %eax,(%edi)
+    movl $0,4(%edi)
+    add $0x200000,%eax
+    add $8,%edi
+    dec %ecx
+    jnz .Liso
+.Lnoiso:
     mov $0x8000,%eax
     mov %eax,%cr3
     mov %cr4,%eax

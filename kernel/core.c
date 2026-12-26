@@ -6,7 +6,8 @@ enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, PO
 // Task slots: 0 Dwm (compositor), 1..3 apps, 4 Beacon, 5..7 apps, 8 Desktop shell,
 // 9 peer test, 10 Terminal, 11 Package store, 12..13 installed packages.
 // 64-bit interrupt frame as pushed by kernel/entry.S: registers then the CPU frame.
-// Applications stay 32-bit (IA-32e compatibility mode); user values fit in 32 bits.
+// System applications run as native 64-bit ring-3 PE32+ images; borrowed 32-bit
+// PE32 images may still enter through the compatibility-mode code selector.
 typedef struct {
     u64 rax,rcx,rdx,rbx,rbp,rsi,rdi,r8,r9,r10,r11,r12,r13,r14,r15;
     u64 vector,error,ip,cs,flags,usp,ss;
@@ -32,9 +33,10 @@ static unsigned current,tests,paging,instance;
 // 64-bit TSS (104 bytes): RSP0 sits at byte offset 4.
 struct tss64 { u32 reserved; u64 rsp0,rsp1,rsp2; u64 reserved2; u64 ist[7]; u64 reserved3; u16 reserved4,iomap; } __attribute__((packed));
 static struct tss64 tss;
-// 0:null, 1:64-bit kernel code, 2:kernel data, 3:32-bit user compat code, 4:user data, 5-6:TSS
+// 0:null, 1:64-bit kernel code, 2:kernel data, 3:32-bit user compat code,
+// 4:user data, 5-6:TSS, 7:64-bit user code
 unsigned long long kgdt[]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,
-    0x00cffa000000ffffULL,0x00cff2000000ffffULL,0,0};
+    0x00cffa000000ffffULL,0x00cff2000000ffffULL,0,0,0x00affa000000ffffULL};
 static unsigned long long idt[256][2];
 extern u64 vectors[];
 
@@ -79,7 +81,7 @@ static void map_scratch(unsigned phys){
 static void map_page2m(Task *p,u64 va,u64 pa,u64 flags){
     p->pd[(va>>30)&3][(va>>21)&511]=((u64)pa&~0x1fffffULL)|flags;
 }
-static void *kmap_phys(u32 phys){
+static void * SYSV kmap_phys(u32 phys){
     map_scratch(phys);
     return (void*)(0x3000000u+(phys&0x1fffffu));
 }
@@ -171,6 +173,109 @@ static char termCmd[TERM_CMD+1];
 static unsigned termCmdBusy;
 static char termReply[TERM_TEXT];
 static unsigned termReplyLen,termReplyDone;
+// ---- Accounts and roles ---------------------------------------------------
+// Local account table. Passwords are never stored in the clear: each slot
+// holds FNV-1a("StatkyOS-0.5-acct" | slot | password) folded to a non-zero
+// 32-bit value. The slot number is part of the hash, so deleting an account
+// only clears its slot and never shifts the others.
+struct account { char name[16]; u32 hash; u8 role,flags,used,uid; };
+static struct account accts[MAXACCT];
+static unsigned acctCount,sessionAcct=1,sessionRole=ROLE_ADMIN,sessionUid=2;
+static char sessionName[16]="Administrator";
+// While Terminal serves a TERMSUBMIT request it acts with the submitter's
+// role instead of its own, so the mailbox cannot be used to borrow Terminal's
+// file-system capability.
+static unsigned termApiActive,termApiRole,termApiUid;
+static unsigned authFails,authFailTick;
+static void scpy_n(char *d,const char *s,unsigned max){unsigned i=0;for(;i+1<max && s[i];i++)d[i]=s[i];if(max)d[i]=0;}
+static int lowerc(int c);
+static int str_eq_ci(const char *a,const char *b,unsigned max){
+    unsigned i=0;
+    for(;i<max;i++){
+        int x=lowerc((u8)a[i]),y=lowerc((u8)b[i]);
+        if(x!=y)return 0;
+        if(!x)return 1;
+    }
+    return 1;
+}
+static void logcat(const char *a,const char *b){
+    char buf[96];unsigned n=0;
+    while(*a && n<94)buf[n++]=*a++;
+    while(*b && n<94)buf[n++]=*b++;
+    buf[n]=0;logline(buf);
+}
+static u32 acct_hash(unsigned slot,const char *pw){
+    u32 h=2166136261u;
+    const char *tag="StatkyOS-0.5-acct";
+    for(const char *p=tag;*p;p++){h^=(u8)*p;h*=16777619u;}
+    h^=slot;h*=16777619u;
+    for(const char *p=pw;*p;p++){h^=(u8)*p;h*=16777619u;}
+    h^=h>>15;h*=2246822519u;h^=h>>13;
+    return h|1u;
+}
+static int acct_find(const char *name){
+    if(!name[0])return -1;
+    for(unsigned k=0;k<MAXACCT;k++)
+        if(accts[k].used && str_eq_ci(accts[k].name,name,15))return (int)k;
+    return -1;
+}
+static int acct_add(const char *name,const char *pw,unsigned role,unsigned flags){
+    if(acct_find(name)>=0)return -1;
+    for(unsigned k=0;k<MAXACCT;k++){
+        if(accts[k].used)continue;
+        scpy_n(accts[k].name,name,16);
+        accts[k].hash=acct_hash(k,pw);
+        accts[k].role=(u8)role;accts[k].flags=(u8)flags;accts[k].used=1;
+        // UID 0 is reserved for the built-in SYSTEM (特殊权限) account; other
+        // accounts get a stable UID derived from their slot (1 unused).
+        accts[k].uid=(u8)(k==0?0:(k+1));
+        acctCount++;
+        return (int)k;
+    }
+    return -2;
+}
+// Resolve a file owner UID to its account slot / name / role.
+static int uid_slot(unsigned uid){
+    if(uid==0)return 0;
+    unsigned k=uid-1;
+    return (k<MAXACCT && accts[k].used)?(int)k:-1;
+}
+static void uid_name(unsigned uid,char *out,unsigned max){
+    int k=uid_slot(uid);
+    if(k<0){scpy_n(out,"SYSTEM",max);return;}
+    scpy_n(out,accts[k].name,max);
+}
+static unsigned uid_role(unsigned uid){
+    int k=uid_slot(uid);
+    return k<0?ROLE_SYSTEM:(unsigned)accts[k].role;
+}
+static unsigned acct_admins(void){
+    unsigned n=0;
+    for(unsigned k=0;k<MAXACCT;k++)if(accts[k].used && !(accts[k].flags&ACCT_DISABLED) && accts[k].role>=ROLE_ADMIN)n++;
+    return n;
+}
+static void session_set(unsigned k){
+    sessionAcct=k;sessionRole=accts[k].role;sessionUid=accts[k].uid;scpy_n(sessionName,accts[k].name,16);
+}
+static void acct_init(void){
+    acct_add("SYSTEM","statky-root",ROLE_SYSTEM,ACCT_BUILTIN);
+    acct_add("Administrator","statky",ROLE_ADMIN,ACCT_BUILTIN);
+    acct_add("Yinbo","silverfox",ROLE_ADMIN,0);
+    acct_add("User","statky",ROLE_USER,0);
+    acct_add("Guest","",ROLE_GUEST,0);
+    session_set(1); // 默认会话：Administrator
+}
+// Role/UID used for permission checks: the active session, or the caller on
+// whose behalf Terminal is currently executing a mailbox command.
+static unsigned effective_role(void){return termApiActive?termApiRole:sessionRole;}
+static unsigned effective_uid(void){return termApiActive?termApiUid:sessionUid;}
+static int can_write_vol(unsigned vol){
+    unsigned r=effective_role();
+    return vol?r>=ROLE_USER:r>=ROLE_ADMIN;
+}
+static int can_perm(int vol,u32 inode,unsigned op){
+    return fs_perm(vol,inode,effective_uid(),effective_role(),op);
+}
 static int lowerc(int c){return c>='A'&&c<='Z'?c+32:c;}
 static void copyreg_ext(char *d,const char *s){
     int i=0;if(!s[0])return;
@@ -275,7 +380,14 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(gpu_mmio)map_page2m(p,gpu_mmio,gpu_mmio,0x9b);
     map_page2m(p,video.base,video.base,video.wc?0x83:0x9b); // MTRR WC 写合并，失败则回退未缓存
     map_page2m(p,video.base+0x200000,video.base+0x200000,video.wc?0x83:0x9b);
-    {
+    if(*(volatile u32*)0x500==0x314f5349u){
+        // ISO boot: the El Torito loader leaves the disk 0 image (vol.img) at
+        // payload_base. Map 24 MiB at 0x8000000 in every address space; fs.c
+        // reads ISO sectors straight from this window.
+        unsigned pb=payload_base();
+        for(unsigned k=0;k<12;k++)
+            map_page2m(p,0x8000000u+k*0x200000u,pb+(u64)k*0x200000u,0x83);
+    }else{
         unsigned pb=payload_base();
         for(unsigned k=0;k<4;k++)
             map_page2m(p,0x3800000u+k*0x200000u,pb+(u64)k*0x200000u,0x83); // ISO 引导时的模块镜像区
@@ -295,6 +407,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,0x6200000,0x3200000,0x87);
         map_page2m(p,0x6400000,0x3c00000,0x87); // 截屏缓冲 2（60MB）
         map_page2m(p,0x6600000,0x3e00000,0x87);
+        map_page2m(p,0x6800000,0x3800000,0x87); // GPU 3D 暂存区（4MB 空闲物理区）
+        map_page2m(p,0x6a00000,0x3a00000,0x87);
         map_page2m(p,TERMBUF,TERMPHYS,0x87); // 终端窗口缓冲区（48MB 空闲区）
         map_page2m(p,TERMBUF+0x200000,TERMPHYS+0x200000,0x87);
         // Package windows: the compositor reads the tail of each package slab,
@@ -322,6 +436,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     }
     Frame *f=(Frame*)(p->stack+sizeof p->stack)-1;
     for(unsigned j=0;j<sizeof *f;j++)((u8*)f)[j]=0;
+    int pe32=0;
     if(image){copy((void*)dst,image,bytes);p->pt[0]&=~2ULL;f->ip=BASE;}
     else{
         char pkgPath[64];
@@ -364,7 +479,9 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             logline("Bad module image");
             return;
         }
+        pe32=(int)loaded_pe32;
         if(i<4 || i>=5)head[i]=tail[i]=0;
+        if(i==10){termCmdBusy=0;termApiActive=0;termReplyLen=termReplyDone=0;}
         heartbeat[i]=ticks;pending[i]=0;
         {
             // Report the module's own mapped size: PE image + stack + private
@@ -376,7 +493,10 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     }
     apps.slot[i].instance=stats.proc[i].instance;
     if(paging)unmap_scratch();
-    f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
+    // Native PE32+ apps use selector 0x3b (GDT 7, L=1); PE32 falls back to the
+    // legacy 32-bit compatibility selector 0x1b. RSP%16==8 matches the x86-64
+    // function-entry ABI expected by compiled user code.
+    f->cs=pe32?27:59;f->ss=35;f->usp=BASE+SIZE-8;f->flags=0x202;
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
             p->priv=default_priv(i);
             if(i==SVC_SLOT)stats.netSvcAlive=1;
@@ -655,6 +775,13 @@ static int syscall(Task *p,unsigned op,u32 a){
         stats.has3d=gpu_ready;stats.frames3d=gpu_frames;stats.triangles3d=gpu_triangles;
         stats.gpuVramUsedKB=video.vramUsedKB;stats.gpuSharedTotalKB=video.sharedTotalKB;
         stats.gpuSharedUsedKB=video.sharedUsedKB;stats.gpuCmds=video.commands;
+        stats.gpu3dCap=video.caps3d;
+        {
+            static unsigned g3dLogged;
+            if(!g3dLogged && (video.caps3d&4u)){g3dLogged=1;logline("GPU 3D active");}
+        }
+        stats.sessionRole=sessionRole;stats.acctCount=acctCount;stats.acctAdmins=acct_admins();
+        for(unsigned k=0;k<16;k++)stats.sessionName[k]=sessionName[k];
         stats.memTotalKB=mem_total_kb;
         // QUERY is called on every pointer wake-up by several tasks, so the
         // expensive probes are throttled: one resident slab scan every 10
@@ -738,7 +865,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
-        if(!perm_ok(PERM_FILES)){r->result=-7;break;}
+if(!perm_ok(PERM_FILES)){r->result=-7;break;}
         {
             // A package may list a directory on the path to its own subtree,
             // but only sees the entries that belong to its own /Apps/<id> and
@@ -757,6 +884,7 @@ static int syscall(Task *p,unsigned op,u32 a){
                 return 0;
             }
         }
+        if(!can_perm(r->vol,r->parent,FM_READ)){r->result=-5;logline("Permission denied: FS list");return 0;}
         r->result=fs_table(r->vol,r->parent,r);
         return 0;
     }
@@ -764,7 +892,8 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
-        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(!can_perm(r->vol,r->inode,FM_READ)){r->result=-5;logline("Permission denied: FS read");return 0;}
         r->result=fs_read(r->vol,r->inode,r->data,sizeof r->data);
         if(r->result>0)r->size=r->result;
         return 0;
@@ -773,7 +902,9 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1 || r->size>sizeof r->data)break;
-        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS write");return 0;}
+        if(!can_perm(r->vol,r->inode,FM_WRITE)){r->result=-5;logline("Permission denied: FS write");return 0;}
         r->result=fs_write(r->vol,r->inode,r->data,r->size);
         return 0;
     }
@@ -783,14 +914,18 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(r->vol>1)break;
         if(!fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
-        r->result=fs_create(r->vol,r->parent,r->name,r->type==FS_DIR?2:1);
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS mkdir");return 0;}
+        if(!can_perm(r->vol,r->parent,FM_WRITE)){r->result=-5;logline("Permission denied: FS mkdir");return 0;}
+        r->result=fs_create(r->vol,r->parent,r->name,r->type==FS_DIR?2:1,effective_uid());
         return 0;
     }
     case FSDELETE:{
         if(!(caps&FILES) || !valid(a,sizeof(FsReq),0))break;
         FsReq *r=(FsReq*)a;
         if(r->vol>1)break;
-        if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS delete");return 0;}
+        if(!can_perm(r->vol,r->inode,FM_DELETE)){r->result=-5;logline("Permission denied: FS delete");return 0;}
         r->result=fs_delete(r->vol,r->inode);
         return 0;
     }
@@ -800,9 +935,67 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(r->vol>1)break;
         if(!fs_ok((int)r->vol,(int)r->inode) || !fs_ok((int)r->vol,(int)r->parent)){r->result=-7;break;}
         r->name[27]=0;
+        if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS rename");return 0;}
+        if(!can_perm(r->vol,r->inode,FM_WRITE)){r->result=-5;logline("Permission denied: FS rename");return 0;}
+        if(r->type==2 && !can_perm(r->vol,r->parent,FM_WRITE)){r->result=-5;logline("Permission denied: FS rename");return 0;}
         // type==2 asks for a move to req.parent (rename + reparent in one step).
         if(r->type==2)r->result=fs_move(r->vol,r->inode,r->parent,r->name);
         else r->result=fs_rename(r->vol,r->inode,r->name);
+        return 0;
+    }
+    case FSATTR:{
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        r->result=fs_attr(r->vol,r->inode,r);
+        if(r->result==0){
+            uid_name(r->ownerUid,r->ownerName,sizeof r->ownerName);
+            r->ownerRole=uid_role(r->ownerUid);
+        }
+        return 0;
+    }
+    case FSCHMOD:{
+        // Owner or SYSTEM may change the ACL; administrators must take
+        // ownership first. Execute bits are preserved by fs_chmod.
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        unsigned newMode=r->mode;
+        r->result=fs_attr(r->vol,r->inode,r);
+        if(r->result<0)break;
+        unsigned uid=effective_uid(),role=effective_role();
+        int allowed=(role==ROLE_SYSTEM) || (uid!=0 && r->ownerUid==uid && !(r->flags&IF_PROTECTED));
+        if(!allowed){
+            r->result=-5;logline("Permission denied: FS chmod");
+        }else{
+            int rc=fs_chmod(r->vol,r->inode,newMode);
+            fs_attr(r->vol,r->inode,r);
+            uid_name(r->ownerUid,r->ownerName,sizeof r->ownerName);
+            r->ownerRole=uid_role(r->ownerUid);
+            r->result=rc;
+            if(rc==0)logcat("Permissions changed: ",r->name);
+        }
+        return 0;
+    }
+    case FSTAKEOVER:{
+        // Take ownership: only administrators or SYSTEM. Protected system
+        // entries reject direct writes until an administrator takes them over.
+        if(!(caps&FILES) || !valid(a,sizeof(FsReq),1))break;
+        FsReq *r=(FsReq*)a;
+        if(r->vol>1)break;
+        unsigned uid=effective_uid(),role=effective_role();
+        if(role<ROLE_ADMIN){
+            r->result=-5;logline("Permission denied: take ownership");return 0;
+        }
+        if(fs_attr(r->vol,r->inode,r)<0){r->result=-1;return 0;}
+        int rc=fs_takeover(r->vol,r->inode,uid);
+        if(rc==0){
+            logcat("Ownership taken: ",r->name);
+            fs_attr(r->vol,r->inode,r);
+            uid_name(r->ownerUid,r->ownerName,sizeof r->ownerName);
+            r->ownerRole=uid_role(r->ownerUid);
+            r->result=0;
+        }else r->result=rc;
         return 0;
     }
     case STYLE:{
@@ -844,15 +1037,15 @@ static int syscall(Task *p,unsigned op,u32 a){
         msgHead=(msgHead+1)%MSG_CAP;msgCount--;return 0;
     case LOADERACK:break;
     case TERMSUBMIT:{
-        // Any client program may ask Terminal to run a command line.
-        if(!current || current==9)break;
+if(current==9)break;
+        if(!(caps&CLIENT) || current==9)break;
         if(termCmdBusy || (stats.ask&(1u<<10)))break;
         if(!valid(a,1,0))break;
         unsigned n=0;
         while(n<TERM_CMD && valid(a+n,1,0) && *(const char*)(u64)(a+n)){termCmd[n]=*(const char*)(u64)(a+n);n++;}
         if(n>=TERM_CMD)break;
         termCmd[n]=0;
-        termCmdBusy=1;termReplyLen=0;termReplyDone=0;
+        termCmdBusy=1;termReplyLen=0;termReplyDone=0;termApiRole=sessionRole;termApiUid=sessionUid;
         if(!tasks[10].alive)create(10,CLIENT|FILES,0,0);
         tasks[10].sleeping=0;
         return 0;
@@ -864,6 +1057,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(!valid(a,n+1,1))break;
         for(unsigned k=0;k<=n;k++)((char*)(u64)a)[k]=termCmd[k];
         termCmdBusy=0;termReplyLen=0;termReplyDone=0;
+        termApiActive=1;
         return n;
     }
     case TERMPUT:{
@@ -877,7 +1071,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     }
     case TERMDONE:
         if(current!=10)break;
-        termReplyDone=1;
+        termReplyDone=1;termApiActive=0;
         return 0;
     case TERMREAD:{
         if(!current || current==9)break;
@@ -1001,7 +1195,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         RegReq *r=(RegReq*)a;
         char ext[8];ext[0]=0;copyreg_ext(ext,r->ext);
         unsigned app=r->app;
-        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7 || app==10)){
+        if(ext[0]=='.' && ext[1] && ((app>=1 && app<=3) || app==5 || app==6 || app==7 || app==10) && effective_role()>=ROLE_USER){
             regset(ext,app);r->result=0;
         }else r->result=-1;
         return 0;
@@ -1100,7 +1294,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         }else o->result=-1;
         return 0;
     }
-    case FILEDLGOPEN:{
+case FILEDLGOPEN:{
         // 调用方请求一次文件浏览：内核另开一个文件管理器进程当浏览窗口。
         if(!(caps&FILES) || !valid(a,sizeof(FileDlg),1))break;
         if(current==3 || current>=PKG_SLOT0)break;   // 服务方与包进程不得发起
@@ -1260,6 +1454,96 @@ static int syscall(Task *p,unsigned op,u32 a){
         tasks[i].priv=level;
         return 0;
     }
+    case WHOAMI:{
+        if(!valid(a,sizeof(AccountInfo),1))break;
+        AccountInfo *i=(AccountInfo*)a;
+        for(int k=0;k<16;k++)i->name[k]=sessionName[k];
+        i->role=sessionRole;i->flags=0;i->uid=sessionUid;
+        return (int)sessionRole;
+    }
+    case AUTH:{
+        // Starting a session is reserved to the compositor (lock screen),
+        // Settings and Terminal's interactive prompt; a mailbox command served
+        // by Terminal may not change the session.
+        if(current!=0 && current!=5 && current!=10)break;
+        if(termApiActive)break;
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.password[ACCT_MAX_PASS-1]=0;r.result=-1;
+        if(authFails>=5 && ticks-authFailTick<3000){
+            r.result=-3;
+        }else{
+            int k=acct_find(r.name);
+            if(k>=0 && !(accts[k].flags&ACCT_DISABLED) && accts[k].hash==acct_hash((unsigned)k,r.password)){
+                authFails=0;session_set((unsigned)k);r.result=(int)accts[k].role;
+                logcat("Account session: ",sessionName);
+            }else{
+                authFails++;authFailTick=ticks;r.result=-1;
+                logline("Account login failed");
+            }
+        }
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
+    case USERS:{
+        if(!valid(a,sizeof(AccountList),1))break;
+        AccountList *l=(AccountList*)a;
+        for(unsigned k=0;k<MAXACCT;k++){
+            if(accts[k].used){
+                scpy_n(l->item[k].name,accts[k].name,16);
+                l->item[k].role=accts[k].role;l->item[k].flags=accts[k].flags;
+                l->item[k].uid=accts[k].uid;
+            }
+            else{l->item[k].name[0]=0;l->item[k].role=0;l->item[k].flags=0;l->item[k].uid=0;}
+        }
+        l->count=(int)acctCount;
+        return 0;
+    }
+    case USERADD:{
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.password[ACCT_MAX_PASS-1]=0;r.result=-1;
+        unsigned actor=effective_role();
+        int okrole = r.role<=ROLE_SYSTEM && (r.role<ROLE_SYSTEM || actor==ROLE_SYSTEM);
+        if(actor>=ROLE_ADMIN && r.name[0] && okrole){
+            unsigned role=r.role;
+            int k=acct_add(r.name,r.password,role,0);
+            r.result=k>=0?0:(k==-2?-2:-1);
+            if(k>=0)logcat("Account added: ",r.name);
+        }else logline("Permission denied: USERADD");
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
+    case USERDEL:{
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.result=-1;
+        int k=acct_find(r.name);
+        if(effective_role()>=ROLE_ADMIN && k>=0 && !(accts[k].flags&ACCT_BUILTIN) &&
+           (unsigned)k!=sessionAcct && !(accts[k].role>=ROLE_ADMIN && acct_admins()<=1)){
+            accts[k].used=0;acctCount--;r.result=0;
+            logcat("Account deleted: ",r.name);
+        }else logline("Permission denied: USERDEL");
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
+    case PASSWD:{
+        if(!valid(a,sizeof(AccountReq),1))break;
+        AccountReq r;copy(&r,(void*)a,sizeof r);
+        r.name[15]=0;r.password[ACCT_MAX_PASS-1]=0;r.old[ACCT_MAX_PASS-1]=0;r.result=-1;
+        int k=acct_find(r.name[0]?r.name:sessionName);
+        if(k>=0 && !(accts[k].flags&ACCT_DISABLED)){
+            unsigned role=effective_role();
+            int self=(unsigned)k==sessionAcct && accts[k].hash==acct_hash((unsigned)k,r.old);
+            if(role>=ROLE_ADMIN || self){
+                accts[k].hash=acct_hash((unsigned)k,r.password);r.result=0;
+                logcat("Account password changed: ",accts[k].name);
+            }
+        }
+        if(r.result<0)logline("Permission denied: PASSWD");
+        copy((void*)a,&r,sizeof r);
+        return 0;
+    }
     }
     return -1;
 }
@@ -1337,15 +1621,15 @@ Frame *dispatch(Frame *f){
 void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     serial_init();logline("Statky 64-bit protected mode");
-    tables();devices_init();svc_init();
+tables();acct_init();devices_init();svc_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
     create(1,CLIENT|MANAGE,0,0);create(2,CLIENT,0,0);
     // int 48(KEY), require -1, then attempt OUT. Unexpected success hits UD2.
     static const u8 io[]={0xb8,KEY,0,0,0,0xcd,48,0x83,0xf8,0xff,0x74,2,0x0f,0x0b,0xe6,0x80,0x0f,0x0b};
-    static const u8 ro[]={0xc6,5,0,0,0,4,0,0x0f,0x0b};
-    static const u8 peer[]={0xa1,0,0,0x40,0,0x0f,0x0b};
+    static const u8 ro[]={0xc6,0x04,0x25,0,0,0,4,0,0x0f,0x0b};
+    static const u8 peer[]={0x8b,0x04,0x25,0,0,0x40,0,0x0f,0x0b};
     create(3,CLIENT|FILES,0,0);
     create(4,SUPERVISE,0,0);
     create(5,CLIENT|MODE,0,0);

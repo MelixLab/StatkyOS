@@ -174,13 +174,13 @@ static int write_manifest(char *out,const PkgRec *p){
 static int apps_dir(void){
     u32 in;
     if(fs_lookup(0,"/Apps",&in)==0)return (int)in;
-    int r=fs_create(0,0,"Apps",2);
+    int r=fs_create(0,0,"Apps",2,0);
     return r<0?-1:r;
 }
 static int data_dir(void){
     u32 in;
     if(fs_lookup(0,"/Data",&in)==0)return (int)in;
-    int r=fs_create(0,0,"Data",2);
+    int r=fs_create(0,0,"Data",2,0);
     return r<0?-1:r;
 }
 // Reload the store from disk: a package is present when /Apps/<id> holds a
@@ -313,7 +313,7 @@ static void copy_bytes(void *d,const void *s,int n){for(int i=0;i<n;i++)((u8*)d)
 static int store_file_vol(int srcVol,int dir,u32 src,u32 srcOff,int len,const char *name){
     if(len<=0 || len>PKG_FILE_MAX)return -1;
     if(fs_lookup_child(0,(u32)dir,name,0)==0)return -1; // never overwrite
-    int slot=fs_create(0,(u32)dir,name,1);
+    int slot=fs_create(0,(u32)dir,name,1,0);
     if(slot<0)return -1;
     static u8 chunk[512];
     static u8 filebuf[PKG_FILE_MAX];
@@ -443,7 +443,7 @@ int pkg_install(const char *path,unsigned grant,int *outIdx){
     int ad=apps_dir();
     if(ad<0)return -4;
     if(fs_lookup_child(0,(u32)ad,rec.id,0)==0)return -3;
-    int dir=fs_create(0,(u32)ad,rec.id,2);
+    int dir=fs_create(0,(u32)ad,rec.id,2,0);
     if(dir<0)return -4;
     char pathTo[64];
     pathTo[0]='/';cpy(pathTo+1,rec.id,sizeof pathTo-1);
@@ -451,7 +451,7 @@ int pkg_install(const char *path,unsigned grant,int *outIdx){
     rec.granted=grant&rec.perms;
     static char stored[PKG_MANIFEST_MAX];
     int slen=write_manifest(stored,&rec);
-    if(fs_create(0,(u32)dir,"manifest.txt",1)<0){fs_delete_tree(0,pathTo);return -4;}
+    if(fs_create(0,(u32)dir,"manifest.txt",1,0)<0){fs_delete_tree(0,pathTo);return -4;}
     u32 mi;
     if(fs_lookup_child(0,(u32)dir,"manifest.txt",&mi)<0){fs_delete_tree(0,pathTo);return -4;}
     if(fs_write(0,mi,stored,(u32)slen)<0){fs_delete_tree(0,pathTo);return -4;}
@@ -466,7 +466,7 @@ int pkg_install(const char *path,unsigned grant,int *outIdx){
     }
     // Private data directory, like Android /data/data/<id>.
     int dd=data_dir();
-    if(dd>=0 && fs_lookup_child(0,(u32)dd,rec.id,0)<0)fs_create(0,(u32)dd,rec.id,2);
+    if(dd>=0 && fs_lookup_child(0,(u32)dd,rec.id,0)<0)fs_create(0,(u32)dd,rec.id,2,0);
     rec.used=1;rec.loaded=1;
     pkgs[idx]=rec;
     if(outIdx)*outIdx=idx;

@@ -38,11 +38,10 @@ int SYSV take_wheel(void){
 }
 static void keyboard(u8 b){
     static const char map[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
+    static const char shiftmap[]="\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"\x60\0|ZXCVBNM<>?\0*\0 ";
     if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
     if(b>=sizeof map || !map[b])return;
-    char c=map[b];
-    if(shift && c==';')c=':';
-    if(shift && c>='a' && c<='z') c-=32;
+    char c=shift?shiftmap[b]:map[b];
     if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
 }
 int SYSV key(void){

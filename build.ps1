@@ -11,29 +11,30 @@ function Invoke-Compiler($tool, [string[]]$options) {
 }
 New-Item -ItemType Directory build -Force | Out-Null
 if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+if ($RefreshFont -or !(Test-Path build/fontmono.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/fontmono.bin).LastWriteTime)) { & ./tools/fontmono.ps1 }
 $flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
 function New-Binary($name,$sources,$link,[switch]$Kernel64) {
     $objs = foreach($src in $sources){
         $obj="build/$([IO.Path]::GetFileNameWithoutExtension($src)).o"
         $extra=@()
-        if($Kernel64){$extra=@('--target=x86_64-none-elf','-march=x86-64','-mno-mmx','-mno-sse','-mno-red-zone','-fno-pic','-mcmodel=small','-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast')}
+        if($Kernel64){$extra=@('--target=x86_64-none-elf','-march=x86-64','-mno-mmx','-mno-sse','-mno-red-zone','-fno-pic','-mcmodel=small','-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast','-Wno-unused-but-set-global','-Wno-unterminated-string-initialization')}
         elseif($src -like 'user/*'){$extra=@('-DUSER')}
         Invoke-Compiler clang ($flags+$extra+@($src,'-o',$obj))
         $obj
     }
     $em=if($Kernel64){'elf_x86_64'}else{'elf_i386'}
-    Invoke-Compiler ld.lld (@('-m',$em,'--build-id=none','-o',"build/$name.elf")+$link+@($objs))
+    Invoke-Compiler ld.lld (@('-m',$em,'--build-id=none','--image-base=0','-o',"build/$name.elf")+$link+@($objs))
     Invoke-Compiler llvm-objcopy @('-O','binary',"build/$name.elf","build/$name.bin")
 }
 New-Binary boot @('boot/start.S') @('-Ttext=0x7c00')
 function New-PE($name,$src,$base,$entry) {
     $out="build/system/$name"
     if($entry -eq 'app') {
-        $opt=@('--target=i686-pc-windows-msvc','-march=i586','-mno-sse','-mno-mmx','-Os','-ffreestanding','-fno-stack-protector','-Wall','-Wextra','-Werror','-Wno-unused-function','-Iuser','-DUSER','-c')
+        $opt=@('--target=x86_64-pc-windows-msvc','-march=x86-64','-mno-sse','-mno-mmx','-mno-red-zone','-Os','-ffreestanding','-fno-stack-protector','-mno-stack-arg-probe','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-unused-but-set-global','-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast','-Iuser','-DUSER','-c')
         $extra=@()
-        if($name -ne 'Beacon.exe' -and $name -ne 'Hello.exe'){$extra+='build/font.obj'}
+        if($name -ne 'Beacon.exe' -and $name -ne 'Hello.exe'){$extra+='build/font64.obj'}
         Invoke-Compiler clang ($opt+@($src,'-o',"build/$name.obj"))
-        Invoke-Compiler ld.lld (@('-flavor','link','/machine:x86','/nodefaultlib','/fixed','/subsystem:native','/safeseh:no','/timestamp:0',"/entry:$entry","/base:$base","/out:$out","build/$name.obj")+$extra)
+        Invoke-Compiler ld.lld (@('-flavor','link','/machine:x64','/nodefaultlib','/fixed','/subsystem:native','/timestamp:0',"/entry:$entry","/base:$base","/out:$out","build/$name.obj")+$extra)
     } else {
         $opt=@('--target=x86_64-pc-windows-msvc','-march=x86-64','-mno-sse','-mno-mmx','-mno-red-zone','-Os','-ffreestanding','-fno-stack-protector','-Wall','-Wextra','-Werror','-Wno-unused-function','-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast','-Iuser','-c')
         Invoke-Compiler clang ($opt+@($src,'-o',"build/$name.obj"))
@@ -45,7 +46,7 @@ New-Item -ItemType Directory build/system -Force | Out-Null
 if ($LASTEXITCODE) {throw "Icon build failed"}
 & node tools/iconlib.js
 if ($LASTEXITCODE) {throw "Icon library build failed"}
-Invoke-Compiler clang @('--target=i686-pc-windows-msvc','-c','user/font.S','-o','build/font.obj')
+Invoke-Compiler clang @('--target=x86_64-pc-windows-msvc','-c','user/font.S','-o','build/font64.obj')
 New-PE Canvas.sys drivers/display.c 0x300000 DriverEntry
 New-PE Pointer.sys drivers/input.c 0x340000 DriverEntry
 New-PE Net.sys drivers/net.c 0x380000 DriverEntry
@@ -56,7 +57,7 @@ New-PE Memo.exe user/notes.c 0x4000000 app
 New-PE Atlas.exe user/files.c 0x4000000 app
 New-PE Pulse.exe user/taskmgr.c 0x4000000 app
 New-PE Settings.exe user/settings.c 0x4000000 app
-New-PE Tools.exe build/bl.c 0x4000000 app
+New-PE Tools.exe user/tools.c 0x4000000 app
 New-PE Viewer.exe user/viewer.c 0x4000000 app
 New-PE Terminal.exe user/terminal.c 0x4000000 app
 New-PE Bench.exe user/bench.c 0x4000000 app

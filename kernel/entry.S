@@ -26,9 +26,9 @@ isr\i:
     .endif
     pushq $\i
     jmp common
-.pushsection .rodata
+.section .rodata
     .quad isr\i
-.popsection
+.text
 .endm
 .section .rodata
 .global vectors
@@ -65,6 +65,13 @@ launch:
     # Frame* in rdi
 restore:
     mov %rdi,%rsp
+    # Real CPUs enforce the cached data-segment DPL: after iretq to ring 3 the
+    # kernel selector (0x10) would fault every DS/ES access with #GP(0).
+    mov $0x23,%eax
+    mov %ax,%ds
+    mov %ax,%es
+    mov %ax,%fs
+    mov %ax,%gs
     pop %rax
     pop %rcx
     pop %rdx
