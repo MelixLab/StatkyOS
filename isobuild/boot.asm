@@ -151,7 +151,7 @@ probe:
     jc .no
     mov ax, 0x5000
     mov fs, ax
-    cmp dword [fs:0], 0x54415453
+    cmp dword [fs:3], 0x41465845 ; "EXFA" of the exFAT boot sector
     jne .no
     clc
     ret
