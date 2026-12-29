@@ -2,8 +2,8 @@
 #include "io.h"
 static Input *self;
 static unsigned sw=WIDTH, sh=HEIGHT;
-static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,wheel;
-static u8 keys[64],head,tail;
+static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,alt,win,ext,wheel;
+static int keys[64],head,tail;
 static int absolute,last;
 static void ready(void){
     for(int n=100000;n && (inb(0x64)&2);n--);
@@ -36,13 +36,31 @@ int SYSV take_wheel(void){
     if(!absolute)return 0;
     int w=wheel;wheel=0;return w;
 }
+static void keypush(int c){
+    if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
+}
 static void keyboard(u8 b){
     static const char map[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     static const char shiftmap[]="\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"\x60\0|ZXCVBNM<>?\0*\0 ";
+    if(b==0xe0){ext=1;return;}
+    if(ext){
+        ext=0;
+        if((b&127)==0x5b || (b&127)==0x5c){win=!(b&128);return;}
+        if((b&127)==0x38){alt=!(b&128);return;}
+        return;
+    }
     if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
+    if((b&127)==56){alt=!(b&128);return;}
+    if(!(b&128)){
+        // Global shell shortcuts reported as private key codes to Prism.
+        if(alt && (b&127)==0x0f){keypush(shift?0x102:0x101);return;}
+        if(alt && (b&127)==0x3e){keypush(0x105);return;}
+        if(win && (b&127)==0x20){keypush(0x103);return;}
+        if(win && (b&127)==0x26){keypush(0x104);return;}
+    }
     if(b>=sizeof map || !map[b])return;
     char c=shift?shiftmap[b]:map[b];
-    if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
+    keypush((u8)c);
 }
 int SYSV key(void){
     if(head==tail)return 0;

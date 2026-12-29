@@ -373,11 +373,13 @@ static AppList apps;
 static struct {unsigned vol;char path[128],args[160];} images[COUNT];
 extern unsigned loaded_linux;
 #include "linux.h"
+#include "win32.h"
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     Task *p=tasks+i;
     elapsed[i]=0;
     linux_release(i);
     for(unsigned j=0;j<sizeof(LinuxState);j++)((volatile u8*)&linux_state[i])[j]=0;
+    for(unsigned j=0;j<sizeof(WinState);j++)((volatile u8*)&win_state[i])[j]=0;
     p->pd[0][2]=p->pd[0][3]=0;
     for(unsigned j=0;j<sizeof p->fx;j++)((volatile u8*)p->fx)[j]=0;
     *(u16*)p->fx=0x37f;
@@ -507,6 +509,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         linux_build_slot=i;
         f->ip=load_volume(vol,path,dst,BASE,0x3e0000,p->pt);
         if(loaded_linux && (i==SVC_SLOT || i<APP_FIRST))f->ip=0;
+        if(win_load.active && f->ip)win32_init_process(i,(u8*)(u64)dst);
         linux_image_finish(i,f->ip!=0);
         if(!f->ip){
             const char *why=load_error==3?"无法加载 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
@@ -533,6 +536,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     apps.slot[i].instance=stats.proc[i].instance;
     f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
     if(!image && loaded_linux)linux_start(i,p,f,dst);
+    if(!image && win_load.active && f->ip)win32_enter(i,(u8*)(u64)dst,f);
     if(paging)unmap_scratch();
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
             p->priv=default_priv(i);
@@ -702,12 +706,12 @@ static void legacy_stats(u8 *dst){
         if(i<6)src=skip[i]+(COUNT-LEGACY_SLOTS)*(i?sizeof(unsigned):sizeof(Process));
     }
 }
-static int syscall(Task *p,unsigned op,u32 a){
+static int syscall(Task *p,unsigned op,u32 a,Frame *f){
     unsigned caps=p->caps;
     if(current>=APP_FIRST){
         switch(op){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
-        case CREATEWINDOW:case DIALOG:case CLOCK:break;
+        case CREATEWINDOW:case DIALOG:case CLOCK:case WIN32CALL:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
         case FSTABLE:case FSATTR:break;
         case GETOPEN:
@@ -735,6 +739,9 @@ static int syscall(Task *p,unsigned op,u32 a){
         }
     }
     switch(op){
+    case WIN32CALL:
+        if(!win_state[current].active)break;
+        return (int)win32_call(f,a);
     case DRAW3D:{
         if(!(caps&CLIENT) || !gpu_ready || !valid(a,sizeof(Scene3D),0))break;
         const Scene3D *s=(const Scene3D*)a;
@@ -1652,6 +1659,10 @@ static void fault_task(unsigned v,Frame *f){
         trace[6]=digits[(v>>4)&15];trace[7]=digits[v&15];
         for(int k=0;k<8;k++)trace[19-k]=digits[(f->ip>>(4*k))&15];
         logline(trace);
+        char t2[]="addr=00000000 err=00";
+        for(int k=0;k<8;k++)t2[12-k]=digits[(fault>>(4*k))&15];
+        t2[18]=digits[(f->error>>4)&15];t2[19]=digits[f->error&15];
+        logline(t2);
         logline("User exception awaiting confirmation");
         return;
     }else logline("Unexpected user fault");
@@ -1682,12 +1693,19 @@ Frame *dispatch(Frame *f){
         if(!linux_state[current].brk)fault_task(6,f);
         else {
             f->rax=linux_call(f);
+            if(p->alive && p->sleeping){
+                unsigned nr=linux_state[current].sleepNr;
+                linux_state[current].sleepNr=0;
+                if(nr)f->rax=nr;
+            }
             if(p->alive && !p->sleeping)return f;
         }
     }
     else if(v==48 && linux_state[current].brk)fault_task(6,f);
     else if(v==48){
-        f->rax=(u64)(unsigned)syscall(p,(unsigned)f->rax,(u32)f->rbx);
+        unsigned op=(unsigned)f->rax;
+        u32 arg=op==WIN32CALL?(u32)f->rcx:(u32)f->rbx;
+        f->rax=(u64)(unsigned)syscall(p,op,arg,f);
         if(p->alive && !p->sleeping)return f;
     }
     return schedule();

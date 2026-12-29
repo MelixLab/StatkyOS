@@ -20,7 +20,7 @@ enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIS
                    NETINFO,NETTX,NETRX,NETREQ,NETPOLL,NETREPLY,NETSETTIME,PRIVSET,PRIVQUERY,
                    AUTH,WHOAMI,USERS,USERADD,USERDEL,PASSWD,
                    FSATTR,FSCHMOD,FSTAKEOVER,
-                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST };
+                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST,WIN32CALL };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
 // 内核邮箱请求一次会话：
