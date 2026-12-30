@@ -953,7 +953,7 @@ static int runLine(const char *raw){
         return lastError;
     }
     if(endsWith(tok,".cmd") || endsWith(tok,".sh") || endsWith(tok,".bat")){run_script(tok);return lastError;}
-    if(endsWith(tok,".stx") || endsWith(tok,".elf")){run_program(tok,rest);return lastError;}
+    if(endsWith(tok,".stx") || endsWith(tok,".elf") || endsWith(tok,".exe")){run_program(tok,rest);return lastError;}
     {
         char cand[256];int n=0;cat(cand,&n,tok);cat(cand,&n,".cmd");
         int node;char np[64];

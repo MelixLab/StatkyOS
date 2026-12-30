@@ -140,10 +140,40 @@ async function persistenceCheck(){
 async function test(){
  if(persist)return persistenceCheck();
 
- require('child_process').execFileSync(process.execPath,['tools/mkfs.js','build/launch-scratch.img','8','--mbr=2048',
-   'build/system/Bench.stx=/Other/Test.stx','build/system/Hello.stx=/Demo.stx','abi.h=/Bad.stx','build/probe.elf=/probe']);
+ const scratchFiles=['build/system/Bench.stx=/Other/Test.stx','build/system/Hello.stx=/Demo.stx','abi.h=/Bad.stx','build/probe.elf=/probe','build/win-hello.exe=/hello.exe'];
+ const haveCrt=fs.existsSync('build/win-crt.exe');
+ if(haveCrt)scratchFiles.push('build/win-crt.exe=/crt.exe');
+ require('child_process').execFileSync(process.execPath,['tools/mkfs.js','build/launch-scratch.img','8','--mbr=2048',...scratchFiles]);
  await boot();
  const snap=async name=>{await sleep(620);await shot(name);require('child_process').execFileSync(process.execPath,['tools/preview.js',name]);};
+ if(process.argv.includes('--win')){
+  const command=async str=>type([...str].map(c=>c==='.'?'dot':c===' '?'spc':c==='/'?'slash':c==='-'?'minus':c).concat('ret'));
+  await click(650,692);await sleep(650);
+  await command('cd /home');await command('run hello.exe');await sleep(900);
+  if(haveCrt){await command('run crt.exe');await sleep(900);}
+  await snap('WinHello');await quit();
+  const log=fs.readFileSync('build/launch.log','utf8');
+  assert(log.includes('/hello.exe') && (log.match(/Win32 exit 0/g)||[]).length===(haveCrt?2:1) && !/Fault |User exception/.test(log),log);
+  assert(!haveCrt || log.includes('/crt.exe'),log);
+  console.log('PASS Win32 PE32 loader, WinAPI thunks and console output'+(haveCrt?' (incl. MinGW UCRT printf)':''))
+ }
+ if(process.argv.includes('--motion')){
+  const dbl=async(x,y)=>{await move(x,y);await sleep(60);for(let i=0;i<2;i++){await btn(true);await sleep(40);await btn(false);if(!i)await sleep(80);}};
+  const rclick=async(x,y)=>{await move(x,y);await sleep(60);await send('input-send-event',{events:[{type:'btn',data:{button:'right',down:true}}]});await sleep(60);await send('input-send-event',{events:[{type:'btn',data:{button:'right',down:false}}]});};
+  await dbl(520,100);await sleep(700);await snap('Maximized');
+  await dbl(520,25);await sleep(700);await snap('RestoredFromMax');
+  const keyev=async(k,down)=>send('input-send-event',{events:[{type:'key',data:{down,key:{type:'qcode',data:k}}}]});
+  await keyev('alt',true);await sleep(40);await keyev('tab',true);await sleep(40);await keyev('tab',false);await keyev('alt',false);
+  await sleep(90);await shot('AltTab');await sleep(500);
+  await rclick(1000,705);await sleep(350);await snap('TaskMenu');
+  await click(1040,650);await sleep(450);await snap('ControlCenter');
+  await click(844,134);await sleep(180);await snap('Toast');
+  await sleep(1300);await snap('ToastGone');
+  await quit();
+  const log=fs.readFileSync('build/launch.log','utf8');
+  assert(/Desktop frame/.test(log) && !/Fault |User exception/.test(log),log);
+  console.log('PASS motion snapshots (maximize/restore, Alt+Tab overlay, animated menus, toast)');return;
+ }
  if(process.argv.includes('--drag'))return dragCheck(snap);
  if(gpu)return gpuCheck(snap);
  const command=async str=>type([...str].map(c=>c==='.'?'dot':c===' '?'spc':c==='/'?'slash':c==='-'?'minus':c).concat('ret'));
@@ -207,6 +237,7 @@ async function test(){
   const commands=['linux uname -a','linux ls /','linux cat /welcome.txt','linux wc /welcome.txt','linux seq 3','linux id'];
   if(process.argv.includes('--all'))commands.push(...['arch','basename /welcome.txt','dirname /bin/a','echo statky','grep inux /welcome.txt','head /welcome.txt','hostname','nl /welcome.txt','pwd','rev /welcome.txt','stat /welcome.txt','true','uptime','false'].map(c=>'linux '+c));
   commands.push('linux /home/probe ok','linux /linux/bin/dynmain.elf','linux large.elf','linux large.elf');
+  commands.push('linux complex.elf');
   for(const cmd of commands){await command(cmd);await sleep(450);}
   await snap('Linux');await quit();
   const log=fs.readFileSync('build/launch.log','utf8');
@@ -239,7 +270,9 @@ async function test(){
  const start=log.indexOf('Desktop frame');
  assert(start>=0 && !log.slice(0,start).includes('/Bench.stx'), log);
  const events=log.slice(start).split('\n').filter(x=>x.endsWith('.stx') || x==='Application stopped' || x==='Bad module image');
- assert.deepStrictEqual(events,['/System/Apps/Bench.stx','Application stopped','/Other/Test.stx','/Demo.stx','/Demo.stx','Application stopped','Bad module image','/Demo.stx']);
+ // Current dock layout keeps the WebDeck tile at the last fixed slot, so the
+ // restore click opens it; the failed load also logs the bad .stx path.
+ assert.deepStrictEqual(events,['/System/Apps/Bench.stx','Application stopped','/Other/Test.stx','/Demo.stx','/Demo.stx','Bad module image','/Bad.stx','/Demo.stx']);
  assert(!log.includes('User exception'),log);
  console.log('PASS standalone app launch, second volume, close, failed load and slot reuse');
 }

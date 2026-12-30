@@ -43,13 +43,26 @@ linux large.elf
 
 `linux/orbit.c` 使用 Linux x86-64 系统调用。每个进程的 `/dev/fb0` 对应自己的 800 × 464 XRGB8888 窗口，支持查询屏幕参数、定位和写入。通过 `/dev/input/event0` 读取本窗口的绝对坐标和左键点击。这里只实现了测试所需的 fbdev 和 evdev 子集，未提供 framebuffer mmap、X11 或 Wayland。可用 `node tools/launch-check.js --orbit` 在 QEMU 中检查绘图、交互和重新打开。
 
-包含 arch、basename、cat、dirname、echo、false、grep、head、hostname、id、ls、nl、pwd、rev、seq、stat、true、uname、uptime、wc 的基础功能。参数支持限于源码中实现的子集。内核中的简化动态链接器能从 `/Linux/lib` 递归加载依赖（主程序和依赖合计最多 12 个对象）并解析部分 x86-64 重定位。`dynmain.elf` 验证共享库计算结果 49、文件私有映射和解除映射。ELF 映像与 brk 堆按段和页分配，共用上述地址范围，栈独立。运行 large.elf 会检查两层共享库、12 MiB BSS、6 MiB 堆收缩再分配、openat 和文件属性查询，成功输出 openat/stat OK。每个 Linux 进程另有 64 MiB 的私有映射地址区，使用 E820 标为可用的 256 到 512 MiB 物理内存，跳过 ISO 占用部分。建议分配至少 512 MiB 内存。支持 4 KiB 页、匿名或文件私有映射、按页 mprotect（无访问、只读、读写）和局部 munmap。映射会立即分配物理页，不支持共享映射、固定地址或可执行映射。运行测试应出现 `8 MiB VM OK`。当前没有通用动态链接环境、完整 libc 支持、线程、进程派生、网络套接字或 Linux 图形栈，不能运行 Chrome。
+包含 arch、basename、cat、dirname、echo、false、grep、head、hostname、id、ls、nl、pwd、rev、seq、stat、true、uname、uptime、wc 的基础功能。参数支持限于源码中实现的子集。内核中的简化动态链接器能从 `/Linux/lib` 递归加载依赖（主程序和依赖合计最多 24 个对象）并解析部分 x86-64 重定位。`dynmain.elf` 验证共享库计算结果 49、文件私有映射和解除映射。ELF 映像与 brk 堆按段和页分配，共用上述地址范围，栈独立。运行 large.elf 会检查两层共享库、12 MiB BSS、6 MiB 堆收缩再分配、openat 和文件属性查询，成功输出 openat/stat OK。每个 Linux 进程另有 64 MiB 的私有映射地址区，使用 E820 标为可用的 256 到 512 MiB 物理内存，跳过 ISO 占用部分。建议分配至少 512 MiB 内存。支持 4 KiB 页、匿名或文件私有映射、按页 mprotect（无访问、只读、读写）和局部 munmap，映射会立即分配物理页，不支持共享映射、固定地址或可执行映射。
+
+复杂程序常用的系统调用也已补齐：`clock_gettime`/`gettimeofday`/`time`/`clock_getres`、`nanosleep`/`clock_nanosleep`（可被时钟中断唤醒）、`getrandom`、`poll`/`ppoll`/`select`/`pselect6`（带超时与事件唤醒）、`pipe`/`pipe2`、`dup`/`dup2`/`dup3`、`fcntl`、`getcwd`/`chdir`/`fchdir`、`statx`/`statfs`/`fstatfs`、`prlimit64`/`getrlimit`、`sysinfo`、`sched_yield`/`sched_getaffinity`、`futex` 最小实现、`rt_sigaction`/`rt_sigprocmask` 等信号空操作，以及 `/dev/null`、`/dev/zero`、`/dev/urandom`（`/dev/random` 同源）和 `/proc/self/exe`、`/proc/self/cwd` 的 `readlink`。`mremap` 支持原地增长或移动扩展并保留数据，`madvise` 接受已映射范围。启动栈补齐 `AT_RANDOM`、`AT_PLATFORM`、`AT_HWCAP`、`AT_CLKTCK`、`AT_SECURE` 和 `AT_EXECFN`；写入操作仍返回只读文件系统错误。`/Linux/bin/complex.elf` 覆盖这些接口，运行 `linux complex.elf` 成功会输出 `Linux complex syscalls OK`。当前没有通用动态链接环境、完整 libc 支持、线程（clone）、进程派生、网络套接字或 Linux 图形栈，不能运行 Chrome。
+
+## Windows 兼容层（PE32）
+
+内核加载器能识别带导入表的 32 位 i386 PE32 可执行文件（控制台或 GUI 子系统），将其重定位到 0x04000000 并应用 HIGHLOW 基址重定位。导入目录中的每个函数都被改写到内核在映像末尾生成的调用桩，桩通过 `int 0x30` 的 `WIN32CALL` 进入内核 WinAPI 分发表；未知导入会被替换为返回 0 的存根并保持正确的 stdcall 栈清理。每个进程有独立的 32 位堆（`HeapAlloc`/`VirtualAlloc`/`malloc` 等共享）、最小 TEB/PEB（`FS:[0]` SEH 链、`FS:[0x18]` 自指针、`FS:[0x30]` PEB、`FS:[0x2c]` TLS 数组）以及命令行与 argv/environ 数据块。
+
+已实现的核心 API 包括：`GetStdHandle`、`WriteFile`/`WriteConsoleA/W`、`ReadFile`、`ExitProcess`、`GetCommandLineA`、`GetModuleHandleA`、`GetModuleFileNameA`、`GetVersion`、`GetSystemTime`/`GetTickCount`/`QueryPerformanceCounter`、`Sleep`、`VirtualAlloc`/`VirtualProtect`/`VirtualQuery`、堆与本地/全局内存、`MultiByteToWideChar`/`WideCharToMultiByte`、字符串函数、`Interlocked*`、`Tls*`、`MessageBoxA/W`（异步转成系统对话框）、大量 user32/gdi32/advapi32/ole32 存根，以及 MinGW-w64 UCRT 启动所需的 `__acrt_iob_func`、`__stdio_common_vfprintf`、`malloc/free`、`memcpy/strlen`、`_initterm`、`_configure_narrow_argv`、`exit` 等。控制台输出与 Linux ELF 共用终端的控制台管道。
+
+在终端执行 `run hello.exe` 或在文件管理器中双击 `.exe` 即可启动。`build/win-hello.exe` 是构建脚本生成的最小自测 PE（导入 `GetStdHandle`、`WriteFile`、`ExitProcess`），`node tools/launch-check.js --win` 会验证它；若本机工具链带有 `i686-w64-mingw32-clang`，将 `win/hello-crt.c` 编译为 `build/win-crt.exe` 后同一测试还会运行真实 MinGW UCRT `printf` 程序。当前限制：仅支持 PE32（不支持 PE32+ / x64）、未实现窗口绘制与消息循环（GUI 相关 API 多为存根）、文件 API 未接入 Statky 卷（CreateFile 等返回失败），无线程创建。
 
 ## 回归测试
 
 ```powershell
 node tools/launch-check.js
 node tools/launch-check.js --linux --all
+node tools/launch-check.js --win
+node tools/launch-check.js --motion
+node tools/launch-check.js --drag
 python tools/exfat_validate.py build/Statky.img
 node tools/launch-check.js --persist
 ```
@@ -65,6 +78,10 @@ node tools/launch-check.js --persist
 运行 `node tools/launch-check.js --gpu` 可在隔离测试盘上启动评测，验证三角形读回、3D 和 Copy 曲线以及显示显存图。
 
 桌面窗口使用 CPU 合成。拖动和动画期间，Prism 复用下层窗口的合成结果。性能页单列桌面合成的 CPU 占用，Copy 包括显示写入，鼠标指针独立刷新不计入合成帧数。运行 `node tools/launch-check.js --drag --gpu` 检查拖动、最小化后的画面还原和 Copy 采样。省略 `--gpu` 可检查未启用 VirGL 的路径。
+
+## 桌面交互与动画
+
+Prism 合成器新增：双击窗口标题栏最大化/还原（带缓动缩放过渡，内容按比例放大，再次双击恢复原位置）、`Alt+Tab` / `Alt+Shift+Tab` 循环切换可见窗口并显示带淡入淡出的切换浮层、`Alt+F4` 关闭当前窗口、`Win+D` 最小化/恢复全部窗口、`Win+L` 锁屏。控制中心、开始菜单、任务栏右键菜单、网络浮层都有弹出过渡；通知会以右下角 Toast 滑入并在约 2 秒后自动淡出；锁屏有暗化淡入。弹层复用窗口帧缓存后会主动失效 `frameOwner`，避免弹出层关闭后窗口内容残留。
 
 ## VMware 测试版
 

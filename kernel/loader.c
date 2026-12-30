@@ -1,6 +1,8 @@
 #include "drivers.h"
 #include "../drivers/io.h"
+#include "win32_abi.h"
 // STX / SKD, Linux ELF and older Statky client images from exFAT.
+struct WinLoad win_load;
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
 unsigned loaded_pe32; // 1 when the last loaded module is a 32-bit PE32 image
 unsigned sectors;
@@ -22,7 +24,7 @@ typedef struct {u32 type,flags;u64 offset,va,pa,file,mem,align;} Segment;
 // from the file virtual until validated against their own PT_LOAD segment.
 extern unsigned linux_image_begin(unsigned);
 extern int linux_image_segment(unsigned,unsigned,unsigned);
-enum { MAX_OBJECTS=12, MAX_SEGMENTS=48 };
+enum { MAX_OBJECTS=24, MAX_SEGMENTS=48 };
 typedef struct {
     u32 bias,nsym,dynamic,ndyn,strtab,strsz,symtab,rela,relasz,plt,pltsz;
     unsigned count;
@@ -196,11 +198,130 @@ static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
     loaded_kb=loaded_linux/1024;loaded_pe32=0;load_error=0;
     return e->entry+objects[0].bias;
 }
+// A Windows PE32 image is mapped at the fixed native 32-bit base. Absolute
+// addresses are fixed by base relocations; every import is redirected to a
+// generated stdcall thunk that calls int 0x30 with WIN32CALL and its index.
+static u8 win_hdr[4096];
+static u32 load_win_pe(unsigned vol,unsigned inode,unsigned size,u8 *dst,u32 base,u32 limit,u64 *pt,u8 *hdr,unsigned head,u32 pe){
+    (void)limit;
+    if(pe+24>head)return 0;
+    unsigned opt=pe+24;
+    if(opt+96>head || *(u16*)(hdr+opt)!=0x10b)return 0; // PE32 only
+    u32 imagebase=*(u32*)(hdr+opt+28);
+    u32 sectsize=*(u32*)(hdr+opt+32);
+    u32 sizeImage=*(u32*)(hdr+opt+56);
+    u32 sizeHeaders=*(u32*)(hdr+opt+60);
+    u32 subsystem=*(u16*)(hdr+opt+68);
+    u32 dirs=*(u32*)(hdr+opt+92);
+    u32 entryRva=*(u32*)(hdr+opt+16);
+    if(!sizeImage || sizeImage>WIN_IMAGE_LIMIT || sizeHeaders>head || sizeHeaders>sizeof win_hdr)return 0;
+    if((sectsize&4095) || !sectsize || (subsystem!=2 && subsystem!=3))return 0;
+    if(!entryRva || entryRva>=sizeImage)return 0;
+    u32 impRva=0,impSize=0,relRva=0,relSize=0;
+    if(dirs>1 && opt+112<=head){impRva=*(u32*)(hdr+opt+104);impSize=*(u32*)(hdr+opt+108);}
+    if(dirs>5 && opt+144<=head){relRva=*(u32*)(hdr+opt+136);relSize=*(u32*)(hdr+opt+140);}
+    unsigned nsect=*(u16*)(hdr+pe+6);
+    u32 shoff=opt+*(u16*)(hdr+pe+20);
+    if(!nsect || nsect>32 || shoff>head || nsect*40u>head-shoff)return 0;
+    for(unsigned k=0;k<sizeHeaders;k++)dst[k]=hdr[k];
+    u32 maxend=0;int entryOk=0;
+    for(unsigned i=0;i<nsect;i++){
+        const u8 *sh=hdr+shoff+40*i;
+        u32 vsize=*(u32*)(sh+8),rva=*(u32*)(sh+12),rawsize=*(u32*)(sh+16),rawptr=*(u32*)(sh+20),chars=*(u32*)(sh+36);
+        if(!(chars&0x000000e0))continue; // content sections (code/rdata/data/bss)
+        u32 mem=vsize>rawsize?vsize:rawsize;
+        if(!mem)continue;
+        if((rva&4095) || rva>=WIN_IMAGE_LIMIT || mem>WIN_IMAGE_LIMIT-rva)return 0;
+        if(rawsize>size || rawptr>size-rawsize)return 0;
+        if(rawsize && fs_read_at(vol,inode,rawptr,dst+rva,rawsize)<0)return 0;
+        if(entryRva>=rva && entryRva-rva<mem && (chars&0x20000000))entryOk=1;
+        u32 e=(rva+mem+4095)&~4095u;if(e>maxend)maxend=e;
+    }
+    if(!entryOk || !maxend)return 0;
+    // Apply base relocations (HIGHLOW) when loaded away from ImageBase.
+    u32 delta=base-imagebase;
+    if(delta){
+        if(!relRva || !relSize || relRva>=sizeImage || relSize>sizeImage-relRva || relSize<8)return 0;
+        u32 off=0;
+        while(off+8<=relSize){
+            u32 page=*(u32*)(dst+relRva+off),bs=*(u32*)(dst+relRva+off+4);
+            if(bs<8 || (bs&1) || bs>relSize-off)return 0;
+            for(u32 k=8;k+2<=bs;k+=2){
+                u16 e=*(u16*)(dst+relRva+off+k);
+                if(!e)continue;
+                if((e>>12)!=3)return 0;
+                u32 at=page+(e&4095);
+                if(at+4>sizeImage)return 0;
+                *(u32*)(dst+at)+=delta;
+            }
+            off+=bs;
+        }
+    }
+    u32 thunk_off=(maxend+4095)&~4095u;
+    u32 tva=base+thunk_off,iva=tva+0x1000;
+    u32 heapStart=(iva+0x800+15)&~15u;
+    if(heapStart+0x800>base+WIN_DATA_OFF)return 0;
+    unsigned n=0;
+    if(impRva){
+        if(impRva>=sizeImage || impSize>sizeImage-impRva)return 0;
+        for(u32 d=impRva;;d+=20){
+            if(d+20>sizeImage)return 0;
+            u32 oft=*(u32*)(dst+d),nameRva=*(u32*)(dst+d+12),ft=*(u32*)(dst+d+16);
+            if(!nameRva)break;
+            if(!ft)return 0;
+            u32 ti=oft?oft:ft;
+            for(u32 k=0;;k++){
+                if(ti+4*k+4>sizeImage || ft+4*k+4>sizeImage)return 0;
+                u32 val=*(u32*)(dst+ti+4*k);
+                if(!val)break;
+                if(n>=WIN_MAX_IMPORTS)return 0;
+                u32 nameVa=0,argbytes=0,flags=0;int handler=-1;
+                if(!(val&0x80000000u)){
+                    if(val+2>=sizeImage)return 0;
+                    u32 z=val+2;while(z<sizeImage && dst[z])z++;
+                    if(z>=sizeImage)return 0;
+                    handler=win32_api_lookup((const char*)(dst+val+2),&argbytes,&flags);
+                    nameVa=base+val+2;
+                }
+                u32 tv=tva+n*16;u8 *t=dst+thunk_off+n*16;
+                t[0]=0xB8;*(u32*)(t+1)=WIN32CALL;
+                t[5]=0xB9;*(u32*)(t+6)=n;
+                t[10]=0xCD;t[11]=0x30;
+                t[12]=0xC2;*(u16*)(t+13)=(u16)argbytes;
+                u8 *m=dst+(thunk_off+0x1000+n*16);
+                *(u32*)(m+0)=nameVa;*(u32*)(m+4)=(u32)handler;*(u32*)(m+8)=argbytes;*(u32*)(m+12)=flags;
+                *(u32*)(dst+ft+4*k)=tv;
+                n++;
+            }
+        }
+    }
+    // Special return thunk: if the PE entry point returns, terminate cleanly.
+    {
+        unsigned si=WIN_MAX_IMPORTS;u8 *t=dst+thunk_off+si*16;
+        t[0]=0xB8;*(u32*)(t+1)=WIN32CALL;t[5]=0xB9;*(u32*)(t+6)=si;
+        t[10]=0xCD;t[11]=0x30;t[12]=0xC2;*(u16*)(t+13)=0;
+        u8 *m=dst+(thunk_off+0x1000+si*16);
+        *(u32*)(m+0)=0;*(u32*)(m+4)=0xfffffffeu;*(u32*)(m+8)=0;*(u32*)(m+12)=0;
+    }
+    // Read-only sections stay read-only at ring 3 after patching the IAT.
+    for(unsigned i=0;i<nsect;i++){
+        const u8 *sh=hdr+shoff+40*i;
+        u32 vsize=*(u32*)(sh+8),rva=*(u32*)(sh+12),rawsize=*(u32*)(sh+16),chars=*(u32*)(sh+36);
+        if(!(chars&0x000000e0) || (chars&0x80000000))continue;
+        u32 mem=vsize>rawsize?vsize:rawsize;
+        for(u32 j=rva;j<rva+mem;j+=4096)if(pt)pt[j>>12]&=~2ULL;
+    }
+    win_load.active=1;win_load.image_end=maxend;win_load.thunk_va=tva;win_load.imports_va=iva;
+    win_load.import_count=n;win_load.heap_start=heapStart;win_load.heap_end=base+WIN_DATA_OFF;
+    win_load.data_va=base+WIN_DATA_OFF;
+    loaded_kb=(maxend+1023)/1024;loaded_pe32=1;load_error=0;
+    return base+entryRva;
+}
 u32 load_module(const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
     return load_volume(0,path,dest,base,limit,pt);
 }
 u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
-    loaded_linux=0;load_error=1;
+    loaded_linux=0;load_error=1;win_load.active=0;
     u32 inode;
     if(fs_lookup(vol,path,&inode)<0)return 0;
     u32 size=fs_size(vol,inode);
@@ -229,26 +350,41 @@ u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *p
         loaded_kb=(mem+1023)/1024;loaded_pe32=0;load_error=0;
         logline(path);return base+entry;
     }
-    // Compatibility for previously distributed Statky client binaries only.
+    // Statky legacy PE32 clients (ImageBase == base, no imports) and native
+    // Windows PE32 executables (relocated to base, imports routed to thunks).
     if(!pt)return 0;
     u32 pe=*(u32*)(hdr+60);
     if(hdr[0]!='M' || hdr[1]!='Z' || pe>size-24 || (pe&3))return 0;
-    // Header copy: DOS header + PE header + optional header + section table.
-    // 2 KiB is far more than any module here needs and still O(1).
+    u32 head=size<sizeof win_hdr?size:sizeof win_hdr;
+    if(pe+26>head)return 0;
+    if(fs_read_at(vol,inode,0,win_hdr,head)<0)return 0;
+    if(*(u32*)(win_hdr+pe)!=0x4550)return 0;
+    u16 mach=*(u16*)(win_hdr+pe+4);
+    unsigned opt=pe+24,magic=*(u16*)(win_hdr+opt);
+    int pe64=magic==0x20b;
+    unsigned optional=*(u16*)(win_hdr+pe+20);
+    if(optional<(pe64?128u:112u) || optional>head-opt)return 0;
+    if(pe64!=(mach==0x8664) || (mach!=0x14c && mach!=0x8664) || !(magic==0x10b || pe64))return 0;
+    u32 imagebase=*(u32*)(win_hdr+opt+(pe64?24:28));
+    u32 dirN=*(u32*)(win_hdr+opt+(pe64?108:92));
+    u32 impRva=0,impSz=0;
+    if(dirN>1 && opt+(pe64?112:96)+16<=head){
+        u32 db=opt+(pe64?112:96);impRva=*(u32*)(win_hdr+db+8);impSz=*(u32*)(win_hdr+db+12);
+    }
+    if(magic==0x10b && mach==0x14c && (imagebase!=base || (impRva && impSz))){
+        u32 we=load_win_pe(vol,inode,size,(u8*)dest,base,limit,pt,win_hdr,head,pe);
+        if(we){logline(path);return we;}
+        load_error=2;return 0;
+    }
     static u8 buf[2048];
-    u32 head=size<sizeof buf?size:sizeof buf;
+    if(head>sizeof buf)head=sizeof buf;
     if(pe+26>head)return 0;
     if(fs_read_at(vol,inode,0,buf,head)<0)return 0;
     if(*(u32*)(buf+pe)!=0x4550)return 0;
-    u16 mach=*(u16*)(buf+pe+4);
-    unsigned opt=pe+24,magic=*(u16*)(buf+opt);
-    int pe64=magic==0x20b;
-    unsigned optional=*(u16*)(buf+pe+20);
-    if(optional<(pe64?128u:112u) || optional>head-opt)return 0;
-    if(pe64!=(mach==0x8664) || (mach!=0x14c && mach!=0x8664) || !(magic==0x10b || pe64))return 0;
     if(*(u32*)(buf+opt+(pe64?24:28))!=base || *(u32*)(buf+opt+32)!=4096 ||
        *(u32*)(buf+opt+56)>limit || *(u32*)(buf+opt+60)<2 ||
-       *(u32*)(buf+opt+(pe64?108:92))<2 || *(u32*)(buf+opt+(pe64?108:92)+12)!=0)
+       dirN<2 || (*(u32*)(buf+opt+(pe64?108:92))>=2 &&
+       *(u32*)(buf+opt+(pe64?112:96)+12)!=0))
         return 0;
     unsigned entry=*(u32*)(buf+opt+16),n=*(u16*)(buf+pe+6),s=pe+24+*(u16*)(buf+pe+20),end=4096,ok=0;
     if(n>32 || s>head || n*40>head-s)return 0;

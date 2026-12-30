@@ -54,6 +54,8 @@ New-Item -ItemType Directory build/system -Force | Out-Null
 if ($LASTEXITCODE) {throw "Icon build failed"}
 & node tools/iconlib.js
 if ($LASTEXITCODE) {throw "Icon library build failed"}
+& node tools/build-winpe.js
+if ($LASTEXITCODE) {throw "Win32 test image build failed"}
 Invoke-Compiler clang @('--target=i386-none-elf','-c','user/font.S','-o','build/font.o')
 New-StatkyModule Canvas.skd drivers/display.c 0x300000 DriverEntry
 New-StatkyModule Pointer.skd drivers/input.c 0x340000 DriverEntry
@@ -168,6 +170,9 @@ Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-pie','--build-id=none','-o','build/large.elf','build/linux-start.o','build/large.o','build/libbridge.so')
 $mods+=,@("$PWD/build/large.elf",'/Linux/bin/large.elf')
 $mods+=,@("$PWD/build/libbridge.so",'/Linux/lib/libbridge.so')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-O2','-Wall','-Werror','-c','linux/complex.c','-o','build/complex.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/complex.elf','build/linux-start.o','build/complex.o')
+$mods+=,@("$PWD/build/complex.elf",'/Linux/bin/complex.elf')
 $image=$null
 $image=New-DiskImage $mods
 [IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)
