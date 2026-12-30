@@ -1581,7 +1581,7 @@ static s64 linux_call(Frame *f){
     case 158: // arch_prctl, FS-based thread-local storage
         if(a==0x1002){
             if(b && !linux_range(b,1,0))return -14;
-            linux_fs[current]=b;linux_fs_base=b;return 0;
+            linux_fs[current]=b;set_msr(0xc0000100,b);return 0;
         }
         if(a==0x1003){
             if(!linux_range(b,8,1))return -14;

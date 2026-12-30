@@ -35,7 +35,7 @@ isr\i:
 vectors:
 .text
 .set n,0
-.rept 49
+.rept 66
     gate %n
     .set n,n+1
 .endr
@@ -44,28 +44,37 @@ vectors:
 # Single CPU only, with interrupts masked by IA32_FMASK on entry.
 .global linux_entry
 linux_entry:
-    mov %rsp,linux_user_rsp(%rip)
-    mov linux_rsp0(%rip),%rsp
+    swapgs
+    mov %rsp,%gs:0x10
+    mov %gs:0x18,%rsp
     pushq $0x23
-    pushq linux_user_rsp(%rip)
+    pushq %gs:0x10
     push %r11
     pushq $0x3b
     push %rcx
     pushq $0
     pushq $49
-    jmp common
+    jmp common_ks
 .global compat_entry
 compat_entry:
-    mov %rsp,linux_user_rsp(%rip)
-    mov linux_rsp0(%rip),%rsp
+    swapgs
+    mov %rsp,%gs:0x10
+    mov %gs:0x18,%rsp
     pushq $0x23
-    pushq linux_user_rsp(%rip)
+    pushq %gs:0x10
     pushq $0x202
     pushq $0x1b
     push %rcx
     pushq $0
     pushq $6
+    jmp common_ks
 common:
+    # Interrupt/exception: swap to this CPU's kernel GS only when coming
+    # from CPL3. CS sits 24 bytes above the stub's vector/error pair.
+    testb $3,24(%rsp)
+    jz common_ks
+    swapgs
+common_ks:
     cld
     push %r15
     push %r14
@@ -91,24 +100,77 @@ launch:
     # Frame* in rdi
 restore:
     mov %rdi,%rsp
+    call sched_retire_old
     # The 32-bit clients use flat segments. IRETQ restores CS and SS only;
     # a ring-0 DS/ES becomes unusable when returning to ring 3. Load the
     # user data descriptor (GDT index 4, RPL 3) before restoring RAX.
     # CS follows 15 registers, vector, error code and RIP.
     testb $3,144(%rsp)
-    jz .Lrestore_regs
-    mov $0x23,%eax
+    jnz 20f
+    # CPL0 frames from hardware interrupts carry only RIP/CS/RFLAGS, but
+    # IRETQ in long mode always pops RSP/SS too. Build a 5-slot IRET frame
+    # over vector/error/ip/cs/flags below the original kernel RSP.
+    mov 136(%rsp),%rax
+    mov 144(%rsp),%rcx
+    mov 152(%rsp),%rdx
+    lea 160(%rsp),%r8
+    mov %rax,120(%rsp)
+    mov %rcx,128(%rsp)
+    mov %rdx,136(%rsp)
+    mov %r8,144(%rsp)
+    movq $0x10,152(%rsp)
+    pop %rax
+    pop %rcx
+    pop %rdx
+    pop %rbx
+    pop %rbp
+    pop %rsi
+    pop %rdi
+    pop %r8
+    pop %r9
+    pop %r10
+    pop %r11
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    iretq
+20: mov $0x23,%eax
     mov %ax,%ds
     mov %ax,%es
     mov %ax,%fs
-    mov %ax,%gs
-    cmpq $0,linux_fs_base(%rip)
-    je .Lrestore_regs
-    mov linux_fs_base(%rip),%rax
+    cmpq $0x23,168(%rsp)
+    jne .Lbad_user_frame
+    mov 144(%rsp),%rax
+    cmp $0x3b,%eax
+    je 1f
+    cmp $0x1b,%eax
+    jne .Lbad_user_frame
+1:  mov 136(%rsp),%rax
+    cmp $0x10000,%rax
+    jb .Lbad_user_frame
+    mov %rax,%rdx
+    shr $47,%rdx
+    test %rdx,%rdx
+    jnz .Lbad_user_frame
+    mov 160(%rsp),%rax
+    cmp $0x40000,%rax
+    jb .Lbad_user_frame
+    mov %rax,%rdx
+    shr $47,%rdx
+    test %rdx,%rdx
+    jnz .Lbad_user_frame
+    mov %gs:0x20,%rax
     mov %rax,%rdx
     shr $32,%rdx
     mov $0xc0000100,%ecx
     wrmsr
+    swapgs
+    jmp .Lrestore_regs
+.Lbad_user_frame:
+    mov %rsp,%rdi
+    call bad_restore
+    jmp .Lrestore_regs
 .Lrestore_regs:
     pop %rax
     pop %rcx
@@ -127,6 +189,15 @@ restore:
     pop %r15
     add $16,%rsp
     iretq
+.global sched_idle_switch
+sched_idle_switch:
+    mov %rdi,%rsp
+    mov %esi,%edi
+    xor %ebp,%ebp
+    call sched_idle_main
+1:  cli
+    hlt
+    jmp 1b
 .section .rodata
 .global emergency
 emergency: .incbin "build/emergency.bin"

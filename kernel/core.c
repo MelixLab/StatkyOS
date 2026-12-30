@@ -30,26 +30,71 @@ static void svc_init(void);
 static int svc_critical(unsigned i);
 static Task tasks[COUNT] __attribute__((section(".tasks")));
 static inline unsigned taskbit(unsigned i){return i<32?1u<<i:0u;}
-static unsigned current,tests,paging,instance;
+static unsigned tests,paging,instance;
 
 // 64-bit TSS (104 bytes): RSP0 sits at byte offset 4.
 struct tss64 { u32 reserved; u64 rsp0,rsp1,rsp2; u64 reserved2; u64 ist[7]; u64 reserved3; u16 reserved4,iomap; } __attribute__((packed));
-static struct tss64 tss;
-// 0:null, 1:64-bit kernel code, 2:kernel data, 3:32-bit user compat code,
-// 4:user data, 5-6:TSS, 7:64-bit user code
-unsigned long long kgdt[]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,
+// Per-CPU block at physical 0x600000+id*0x1000. Offsets 0x00/0x10/0x18/0x20/
+// 0x28 are shared with kernel/entry.S for %gs-relative syscall entry.
+typedef struct {
+    volatile unsigned current;          // 0x00
+    unsigned apic_id;                   // 0x04
+    volatile unsigned online;           // 0x08
+    unsigned pad0;                      // 0x0c
+    volatile u64 user_rsp;              // 0x10
+    volatile u64 rsp0;                  // 0x18
+    volatile u64 fs_base;               // 0x20
+    volatile u64 self;                  // 0x28
+    volatile u64 stamp;                 // 0x30
+    volatile u64 run_start;             // 0x38
+    volatile u64 busy_acc;              // 0x40
+    volatile u64 last_used;             // 0x48
+    volatile u64 last_sample;           // 0x50
+    unsigned kind;                      // 0x58
+    volatile unsigned retired;          // 0x5c task stack being retired
+    struct tss64 tss;                   // 0x60..0xc7
+    u64 gdt[8] __attribute__((aligned(16))); // 0xd0..0x10f
+} CpuLocal;
+#define CPU_PTR(id) ((CpuLocal*)(0x600000u+(unsigned)(id)*0x1000u))
+#define CPU_IDLE_TOP(id) (0x620000u+(unsigned)(id)*0x2000u+0x2000u)
+static inline CpuLocal *cpu_self(void){
+    CpuLocal *c;asm volatile("mov %%gs:0x28,%0":"=r"(c));return c;
+}
+static inline unsigned cpu_id(void){return cpu_self()->apic_id;}
+#define current (cpu_self()->current)
+static const u64 gdt_template[8]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,
     0x00cffa000000ffffULL,0x00cff2000000ffffULL,0,0,0x00affa000000ffffULL};
+// Boot GDT used by entry32.S before C code runs.
+unsigned long long kgdt[8]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,0x00cffa000000ffffULL,0x00cff2000000ffffULL,0,0,0x00affa000000ffffULL};
 static unsigned long long idt[256][2];
 extern u64 vectors[];
 
 extern void launch(Frame *) __attribute__((noreturn));
+
 struct descriptor {u16 limit;u64 base;} __attribute__((packed));
-u64 linux_user_rsp,linux_rsp0,linux_fs_base;
 extern void linux_entry(void),compat_entry(void);
 static void set_msr(u32 reg,u64 value){
     asm volatile("wrmsr"::"c"(reg),"a"((u32)value),"d"((u32)(value>>32)));
 }
-static void tables(void){
+static void cpu_build_tables(CpuLocal *c,u32 id,int load_idt){
+    c->apic_id=id;c->self=(u64)c;c->retired=0xffu;c->tss.iomap=sizeof c->tss;
+    for(int i=0;i<8;i++)c->gdt[i]=gdt_template[i];
+    u64 b=(u64)&c->tss;
+    c->gdt[5]=0x67ULL|((b&0xffffffULL)<<16)|(0x89ULL<<40)|(((b>>24)&0xffULL)<<56);
+    c->gdt[6]=(b>>32)&0xffffffffULL;
+    struct descriptor gd={sizeof(c->gdt)-1,(u64)c->gdt};
+    if(load_idt){
+        struct descriptor id={sizeof(idt)-1,(u64)idt};
+        asm volatile("lgdt %0; lidt %1; ltr %%ax"::"m"(gd),"m"(id),"a"(40):"memory");
+    }else asm volatile("lgdt %0; ltr %%ax"::"m"(gd),"a"(40):"memory");
+    // Reload CS with the kernel 64-bit code selector from the new GDT.
+    asm volatile("pushq $0x08; leaq 1f(%%rip),%%rax; pushq %%rax; lretq; 1:\n\t"
+                 "mov $0x10,%%ax; mov %%ax,%%ds; mov %%ax,%%es; mov %%ax,%%ss"
+                 :::"rax","memory");
+    set_msr(0xc0000101,(u64)c);
+    set_msr(0xc0000102,0);
+}
+static void cpu_msrs_and_idt(void){
     u64 cr0,cr4;
     asm volatile("mov %%cr0,%0; mov %%cr4,%1":"=r"(cr0),"=r"(cr4));
     cr0=(cr0&~12ull)|2;cr4|=0x600;
@@ -61,18 +106,19 @@ static void tables(void){
     set_msr(0xc0000083,(u64)compat_entry);
     set_msr(0xc0000084,0x47700);
     set_msr(0xc0000080,((u64)hi<<32)|lo|1);
-
-    u64 b=(u64)&tss;
-    tss.iomap=sizeof tss;
-    kgdt[5]=0x67ULL|((b&0xffffffULL)<<16)|(0x89ULL<<40)|(((b>>24)&0xffULL)<<56);
-    kgdt[6]=(b>>32)&0xffffffffULL;
-    struct descriptor gd={sizeof(kgdt)-1,(u64)kgdt},id={sizeof(idt)-1,(u64)idt};
-    for(int i=0;i<=48;i++){
+    for(int i=0;i<=65;i++){
         u64 off=vectors[i];
         idt[i][0]=(off&0xffffULL)|((u64)0x08<<16)|((u64)(i==48?0xee:0x8e)<<40)|(((off>>16)&0xffffULL)<<48);
         idt[i][1]=off>>32;
     }
-    asm volatile("lgdt %0; lidt %1; ltr %%ax"::"m"(gd),"m"(id),"a"(40):"memory");
+}
+static void tables(void){
+    cpu_msrs_and_idt();
+    cpu_build_tables(CPU_PTR(0),0,1);
+}
+static void cpu_init_ap_arch(unsigned id){
+    cpu_msrs_and_idt();
+    cpu_build_tables(CPU_PTR(id),id,1);
 }
 static void copy(void *d,const void *s,unsigned n){
     unsigned words=n/8;
@@ -179,7 +225,12 @@ static unsigned events[COUNT][64],head[COUNT],tail[COUNT],request;
 // Package processes: per-slot grant mask (copied from the store at start).
 static unsigned pkgGrant[PKG_MAX];
 static WmState wm;
-static u32 stamp,elapsed[COUNT],period,idle;
+static u32 elapsed[COUNT],period,idle;
+static volatile u32 bkl_lock;
+static unsigned task_owner[COUNT];
+static u8 task_pref[COUNT],task_slice[COUNT];
+static void bkl_acquire(void){while(__atomic_exchange_n(&bkl_lock,1,__ATOMIC_ACQUIRE))asm volatile("pause");}
+static void bkl_release(void){__atomic_store_n(&bkl_lock,0,__ATOMIC_RELEASE);}
 // File association registry: extension -> application id.
 #define MAXREG 16
 static struct { char ext[8]; unsigned app; } registry[MAXREG];
@@ -238,6 +289,12 @@ static void loghex(const char *tag,u64 a,u64 b,u64 c){
         while(m && n<94)buf[n++]=tmp[--m];
     }
     buf[n]=0;logline(buf);
+}
+void bad_restore(Frame *f){
+    loghex("BADFRAME cs/ss/ip",f->cs,f->ss,f->ip);
+    loghex("BADFRAME ax/bx/di",f->rax,f->rbx,f->rdi);
+    loghex("BADFRAME fl/usp",f->flags,f->usp,f->vector);
+    fatal("BAD USER FRAME",0x42444652,(unsigned)f->cs,(unsigned)f->ip,(unsigned)f->ss,current);
 }
 static u32 acct_hash(unsigned slot,const char *pw){
     u32 h=2166136261u;
@@ -338,24 +395,20 @@ u32 clock_now(void){
     u32 lo,hi;asm volatile("rdtsc":"=a"(lo),"=d"(hi));return (hi<<22)|(lo>>10);
 }
 static void charge(void){
+    CpuLocal *c=cpu_self();
     unsigned now=clock_now();
-    elapsed[current]+=now-stamp;
-    stamp=now;
+    elapsed[current]+=now-(u32)c->stamp;
+    c->stamp=now;
 }
 // ---- Multicore bring-up ----------------------------------------------------
-// APs are woken with INIT-SIPI-SIPI and run a minimal idle loop in long mode
-// from the trampoline copied to 0x7000. Mailbox pages 0x600000+id*0x1000 and
-// AP stacks 0x611000+id*0x1000 stay identity mapped in every task CR3.
+// APs are woken with INIT-SIPI-SIPI and enter the same scheduler as the BSP.
+// Only the BSP receives the PIT IRQ; APs poll while idle. All kernel entry is
+// serialized by a global kernel lock while user-mode code runs in parallel.
 extern u8 ap_tramp_start[],ap_tramp_end[],ap_pm32[],ap_lm64[];
-typedef struct { volatile unsigned online,apic,kind,pad; volatile u64 idle; } CpuMail;
-#define CPU_MAIL(id) ((volatile CpuMail*)(0x600000u+(id)*0x1000u))
 static unsigned cpuCount=1,cpuBspApic=0;
-void ap_main(unsigned id){
-    if(id>=SMP_MAX)id=SMP_MAX-1;
-    volatile CpuMail *m=CPU_MAIL(id);
-    m->apic=id;m->online=1;
-    for(;;)asm volatile("cli; hlt":::"memory");
-}
+static volatile unsigned smp_go;
+static void ap_sched_loop(unsigned id);
+void ap_main(unsigned id);
 static void apic_write(u32 off,u32 v){*(volatile u32*)(0xfee00000u+off)=v;}
 static u32 apic_read(u32 off){return *(volatile u32*)(0xfee00000u+off);}
 static void apic_send(unsigned id,u32 lo){
@@ -365,7 +418,6 @@ static void apic_send(unsigned id,u32 lo){
 }
 static void cpu_delay(unsigned n){for(volatile unsigned i=0;i<n;i++)asm volatile("pause");}
 static void smp_init(void){
-    for(unsigned a=0x600000;a<0x61a000;a+=4)*(volatile u32*)a=0;
     for(unsigned a=0x7000;a<0x8000;a+=4)*(volatile u32*)a=0;
     copy((void*)0x7000,ap_tramp_start,(unsigned)(ap_tramp_end-ap_tramp_start));
     *(volatile u32*)0x77e0=0x7000u+(u32)(ap_pm32-ap_tramp_start);
@@ -381,18 +433,17 @@ static void smp_init(void){
     asm volatile("wrmsr"::"c"(0x1b),"a"(lo),"d"(hi));
     apic_write(0xf0,0x1ff);
     cpuBspApic=(apic_read(0x20)>>24)&0xff;
-    volatile CpuMail *m0=CPU_MAIL(cpuBspApic<SMP_MAX?cpuBspApic:0);
-    m0->online=1;m0->apic=cpuBspApic;m0->kind=0;
+    CpuLocal *m0=CPU_PTR(0);m0->online=1;m0->apic_id=cpuBspApic;m0->kind=0;
     cpuCount=1;
     for(unsigned id=1;id<SMP_MAX;id++){
-        volatile CpuMail *m=CPU_MAIL(id);m->online=0;
+        CpuLocal *m=CPU_PTR(id);m->online=0;
         apic_send(id,0x00004500u);cpu_delay(300000);
         apic_send(id,0x00008500u);cpu_delay(300000);
         apic_send(id,0x00004607u);cpu_delay(200000);
         apic_send(id,0x00004607u);
         int ok=0;
-        for(unsigned t=0;t<2000000;t++){if(m->online){ok=1;break;}asm volatile("pause");}
-        if(ok){m->kind=id<2?0:1;cpuCount++;}
+        for(unsigned t=0;t<2000000;t++){if(CPU_PTR(id)->online){ok=1;break;}asm volatile("pause");}
+        if(ok){CPU_PTR(id)->kind=id<2?0:1;cpuCount++;}
     }
     stats.cpuCount=cpuCount;
     for(unsigned i=0;i<SMP_MAX;i++){
@@ -404,11 +455,21 @@ static void smp_init(void){
 static void sample(void){
     unsigned now=clock_now(),dt=now-period;
     if(!dt)return;
-    stats.idleCPU=idle>=dt?100:idle*100u/dt;
-    stats.cpu=100-stats.idleCPU;
+    unsigned load_sum=0,load_n=0;
+    for(unsigned id=0;id<SMP_MAX;id++){
+        CpuLocal *c=CPU_PTR(id);
+        if(!c->online)continue;
+        u64 used=c->busy_acc+(c->run_start?now-(u32)c->run_start:0);
+        u64 du=c->last_used&&used>c->last_used?used-c->last_used:0;
+        u64 ds=c->last_sample&&now>(u32)c->last_sample?now-(u32)c->last_sample:dt;
+        unsigned load=ds?(unsigned)(du*100/ds):0;
+        if(load>100)load=100;
+        c->last_used=used;c->last_sample=now;stats.coreLoad[id]=load;
+        load_sum+=load;load_n++;
+    }
+    stats.cpu=load_n?load_sum/load_n:0;
+    stats.idleCPU=100-stats.cpu;
     stats.cpuCount=cpuCount;
-    for(unsigned i=0;i<SMP_MAX;i++)stats.coreLoad[i]=0;
-    if(cpuCount)stats.coreLoad[0]=stats.cpu;
     for(int i=0;i<COUNT;i++){
         stats.proc[i].cpu=elapsed[i]*100u/dt;
         elapsed[i]=0;
@@ -485,6 +546,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     map_page2m(p,0,0,0x83);
     map_page2m(p,0x200000,0x200000,0x83);
     map_page2m(p,0x600000,0x600000,0x83); // AP mailboxes/stacks (SMP)
+    map_page2m(p,0xfee00000u,0xfee00000u,0x9b); // local APIC MMIO (IPI/EOI)
     // The 4 MiB user region spans two 2 MiB PDEs; pt[0..511] and pt[512..1023]
     // are the two page tables behind them.
     p->pd[0][BASE>>21]=(u64)&p->pt[0]|7;
@@ -621,7 +683,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(!image && loaded_linux)linux_start(i,p,f,dst);
     if(!image && win_load.active && f->ip)win32_enter(i,(u8*)(u64)dst,f);
     if(paging)unmap_scratch();
-            p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
+            p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;task_owner[i]=0xffu;
+            task_pref[i]=(i==4 || i==9 || i==SVC_SLOT)?1u:0u;task_slice[i]=0;
             p->priv=default_priv(i);
             if(i==SVC_SLOT)stats.netSvcAlive=1;
         if(i<COUNT){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
@@ -629,15 +692,18 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
 }
 #include "linux_exec.h"
 static Frame *activate(unsigned i){
+    CpuLocal *c=cpu_self();
     current=i;
+    task_owner[i]=c->apic_id;
     Task *p=tasks+i;
     stats.proc[i].runs++;
-    linux_fs_base=linux_fs[i];
+    c->fs_base=linux_fs[i];
+    set_msr(0xc0000100,linux_fs[i]);
     asm volatile("fxrstor64 %0"::"m"(p->fx):"memory");
-    linux_rsp0=tss.rsp0=(u64)(p->stack+sizeof p->stack);
+    c->rsp0=c->tss.rsp0=(u64)(p->stack+sizeof p->stack);
     unsigned m=mm_owner[i]?mm_owner[i]:i;
     asm volatile("mov %0,%%cr3"::"r"((u64)tasks[m].pml4):"memory");
-    stamp=clock_now();
+    u32 now=clock_now();c->stamp=now;c->run_start=now;
     return p->saved;
 }
 extern int rescue_poll(u32 *,int,int);
@@ -658,18 +724,122 @@ static void compositor_prompt(void){
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
     if(tasks[0].alive){stats.failed&=~1u;stats.late&=~1u;}
 }
+static int pick_scan(unsigned start,unsigned want){
+    for(unsigned d=1;d<=COUNT;d++){
+        unsigned i=(start+d)%COUNT;
+        if(tasks[i].alive && !tasks[i].sleeping && task_owner[i]==0xffu &&
+           (i>=5 || !stats.proc[i].paused) &&
+           (want==2u || task_pref[i]==want))return (int)i;
+    }
+    return -1;
+}
+static int big_core_idle(unsigned me){
+    for(unsigned i=0;i<SMP_MAX;i++){
+        CpuLocal *c=CPU_PTR(i);
+        if(!c->online || c->kind!=0 || c->apic_id==me)continue;
+        unsigned id=c->apic_id,busy=0;
+        for(unsigned t=0;t<COUNT;t++)if(task_owner[t]==id){busy=1;break;}
+        if(!busy)return 1;
+    }
+    return 0;
+}
+// big.LITTLE placement: P-cores prefer foreground/UI work, E-cores prefer
+// background services. Idle big cores may help with background work; E-cores
+// only steal P-preferred work when every online P-core is already occupied.
+static int pick_task(unsigned me,unsigned start){
+    CpuLocal *c=cpu_self();
+    unsigned kind=c->kind&1u;
+    int pick=pick_scan(start,kind?1u:0u);
+    if(pick>=0)return pick;
+    if(kind && big_core_idle(me))return -1;
+    return pick_scan(start,2u);
+}
+static Frame *schedule(void);
+extern void sched_idle_switch(u64 sp,unsigned me) __attribute__((noreturn));
+void sched_idle_main(unsigned me) __attribute__((noreturn));
+static Frame *resume_task(Frame *f){
+    unsigned i=current;
+    if(cpuCount>1 && ++task_slice[i]>=6){
+        task_slice[i]=0;
+        return schedule();
+    }
+    return f;
+}
 static Frame *schedule(void){
-    asm volatile("fxsave64 %0":"=m"(tasks[current].fx)::"memory");
+    unsigned me=cpu_id(),old=current;
+    CpuLocal *c=cpu_self();
+    unsigned now=clock_now();
+    asm volatile("fxsave64 %0":"=m"(tasks[old].fx)::"memory");
+    if(c->run_start){c->busy_acc+=(u32)(now-(u32)c->run_start);c->run_start=0;}
     charge();
+    if(me==0 && !tasks[0].alive)compositor_prompt();
+    int pick=pick_task(me,old);
+    if(pick>=0){
+        c->retired=(unsigned)pick==old?0xffu:old;
+        task_owner[pick]=me;
+        return activate((unsigned)pick);
+    }
+    if(old<COUNT && tasks[old].alive && !tasks[old].sleeping &&
+       (old>=5 || !stats.proc[old].paused))
+        return activate(old);
+    // Keep the old task owned until the stack pointer leaves its kernel stack.
+    // A per-CPU idle stack lets another core safely pick up the retired task.
+    c->retired=old;
+    sched_idle_switch(CPU_IDLE_TOP(me),me);
+}
+void sched_idle_main(unsigned me){
+    CpuLocal *c=CPU_PTR(me);
+    unsigned last=c->retired;
+    c->retired=0xffu;
+    if(last<COUNT && task_owner[last]==me)
+        __atomic_store_n(&task_owner[last],0xffu,__ATOMIC_RELEASE);
+    bkl_release();
     for(;;){
-        if(!tasks[0].alive)compositor_prompt();
-        for(unsigned d=1;d<=COUNT;d++){
-            unsigned i=(current+d)%COUNT;
-            if(tasks[i].alive && !tasks[i].sleeping && (i>=5 || !stats.proc[i].paused))return activate(i);
-        }
         unsigned before=clock_now();
         asm volatile("sti; hlt; cli":::"memory");
         idle+=clock_now()-before;stats.idleRuns++;
+        bkl_acquire();
+        int pick=pick_task(me,last);
+        if(pick>=0){
+            task_owner[pick]=me;
+            Frame *f=activate((unsigned)pick);
+            bkl_release();
+            launch(f);
+        }
+        bkl_release();
+    }
+}
+void sched_retire_old(void){
+    CpuLocal *c=cpu_self();
+    unsigned old=c->retired;
+    if(old==0xffu)return;
+    c->retired=0xffu;
+    if(old<COUNT && old!=current)
+        __atomic_store_n(&task_owner[old],0xffu,__ATOMIC_RELEASE);
+}
+void ap_main(unsigned id){
+    if(id>=SMP_MAX)id=SMP_MAX-1;
+    CpuLocal *c=CPU_PTR(id);
+    u32 lo,hi;asm volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(0x1b));
+    lo|=0x800u;asm volatile("wrmsr"::"c"(0x1b),"a"(lo),"d"(hi));
+    *(volatile u32*)0xfee000f0=0x1ff;
+    cpu_init_ap_arch(id);
+    c->online=1;
+    ap_sched_loop(id);
+}
+static void ap_sched_loop(unsigned id){
+    while(!smp_go)asm volatile("pause");
+    for(;;){
+        bkl_acquire();
+        int pick=pick_task(id,id*7+3);
+        if(pick>=0){
+            task_owner[pick]=id;
+            Frame *f=activate((unsigned)pick);
+            bkl_release();
+            launch(f);
+        }
+        bkl_release();
+        for(volatile unsigned k=0;k<50000;k++)asm volatile("pause");
     }
 }
 static int valid(unsigned a,unsigned n,int write){
@@ -1847,7 +2017,7 @@ static void trace_word(const char *label,u64 x){
     buf[16]=0;logcat(label,buf);
 }
 #endif
-Frame *dispatch(Frame *f){
+static Frame *dispatch_impl(Frame *f){
     unsigned v=f->vector;
     if(v==1 && (f->cs&3)){
         if(shm_watch_tid==current){
@@ -1881,6 +2051,14 @@ Frame *dispatch(Frame *f){
         return f;
     }
     if(v==2 || v==18)fatal(v==2?"NON-MASKABLE INTERRUPT":"MACHINE CHECK",v,(unsigned)f->error,(unsigned)f->ip,0,current);
+    if(v==65){
+        // Reschedule IPI from the BSP tick: acknowledge the local APIC and
+        // preempt the current user task into the SMP scheduler.
+        apic_write(0xb0,0);
+        if(!(f->cs&3))return f;
+        tasks[current].saved=f;
+        return schedule();
+    }
     if(v>=32 && v<48){
         irq(v-32);
         if(v==32){
@@ -1898,9 +2076,15 @@ Frame *dispatch(Frame *f){
             if(ticks%500==0 && wide_owner){loghex("TRNOW",ticks,current,tr_pos);for(unsigned k=0;k<24;k++){unsigned j=(tr_pos+96-24+k)%96;loghex("TR",tr_buf[j][0],tr_buf[j][1],tr_buf[j][2]);}}
             #endif
             if(ticks%25==0)tick_housekeeping();
+            if(cpuCount>1){
+                apic_write(0x310,0);apic_write(0x300,0x000c4041u);
+            }
         }
         if(!(f->cs&3) || v!=32)return f;
-    } else if(!(f->cs&3)){u64 cr2;asm volatile("mov %%cr2,%0":"=r"(cr2));fatal("KERNEL EXCEPTION",v,(unsigned)f->error,(unsigned)f->ip,(unsigned)cr2,current);}
+    } else if(!(f->cs&3)){
+        u64 cr2;asm volatile("mov %%cr2,%0":"=r"(cr2));
+        fatal("KERNEL EXCEPTION",v,(unsigned)f->error,(unsigned)f->ip,(unsigned)cr2,current);
+    }
     Task *p=tasks+current;
     p->saved=f;
     if(v==14 && linux_page_fault(f->error,f->ip)){
@@ -1936,7 +2120,7 @@ Frame *dispatch(Frame *f){
                 trace_word("out ",f->rax);
             }
 #endif
-            if(p->alive && !p->sleeping)return f;
+            if(p->alive && !p->sleeping)return resume_task(f);
         }
     }
     else if(v==48 && linux_state[MM(current)].brk)fault_task(6,f);
@@ -1944,13 +2128,20 @@ Frame *dispatch(Frame *f){
         unsigned op=(unsigned)f->rax;
         u32 arg=op==WIN32CALL?(u32)f->rcx:(u32)f->rbx;
         f->rax=(u64)(unsigned)syscall(p,op,arg,f);
-        if(p->alive && !p->sleeping)return f;
+        if(p->alive && !p->sleeping)return resume_task(f);
     }
     return schedule();
 }
+Frame *dispatch(Frame *f){
+    bkl_acquire();
+    Frame *r=dispatch_impl(f);
+    bkl_release();
+    return r;
+}
 void kmain(void){
+    for(unsigned a=0x600000;a<0x630000;a+=4)*(volatile u32*)a=0;
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
-    for(unsigned i=0;i<COUNT;i++)mm_owner[i]=i;
+    for(unsigned i=0;i<COUNT;i++){mm_owner[i]=i;task_owner[i]=0xffu;}
     serial_init();logline("Statky 64-bit protected mode");
     tables();acct_init();devices_init();svc_init();linux_vm_init();
     video.map=kmap_phys;
@@ -2010,6 +2201,7 @@ void kmain(void){
     // The user-mode network service (NetSvc.stx, slot SVC_SLOT) performs the
     // NTP sync by calling NETTX; the kernel no longer fetches time on its own.
     if(net.present)logline(net.link?"Network service host ready":"Network link down");
+    smp_go=1;
     launch(f);
 }
 

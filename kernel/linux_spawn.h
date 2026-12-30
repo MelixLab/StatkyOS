@@ -33,7 +33,7 @@ static unsigned spawn_return(Frame *f){
     copy(&linux_state[m],&spawn_parent.state,sizeof(LinuxState));
     linux_state[m].brk=brk;
     copy(f,&spawn_parent.frame,sizeof *f);
-    linux_fs_base=linux_fs[m]=spawn_parent.fs;
+    linux_fs[m]=spawn_parent.fs;set_msr(0xc0000100,spawn_parent.fs);
     clear_tid[m]=spawn_parent.clear;robust_head[m]=spawn_parent.robust;
     stats.proc[m].instance=linux_tid[m]=spawn_parent.pid;
     asm volatile("fxrstor64 %0"::"m"(spawn_parent.fx):"memory");
