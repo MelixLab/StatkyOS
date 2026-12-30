@@ -517,40 +517,40 @@ static void init_shadow(void){
     }
 }
 static void draw_window_shadow(int x,int y,int w,int h,int r,Window *cover,int strength){
-    int sy=y+SHADOW_Y;
-    int x0=x-SHADOW_R,x1=x+w+SHADOW_R,y0=sy-SHADOW_R,y1=sy+h+SHADOW_R;
+    int x0=x-SHADOW_R,x1=x+w+SHADOW_R,y0=y-SHADOW_R,y1=y+h+SHADOW_R;
     if(clipOn && canvas==clipBase){
         if(x0<clipX0)x0=clipX0;if(y0<clipY0)y0=clipY0;
         if(x1>clipX1)x1=clipX1;if(y1>clipY1)y1=clipY1;
     }
     if(x0<0)x0=0;if(y0<0)y0=0;if(x1>sw)x1=sw;if(y1>sh)y1=sh;
     if(x0>=x1 || y0>=y1 || strength<=0)return;
-    int cx0=x+r,cx1=x+w-r-1,cy0=sy+r,cy1=sy+h-r-1;
+    int cx0=x+r,cx1=x+w-r-1,cy0=y+r,cy1=y+h-r-1;
     for(int py=y0;py<y1;py++){
         for(int px=x0;px<x1;px++){
             if(cover && px>=win_x(cover)+8 && px<win_x(cover)+win_w(cover)-8 &&
                py>=win_y(cover)+8 && py<win_y(cover)+win_h(cover)-8)continue;
             int d;
-            if(px>=x && px<x+w && py>=sy && py<sy+h){
-                // Inside the shifted rectangle only rounded corner cut-outs lie
-                // outside the silhouette. Shade them too, otherwise a rounded
-                // window shows bright square notches where it meets its shadow.
+            if(px>=x && px<x+w && py>=y && py<y+h){
+                // Only the four rounded corner cut-outs (and 1px border AA)
+                // are exposed inside the window bounds. Shade them using the
+                // unshifted silhouette so no bright square notches or bottom
+                // strips appear where the window meets its shadow.
                 int dx=0,dy=0;
                 if(px<x+r)dx=px-(x+r);
                 else if(px>=x+w-r)dx=px-(x+w-r-1);
-                if(py<sy+r)dy=py-(sy+r);
-                else if(py>=sy+h-r)dy=py-(sy+h-r-1);
+                if(py<y+r)dy=py-(y+r);
+                else if(py>=y+h-r)dy=py-(y+h-r-1);
                 if(!dx || !dy)continue;
                 int dist=isqrt(dx*dx+dy*dy);
                 if(dist<=r)continue;
                 d=dist-r;
             }else if(px<x && py>=cy0 && py<cy1+1)d=x-px;
             else if(px>=x+w && py>=cy0 && py<cy1+1)d=px-(x+w-1);
-            else if(py<sy && px>=cx0 && px<cx1+1)d=sy-py;
-            else if(py>=sy+h && px>=cx0 && px<cx1+1)d=py-(sy+h-1);
+            else if(py<y && px>=cx0 && px<cx1+1)d=y-py;
+            else if(py>=y+h && px>=cx0 && px<cx1+1)d=py-(y+h-1);
             else{
                 int qx=px<x+r?x+r:x+w-r-1;
-                int qy=py<sy+r?sy+r:sy+h-r-1;
+                int qy=py<y+r?y+r:y+h-r-1;
                 int dx=px-qx,dy=py-qy;
                 d=isqrt(dx*dx+dy*dy)-r;
             }
