@@ -62,7 +62,8 @@ static void system_dialog(int x,int y,const char *title,const char *text,
         label(x+REC_W-192,y+REC_H-44,"关闭",INK,0);
     }
     box(x+REC_W-120,y+REC_H-50,96,34,5,BLUE);
-    label(x+REC_W-86,y+REC_H-44,"确定",WHITE,0);
+    box(x+REC_W-119,y+REC_H-49,94,32,4,WHITE);
+    label(x+REC_W-86,y+REC_H-44,"确定",INK,0);
 }
 static void recovery_box(int x,int y,const char *name,int failed,int allowClose){
     char text[128];int n=0;

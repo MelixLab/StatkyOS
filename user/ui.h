@@ -132,6 +132,29 @@ extern const u32 icons[];
 // App icon sheet: 10 filled app icons (0..9); system glyphs come from the
 // icon library (lib_icon) instead of the old Lucide sheet.
 static void icon(int x,int y,int id,int w){
+    if(id==22){
+        // Storefront with a striped awning, sampled on a 48-unit grid.
+        const u32 stripe[]={0x197ddf,0x57d7d1,0x18afa9,0x57d7d1,0x197ddf};
+        for(int j=0;j<w;j++)for(int i=0;i<w;i++){
+            unsigned r=0,g=0,b=0,n=0;
+            for(int k=0;k<4;k++){
+                int u=(4*i+1+2*(k&1))*12/w,v=(4*j+1+(k&2))*12/w;
+                u32 c=0;
+                if(u>=6 && u<42 && v>=16 && v<44 && (v<42 || (u>=8 && u<40)))c=0x2254b8;
+                if(v>=27 && v<38 && u>=11 && u<25)c=0xbbefff;
+                if(v>=27 && v<44 && u>=29 && u<37)c=WHITE;
+                int dx=u-4;
+                if(dx>=0 && dx<40){
+                    int a=dx%8-4;
+                    if((v>=5 && v<=18 && u>=9-(v-5)*5/13 && u<39+(v-5)*5/13)
+                       || (v>=18 && a*a+(v-18)*(v-18)<=16))c=stripe[dx/8];
+                }
+                if(c){r+=c>>16;g+=(c>>8)&255;b+=c&255;n++;}
+            }
+            if(n)blend(x+i,y+j,(r/n<<16)|(g/n<<8)|b/n,n*64);
+        }
+        return;
+    }
     const int sizes[]={48,36,24,20};
     int off=0;
     for(int i=0;i<4 && sizes[i]!=w;i++)off+=22*sizes[i]*sizes[i];
@@ -142,6 +165,15 @@ static void icon(int x,int y,int id,int w){
     }
 }
 
+static int draw_art(int x,int y,int size,const AppArt *art){
+    if(art->magic!=ART_MAGIC || !art->hasIcon)return 0;
+    for(int j=0;j<size;j++)for(int i=0;i<size;i++){
+        unsigned c=art->pixels[(j*32/size)*32+i*32/size];
+        unsigned rgb=((c>>8&15)<<16)|((c>>4&15)<<8)|(c&15);
+        if(c>>12)blend(x+i,y+j,rgb*17,(c>>12)*17+1);
+    }
+    return 1;
+}
 // Antialiased vector navigation glyphs on a 20x20 grid (1/8 pixel units).
 static int isqrt(int v){int lo=0,hi=1024;while(lo<hi){int m=(lo+hi+1)>>1;if(m*m<=v)lo=m;else hi=m-1;}return lo;}
 static int nav_dist(int px,int py,int ax,int ay,int bx,int by){

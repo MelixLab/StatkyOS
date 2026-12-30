@@ -29,6 +29,7 @@ static unsigned default_priv(unsigned i){
 static void svc_init(void);
 static int svc_critical(unsigned i);
 static Task tasks[COUNT] __attribute__((section(".tasks")));
+static inline unsigned taskbit(unsigned i){return i<32?1u<<i:0u;}
 static unsigned current,tests,paging,instance;
 
 // 64-bit TSS (104 bytes): RSP0 sits at byte offset 4.
@@ -95,7 +96,9 @@ static unsigned slab_base(unsigned i){return 0x4000000u+i*SIZE;}
 // Each dynamic/package slot gets a private 2 MiB window surface above the
 // 32 task slabs (128..192 MiB physical). 64-bit PE images can fill almost
 // the whole 4 MiB user slab, so the surface cannot share the upper half.
-static unsigned pkgwin_phys(unsigned i){return 0xC000000u+(i-PACK_SLOT)*0x200000u;}
+// Slots 0..26 own 4 MiB slabs (64..172 MiB); 27..63 are Linux thread
+// slots only. Window surfaces for slots 11..26 follow at 172..204 MiB.
+static unsigned pkgwin_phys(unsigned i){return 0xAC00000u+(i-PACK_SLOT)*0x200000u;}
 static void map_scratch(unsigned phys){
     u64 *pd=tasks[current].pd[0];
     u64 p=(u64)(phys&~0x1fffffu);
@@ -220,6 +223,20 @@ static void logcat(const char *a,const char *b){
     char buf[96];unsigned n=0;
     while(*a && n<94)buf[n++]=*a++;
     while(*b && n<94)buf[n++]=*b++;
+    buf[n]=0;logline(buf);
+}
+static u64 tr_buf[96][3];static unsigned tr_pos;
+static void loghex(const char *tag,u64 a,u64 b,u64 c){
+    char buf[96];unsigned n=0;
+    while(*tag && n<90)buf[n++]=*tag++;
+    u64 v[3]={a,b,c};const char *sep=" ";
+    for(unsigned k=0;k<3;k++){
+        const char *s=sep;while(*s && n<92)buf[n++]=*s++;
+        const char *h="0123456789ABCDEF";char tmp[16];unsigned m=0;
+        if(!v[k])tmp[m++]='0';
+        while(v[k]){tmp[m++]=h[v[k]&15];v[k]>>=4;}
+        while(m && n<94)buf[n++]=tmp[--m];
+    }
     buf[n]=0;logline(buf);
 }
 static u32 acct_hash(unsigned slot,const char *pw){
@@ -370,13 +387,16 @@ static int post_box(unsigned owner,unsigned kind,const char *title,const char *t
 }
 static const char *const systemImages[PKG_SLOT0]={"/System/Apps/Prism.stx","/System/Apps/Pulse.stx","/System/Apps/Memo.stx","/System/Apps/Atlas.stx","/System/Apps/Beacon.stx","/System/Apps/Settings.stx","/System/Apps/Tools.stx","/System/Apps/Viewer.stx","/System/Apps/Desktop.stx","/System/Apps/Unused.stx","/System/Apps/Terminal.stx","/System/Apps/Package.stx"};
 static AppList apps;
-static struct {unsigned vol;char path[128],args[160];} images[COUNT];
+static struct {unsigned vol,debVol,debNode;char path[128],args[160];} images[COUNT];
 extern unsigned loaded_linux;
 #include "linux.h"
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
+    if(i>=LINUX_OWNERS)panic("Task slot has no slab");
     Task *p=tasks+i;
     elapsed[i]=0;
     linux_release(i);
+    mm_owner[i]=i;linux_fs[i]=0;wait_kind[i]=0;wait_deadline[i]=0;
+    clear_tid[i]=0;robust_head[i]=0;linux_tid[i]=0;
     for(unsigned j=0;j<sizeof(LinuxState);j++)((volatile u8*)&linux_state[i])[j]=0;
     p->pd[0][2]=p->pd[0][3]=0;
     for(unsigned j=0;j<sizeof p->fx;j++)((volatile u8*)p->fx)[j]=0;
@@ -396,7 +416,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     p->pml4[0]=(u64)p->pdpt|7;
     for(int k=0;k<4;k++)p->pdpt[k]=(u64)p->pd[k]|7;
     map_page2m(p,0x1000000,0x1000000,0x83);
-    for(unsigned addr=0x1200000;addr<0x1a00000;addr+=0x200000)
+    for(unsigned addr=0x1200000;addr<0x1c00000;addr+=0x200000)
         map_page2m(p,addr,addr,0x83);
     map_page2m(p,0,0,0x83);
     map_page2m(p,0x200000,0x200000,0x83);
@@ -447,7 +467,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,TERMBUF+0x200000,TERMPHYS+0x200000,0x87);
         // Package windows: the compositor reads the tail of each package slab,
         // where the package process drew at PKGSURF inside its own address space.
-        for(unsigned j=PACK_SLOT;j<COUNT;j++){
+        for(unsigned j=PACK_SLOT;j<LINUX_OWNERS;j++){
             unsigned buf=j==PACK_SLOT?PACKBUF:j<APP_FIRST?PKGBUF0+(j-PKG_SLOT0)*0x200000:APPBUF(j);
             map_page2m(p,buf,pkgwin_phys(j),0x85);
         }
@@ -509,14 +529,14 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         if(loaded_linux && (i==SVC_SLOT || i<APP_FIRST))f->ip=0;
         linux_image_finish(i,f->ip!=0);
         if(!f->ip){
-            const char *why=load_error==3?"无法加载 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
-            if(post_box(0,MSG_ERROR,path,why))post_box(0,MSG_ERROR,"加载失败",why);
+            const char *why=load_error==4?"未找到此程序需要的 Linux 动态链接器。":load_error==3?"无法加载 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
+            if(!exec_args.active && post_box(0,MSG_ERROR,path,why))post_box(0,MSG_ERROR,"加载失败",why);
             if(paging)unmap_scratch();
             p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;
             stats.proc[i]=(Process){0,0,0,0,0,0,++instance,0};
-            logline("Bad module image");
+            if(load_error!=4)logline("Bad module image");
             logline(path);
-            logline(load_error==1?"Module path not found":load_error==3?"Invalid ELF":"Invalid module or read failure");
+            logline(load_error==4?"Missing Linux interpreter":load_error==1?"Module path not found":load_error==3?"Invalid ELF":"Invalid module or read failure");
             return;
         }
         if(i<4 || i>=5)head[i]=tail[i]=0;
@@ -540,14 +560,16 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         if(i<COUNT){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
         if(i>=1 && i<8 && !wm.init)wm.visible[i]=0;
 }
+#include "linux_exec.h"
 static Frame *activate(unsigned i){
     current=i;
     Task *p=tasks+i;
     stats.proc[i].runs++;
-    linux_fs_base=linux_state[i].fs;
+    linux_fs_base=linux_fs[i];
     asm volatile("fxrstor64 %0"::"m"(p->fx):"memory");
     linux_rsp0=tss.rsp0=(u64)(p->stack+sizeof p->stack);
-    asm volatile("mov %0,%%cr3"::"r"((u64)p->pml4):"memory");
+    unsigned m=mm_owner[i]?mm_owner[i]:i;
+    asm volatile("mov %0,%%cr3"::"r"((u64)tasks[m].pml4):"memory");
     stamp=clock_now();
     return p->saved;
 }
@@ -665,11 +687,12 @@ static int spawn_file(const SpawnReq *r,const char *args){
         }
         request=i;tasks[0].sleeping=0;return 0;
     }
-    for(unsigned i=APP_FIRST;i<COUNT;i++){
+    for(unsigned i=APP_FIRST;i<LINUX_OWNERS;i++){
         if(i==SVC_SLOT)continue; // reserved for the network service host
         if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
-        if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))continue;
+        if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&taskbit(i)))continue;
         images[i].vol=r->vol;
+        images[i].debNode=0;
         images[i].args[0]=0;
         if(args)for(unsigned j=0;j<159 && args[j];j++){images[i].args[j]=args[j];images[i].args[j+1]=0;}
         for(unsigned j=0;(images[i].path[j]=path[j]);j++){}
@@ -702,13 +725,19 @@ static void legacy_stats(u8 *dst){
         if(i<6)src=skip[i]+(COUNT-LEGACY_SLOTS)*(i?sizeof(unsigned):sizeof(Process));
     }
 }
+#include "store.h"
 static int syscall(Task *p,unsigned op,u32 a){
     unsigned caps=p->caps;
     if(current>=APP_FIRST){
         switch(op){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
-        case CREATEWINDOW:case DIALOG:case CLOCK:break;
+        case CREATEWINDOW:case DIALOG:case CLOCK:case STYLE:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
+        case APP_ART:break;
+        case STORE_ACTION:
+            if(images[current].vol || !device_path(images[current].path,"/System/Apps/Store.stx") ||
+               !valid(a,sizeof(FsReq),1))return -1;
+            return store_action((FsReq*)a);
         case FSTABLE:case FSATTR:break;
         case GETOPEN:
             if(current!=BROWSER_SLOT)return -1;
@@ -745,6 +774,22 @@ static int syscall(Task *p,unsigned op,u32 a){
     case CONSOLE_READ:
         if(current==10 && valid(a,sizeof(ConsoleChunk),1))return console_read((ConsoleChunk*)a);
         break;
+    case STORE_ACTION:{
+        SpawnReq file={0,0};
+        if(current==3 && valid(a,sizeof file,0)){
+            file=*(SpawnReq*)a;
+            if(!file.inode || !can_perm(file.vol,file.inode,FM_READ))return -1;
+        }else if(current)return -1;
+        SpawnReq app={0,0};
+        if(fs_lookup(0,"/System/Apps/Store.stx",&app.inode)<0)return -1;
+        int instance=spawn_file(&app,"");
+        if(file.inode && instance>0)for(unsigned i=APP_FIRST;i<LINUX_OWNERS;i++){
+            if(stats.proc[i].instance==(unsigned)instance){
+                images[i].debVol=file.vol;images[i].debNode=file.inode;break;
+            }
+        }
+        return instance;
+    }
     case SPAWN_ARGS:
         if(current==10 && valid(a,sizeof(SpawnArgs),0)){
             SpawnArgs *r=(void*)a;
@@ -754,6 +799,21 @@ static int syscall(Task *p,unsigned op,u32 a){
     case SPAWN:
         if((current==3 || current==10) && valid(a,sizeof(SpawnReq),0))return spawn_file((SpawnReq*)a,0);
         break;
+    case APP_ART:{
+        if(!valid(a,sizeof(ArtQuery),1))return -1;
+        ArtQuery *r=(ArtQuery*)a;
+        if(current==0 && r->instance){
+            unsigned i=r->inode;
+            if(i<APP_FIRST || i>=LINUX_OWNERS || stats.proc[i].instance!=r->instance ||
+               runningArt[i-APP_FIRST].magic!=ART_MAGIC)return -1;
+            copy(&r->art,&runningArt[i-APP_FIRST],sizeof(AppArt));return 0;
+        }
+        if(current!=3 && !(current>=APP_FIRST && !images[current].vol &&
+           device_path(images[current].path,"/System/Apps/Store.stx")))return -1;
+        if(!can_perm(r->vol,r->inode,FM_READ))return -1;
+        if(!read_art(r->vol,r->inode,&r->art))return 0;
+        return package_art(r->vol,r->inode,&r->art,0);
+    }
     case APPINFO_V1:
         if(current>=PKG_SLOT0 || !valid(a,LEGACY_SLOTS*sizeof(AppInfo),1))break;
         copy((void*)a,&apps,LEGACY_SLOTS*sizeof(AppInfo));return 0;
@@ -763,7 +823,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     case CREATEWINDOW:{
         if(current<APP_FIRST || stats.proc[current].updates || !valid(a,sizeof(WindowSpec),0))break;
         WindowSpec *w=(WindowSpec*)a;
-        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>21 || w->title[39])break;
+        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>22 || w->title[39])break;
         WindowSpec spec={w->w,w->h,w->icon,{0}};
         if(!message_string(spec.title,w->title,sizeof spec.title))break;
         copy(&apps.slot[current].window,&spec,sizeof spec);return 0;
@@ -802,7 +862,11 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(((tail[i]+1)&63)==head[i])break;
         if(!pending[i]){pending[i]=1;heartbeat[i]=ticks;}
         events[i][tail[i]]=ev;tail[i]=(tail[i]+1)&63;
-        stats.events++;tasks[i].sleeping=0;return 0;
+        stats.events++;
+        if(linux_state[i].brk && linux_state[i].input_win){
+            linux_input_wake(i);
+        }else tasks[i].sleeping=0;
+        return 0;
     }
     case EVENT:
         if(!(caps&CLIENT))break;
@@ -816,13 +880,13 @@ static int syscall(Task *p,unsigned op,u32 a){
         // task slab: the compositor reads those very pages, so nothing to copy.
         if(current>=PACK_SLOT){
             if(a!=PKGSURF)break;
-            heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
+            heartbeat[current]=ticks;pending[current]=0;stats.late&=~taskbit(current);stats.ask&=~taskbit(current);
             stats.proc[current].updates++;tasks[0].sleeping=0;
             return 0;
         }
         if(current!=8 || a!=(u32)BACK)copy((void*)(current==5?0x2600000u:current==6?0x2900000u:current==7?VIEWBUF:current==8?(u32)BACK:current==10?TERMPHYS:(8+current)*SIZE),(void*)a,n);
         if(current==2 && stats.proc[2].updates==1)logline("Notes IPC");
-        heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
+        heartbeat[current]=ticks;pending[current]=0;stats.late&=~taskbit(current);stats.ask&=~taskbit(current);
         stats.proc[current].updates++;tasks[0].sleeping=0;
         return 0;
     }
@@ -830,7 +894,7 @@ static int syscall(Task *p,unsigned op,u32 a){
     case DECIDE:{
         unsigned i=a&255,choice=a>>8;
         if(current || !i || i>=COUNT || i==9 || choice>1)break;
-        unsigned bit=1u<<i;
+        unsigned bit=taskbit(i);
         if(!(stats.ask&bit) || !((stats.failed|stats.late)&bit))break;
         stats.ask&=~bit;stats.failed&=~bit;stats.late&=~bit;
         pending[i]=0;
@@ -841,6 +905,7 @@ static int syscall(Task *p,unsigned op,u32 a){
             create(i,tasks[i].caps,0,0);
             if(!tasks[i].alive)return -1;
         }else{
+            if(linux_state[i].brk)child_finish(i,9);
             linux_release(i);
             logline("Process closed by user");
             tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=0;
@@ -872,7 +937,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(ticks-scanTick>=10){
             scanTick=ticks;
             memScan=memScan>=COUNT-1?0:memScan+1;
-            stats.proc[memScan].privateKB=tasks[memScan].alive?(linux_state[memScan].brk?linux_private_kb(memScan):resident_kb(memScan)):0;
+            stats.proc[memScan].privateKB=tasks[memScan].alive&&mm_owner[memScan]==memScan?(linux_state[memScan].brk?linux_private_kb(memScan):resident_kb(memScan)):0;
         }
         if(!scanDone || ticks-censusTick>=100){
             scanDone=1;censusTick=ticks;
@@ -1088,7 +1153,8 @@ static int syscall(Task *p,unsigned op,u32 a){
     }
     case STYLE:{
         // An application requests its own window chrome style from the compositor.
-        if(current>10 || current==9)break;
+        // The WebDeck browser host also draws its own title strip.
+        if((current>10 && current!=BROWSER_SLOT) || current==9)break;
         unsigned flags=0,color=0;
         if(a){
             if(!valid(a,sizeof(WinStyle),0))break;
@@ -1185,9 +1251,9 @@ if(current==9)break;
         Process *q=stats.proc+i;
         if(action==START){
             if(slab_base(i)/1024+SIZE/1024>mem_total_kb)break;
-        if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&(1u<<i)))break;
+        if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&taskbit(i)))break;
             if(i>=APP_FIRST || (i>=PKG_SLOT0 && !pkg_id(i-PKG_SLOT0)[0]))break;
-            stats.failed&=~(1u<<i);stats.late&=~(1u<<i);stats.ask&=~(1u<<i);
+            stats.failed&=~taskbit(i);stats.late&=~taskbit(i);stats.ask&=~taskbit(i);
             unsigned rights=i==6?CLIENT:(i==7 || i>=PKG_SLOT0)?CLIENT|FILES:tasks[i].caps;
             create(i,rights,0,0);
             if(i==2)logline("Notes restarted");
@@ -1204,15 +1270,16 @@ if(current==9)break;
             static const char *reason[COUNT]={"Prism stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped","Package stopped","Package stopped","Package stopped"};
             logline(i>=APP_FIRST?"Application stopped":reason[i]);
             if(i>=APP_FIRST)drop_temp(i);
+            if(linux_state[i].brk)child_finish(i,9);
             linux_release(i);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
-            stats.late&=~(1u<<i);stats.failed&=~(1u<<i);stats.ask&=~(1u<<i);
+            stats.late&=~taskbit(i);stats.failed&=~taskbit(i);stats.ask&=~taskbit(i);
             if(!i){stats.failed|=1;heartbeat[0]=ticks;}
             if(request==i)request=0;
             return 0;
         }
         if((action==PAUSE || action==RESUME) && (i==2 || i==3)){
-            q->paused=action==PAUSE;heartbeat[i]=ticks;stats.late&=~(1u<<i);
+            q->paused=action==PAUSE;heartbeat[i]=ticks;stats.late&=~taskbit(i);
             if(i==2)logline(q->paused?"Notes paused":"Notes resumed");
             else logline(q->paused?"Atlas paused":"Atlas resumed");
             return 0;
@@ -1278,7 +1345,7 @@ if(current==9)break;
     case EXIT:
         if(current>=APP_FIRST)drop_temp(current);
         p->alive=stats.proc[current].alive=pending[current]=0;
-        stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
+        stats.late&=~taskbit(current);stats.ask&=~taskbit(current);
         tasks[0].sleeping=0;
         return 0;
     case REGISTER:{
@@ -1498,7 +1565,9 @@ if(current==9)break;
         }else if(r->op==NET_OP_DNS){
             /* Resolve the hostname in text[] to an IPv4 address in value. */
             r->value=0;
+            r->text[sizeof r->text-1]=0;
             if(net.dns && net.link){unsigned ip=0;if(net.dns(r->text,&ip)){r->value=ip;r->result=1;}}
+            logline(r->result?"NetSvc DNS ok":"NetSvc DNS failed");
         }
         return 0;
     }
@@ -1614,8 +1683,8 @@ static void tick_housekeeping(void){
     for(unsigned i=0;i<COUNT;i++){
         if(i==4 || i==8 || i==9)continue;
         if(tasks[i].alive && !stats.proc[i].paused && (i<2 || pending[i]) && ticks-heartbeat[i]>350){
-            stats.late|=1u<<i;
-            if((i>0 && i<8) || i==10 || i==11 || i>=PKG_SLOT0)stats.ask|=1u<<i;
+            stats.late|=taskbit(i);
+            if((i>0 && i<8) || i==10 || i==11 || i>=PKG_SLOT0)stats.ask|=taskbit(i);
         }
     }
     // The compositor cannot process input once it has stalled.
@@ -1628,11 +1697,51 @@ static void tick_housekeeping(void){
     }
 }
 static void fault_task(unsigned v,Frame *f){
+    // Stop all users of the same mm before releasing its pages, even
+    // when the fault was taken by the thread group leader.
+    unsigned leader=MM(current);
+    if(linux_state[leader].brk){
+        child_finish(leader,v==6?4:11);
+        for(unsigned u=0;u<COUNT;u++)if(MM(u)==leader){
+            tasks[u].alive=tasks[u].sleeping=stats.proc[u].alive=0;
+            wait_kind[u]=wait_deadline[u]=clear_tid[u]=robust_head[u]=0;
+            MM(u)=u;
+        }
+        current=leader;
+    }
     Task *p=tasks+current;
-    linux_release(current);
-    p->alive=0;stats.proc[current].alive=stats.proc[current].paused=0;
     u64 fault;
     asm volatile("mov %%cr2,%0":"=r"(fault));
+    if(linux_state[MM(current)].brk){
+        loghex("LinuxFault v/err/addr",v,f->error,fault);
+        loghex("LinuxFault ip/usp/rbp",f->ip,f->usp,f->rbp);
+        loghex("LinuxFault rax/rdi/rsi",f->rax,f->rdi,f->rsi);
+        loghex("LinuxFault rdx/rcx/r8",f->rdx,f->rcx,f->r8);
+        loghex("LinuxFault r13/r12/rbx",f->r13,f->r12,f->rbx);
+        for(unsigned k=0;k<0x90;k+=16)if(linux_range(f->rax+k,16,0))loghex("LinuxFault shm q",*(u64*)(f->rax+k),*(u64*)(f->rax+k+8),k);
+        if(linux_range(f->r13,0x40,0))loghex("LinuxFault r13 q0/q1",*(u64*)f->r13,*(u64*)(f->r13+8),0);
+        for(unsigned k=0x10;k<0x120;k+=16)if(linux_range(f->r13+k,16,0))loghex("LinuxFault rdi q",*(u64*)(f->r13+k),*(u64*)(f->r13+k+8),k);
+        if(linux_range(f->r13-0x88,0x90,0))for(unsigned k=0;k<0x90;k+=16)loghex("LinuxFault base q",*(u64*)(f->r13-0x88+k),*(u64*)(f->r13-0x88+k+8),k);
+        if(linux_range(f->rdi,0x80,0))loghex("LinuxFault rdi48/50/58",*(u64*)(f->rdi+0x48),*(u64*)(f->rdi+0x50),*(u64*)(f->rdi+0x58));
+        if(linux_range(f->rax,32,0))loghex("LinuxFault rax0/rax8",*(u64*)f->rax,*(u64*)(f->rax+8),0);
+        if(linux_range(f->rax,32,0))loghex("LinuxFault rax16/rax24",*(u64*)(f->rax+16),*(u64*)(f->rax+24),0);
+        for(unsigned k=0;k<high_count[MM(current)];k++){
+            HighArea *r=&high_areas[MM(current)][k];
+            if(fault>=r->lo && fault<r->hi)loghex("LinuxFault fault area",r->lo,r->hi,r->prot);
+            if((f->rdi>=r->lo && f->rdi<r->hi) || (f->rax>=r->lo && f->rax<r->hi))
+                loghex("LinuxFault obj area",r->lo,r->hi,r->prot);
+        }
+        for(unsigned k=0;k<high_count[MM(current)];k++){
+            HighArea *r=&high_areas[MM(current)][k];
+            if(f->ip>=r->lo && f->ip<r->hi)loghex("LinuxFault area lo/hi/prot",r->lo,r->hi,r->prot);
+        }
+        for(unsigned k=0;k<40;k++){
+            unsigned j=(tr_pos+96-40+k)%96;
+            loghex("LAST nr arg1 ret",tr_buf[j][0],tr_buf[j][1],tr_buf[j][2]);
+        }
+    }
+    linux_release(current);
+    p->alive=0;stats.proc[current].alive=stats.proc[current].paused=0;
     if(current==6 && !(tests&1) && v==13 && f->ip==BASE+14){
         tests|=1;logline("PASS denied input and port IO");
     }else if(current==7 && !(tests&2) && v==14 && fault==BASE && (f->error&7)==7){
@@ -1640,7 +1749,7 @@ static void fault_task(unsigned v,Frame *f){
     }else if(current==9 && !(tests&4) && v==14 && fault==SIZE && (f->error&7)==4){
         tests|=4;logline("PASS peer RAM unmapped");
     }else if(current!=9){
-        unsigned bit=1u<<current;
+        unsigned bit=taskbit(current);
         pending[current]=0;
         if(request==current)request=0;
         if(current>=APP_FIRST)drop_temp(current);
@@ -1657,8 +1766,46 @@ static void fault_task(unsigned v,Frame *f){
     }else logline("Unexpected user fault");
     if(tests==7)logline("Isolation 3/3");
 }
+#ifdef LINUX_TRACE
+static void trace_word(const char *label,u64 x){
+    char buf[17];
+    for(int i=0;i<16;i++)buf[15-i]="0123456789abcdef"[(x>>(i*4))&15];
+    buf[16]=0;logcat(label,buf);
+}
+#endif
 Frame *dispatch(Frame *f){
     unsigned v=f->vector;
+    if(v==1 && (f->cs&3)){
+        if(shm_watch_tid==current){
+            f->flags&=~0x100ull;
+            unsigned m=MM(current);u64 base=0,q0=0,q1=0;
+            for(unsigned k=0;k<high_count[m];k++){
+                HighArea *r=&high_areas[m][k];
+                if(HP_SHM(r->prot)==3 && !HP_OFF(r->prot)){base=r->lo;q0=*(volatile u64*)base;q1=*(volatile u64*)(base+8);break;}
+            }
+            int hit=(q0==0xFFFFFFFF00000000ull);
+            if(hit || shm_watch_count<80){
+                loghex("SHM step ip/va/q0",shm_watch_fault_ip,shm_watch_fault_va,q0);
+                loghex("SHM step q1/after/cnt",q1,f->ip,shm_watch_count);
+            }
+            shm_watch_count++;shm_watch_tid=0;
+            if(hit){shm_watch_done=1;loghex("SHM target hit",f->ip,shm_watch_fault_ip,q0);}
+            else if(shm_watch_count>4000)shm_watch_done=1;
+            else high_watch_rearm(m);
+            return f;
+        }
+        u64 dr6=0,dr0=0,dr7=0;asm volatile("mov %%dr0,%0; mov %%dr6,%1; mov %%dr7,%2":"=r"(dr0),"=r"(dr6),"=r"(dr7));
+        loghex("DBG ip/dr6",f->ip,dr6,dr0);
+        loghex("DBG dr7/flags/rsp",dr7,f->flags,f->usp);
+        if(1){
+            u64 fs=linux_fs[current],can=0,sav=0;
+            if(fs && linux_range(fs+0x28,8,0))can=*(volatile u64*)(fs+0x28);
+            if(f->rbp>=0x30 && linux_range(f->rbp-0x30,8,0))sav=*(volatile u64*)(f->rbp-0x30);
+            loghex("DBGcanary fs/save/zf",can,sav,f->flags&0x40);
+        }
+        asm volatile("xor %%eax,%%eax; mov %%rax,%%dr7; mov %%rax,%%dr6":::"rax","memory");
+        return f;
+    }
     if(v==2 || v==18)fatal(v==2?"NON-MASKABLE INTERRUPT":"MACHINE CHECK",v,(unsigned)f->error,(unsigned)f->ip,0,current);
     if(v>=32 && v<48){
         irq(v-32);
@@ -1670,22 +1817,55 @@ Frame *dispatch(Frame *f){
                 wakeAt[i]=0;
                 if(tasks[i].alive)tasks[i].sleeping=0;
             }
+            linux_expire_waits();
+            linux_poll_expire();
             if(ticks%50==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
+            #ifdef LINUX_TRACE
+            if(ticks%500==0 && wide_owner){loghex("TRNOW",ticks,current,tr_pos);for(unsigned k=0;k<24;k++){unsigned j=(tr_pos+96-24+k)%96;loghex("TR",tr_buf[j][0],tr_buf[j][1],tr_buf[j][2]);}}
+            #endif
             if(ticks%25==0)tick_housekeeping();
         }
         if(!(f->cs&3) || v!=32)return f;
     } else if(!(f->cs&3)){u64 cr2;asm volatile("mov %%cr2,%0":"=r"(cr2));fatal("KERNEL EXCEPTION",v,(unsigned)f->error,(unsigned)f->ip,(unsigned)cr2,current);}
     Task *p=tasks+current;
     p->saved=f;
+    if(v==14 && linux_page_fault(f->error,f->ip)){
+        if(shm_watch_tf){f->flags|=0x100ull;shm_watch_tf=0;}
+        return f;
+    }
+#ifdef LINUX_TRACE
+    if(current==wide_owner && wide_owner && v==32 && !(ticks%100))trace_word("rip ",f->ip);
+#endif
+    if(v<32 && spawning()){child_finish(current,v==6?4:11);f->rax=spawn_return(f);return f;}
     if(v<32) fault_task(v,f);
     else if(v==49){
-        if(!linux_state[current].brk)fault_task(6,f);
+        if(!linux_state[MM(current)].brk)fault_task(6,f);
         else {
+#ifdef LINUX_TRACE
+            static unsigned count;
+            unsigned nr=f->rax;
+#endif
+            unsigned __nr=f->rax,__a1=f->rdi;
             f->rax=linux_call(f);
+#ifdef LINUX_TRACE
+            if(((s64)f->rax<0 && __nr!=3) || __nr==56 || __nr==59 || __nr==61)loghex("ABI pid/nr/ret",stats.proc[MM(current)].instance,__nr,f->rax);
+#endif
+            if(current==wide_owner && wide_owner){
+                tr_buf[tr_pos][0]=__nr;tr_buf[tr_pos][1]=__a1;tr_buf[tr_pos][2]=f->rax;
+                tr_pos=(tr_pos+1)%96;
+                            }
+#ifdef LINUX_TRACE
+            if(current==wide_owner && count++<1800 && (nr==9 || nr==10 || nr==257 || nr==11 || nr==12 || (s64)f->rax<0)){
+                trace_word("sys ",nr);
+                trace_word("arg1 ",f->rdi);
+                trace_word("arg2 ",f->rsi);trace_word("prot ",f->rdx);trace_word("flags ",f->r10);
+                trace_word("out ",f->rax);
+            }
+#endif
             if(p->alive && !p->sleeping)return f;
         }
     }
-    else if(v==48 && linux_state[current].brk)fault_task(6,f);
+    else if(v==48 && linux_state[MM(current)].brk)fault_task(6,f);
     else if(v==48){
         f->rax=(u64)(unsigned)syscall(p,(unsigned)f->rax,(u32)f->rbx);
         if(p->alive && !p->sleeping)return f;
@@ -1694,6 +1874,7 @@ Frame *dispatch(Frame *f){
 }
 void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
+    for(unsigned i=0;i<COUNT;i++)mm_owner[i]=i;
     serial_init();logline("Statky 64-bit protected mode");
     tables();acct_init();devices_init();svc_init();linux_vm_init();
     video.map=kmap_phys;

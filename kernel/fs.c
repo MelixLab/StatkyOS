@@ -37,7 +37,7 @@ typedef struct {
     u32 fatOff, fatLen, heapOff, cluCount, rootClu;
     u32 spc, spcShift, bps, bpsShift, volLen;
     InodeC inode[MAX_INODES];
-    u8 bmp[65536];             // allocation bitmap (up to 524288 clusters)
+    u8 bmp[90112];             // allocation bitmap (up to 720896 clusters)
     u32 bmpBytes;
     u16 upcase[2918];          // loaded upcase table for name hashing
     u32 bmpClu, upClu, upBytes;
@@ -46,6 +46,7 @@ typedef struct {
 static int alloc_inode(VolumeState *v,u32 parent,const char *name,u8 type,u32 clu,u32 size);
 static int free_inode(int vol,int idx);
 
+extern int linux_pinned(unsigned,unsigned);
 static VolumeState vols[IDE_SLOTS];
 static DiskList disks;
 static unsigned long long capacity[IDE_SLOTS];
@@ -536,6 +537,17 @@ int fs_read(int vol,u32 inode,void *dst,u32 max){
     if(fs_read_at(vol,inode,0,dst,size)<0)return -1;
     return (int)size;
 }
+int fs_deb_key(unsigned node,u32 *fingerprint,u32 *size,u32 *first){
+    if(!vols[1].present || node>=MAX_INODES)return -1;
+    InodeC *n=&vols[1].inode[node];
+    if(!n->present || n->type!=TYPE_FILE || n->size<8)return -1;
+    u8 head[512];unsigned len=n->size>512?512:n->size;
+    if(fs_read_at(1,node,0,head,len))return -1;
+    for(int k=0;k<8;k++)if(head[k]!="!<arch>\n"[k])return -1;
+    unsigned h=2166136261u;
+    for(unsigned j=0;j<len;j++)h=(h^head[j])*16777619u;
+    *fingerprint=h;*size=n->size;*first=n->first;return 0;
+}
 u32 fs_size(int vol,u32 inode){
     if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return 0;
     return vols[vol].inode[inode].present?vols[vol].inode[inode].size:0;
@@ -692,6 +704,7 @@ fail:
     mark_extent(v,first,blocks,0);flush_bmp(vol);return -1;
 }
 int fs_write(int vol,u32 inode,const void *src,u32 size){
+    if(linux_pinned(vol,inode))return -1;
     if((unsigned)vol>=IDE_SLOTS || inode>=MAX_INODES || !vols[vol].present)return -1;
     VolumeState *v=&vols[vol];InodeC *n=&v->inode[inode],next;
     if(!n->present || n->type!=TYPE_FILE || size>v->cluCount*512)return -1;
@@ -714,6 +727,7 @@ fail:
     mark_extent(v,next.startClu,next.blocks,0);flush_bmp(vol);return -1;
 }
 int fs_delete(int vol,u32 inode){
+    if(linux_pinned(vol,inode))return -1;
     if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode==0 || inode>=MAX_INODES)return -1;
     VolumeState *v=&vols[vol];
     InodeC *n=&v->inode[inode];
@@ -878,6 +892,26 @@ static int free_inode(int vol,int idx){
 void drop_temp(unsigned i){
     if(scratch[i])fs_delete(scratchVol[i],scratch[i]);
     scratch[i]=0;
+}
+// Downloads use the same per-process cleanup as temporary files. Never
+// fall back to the system disk, and detach only after a successful rename.
+int store_stage(unsigned i,u32 parent,u32 size,unsigned uid){
+    if(!size || size>512u*1024*1024)return -1;
+    drop_temp(i);
+    char name[]="download-00.part";
+    name[9]+=(char)(i/10);name[10]+=(char)(i%10);
+    int node=fs_create(1,parent,name,TYPE_FILE,uid);
+    if(node<=0)return -1;
+    scratch[i]=node;scratchVol[i]=1;
+    if(fs_write(1,node,0,size)<0){drop_temp(i);return -1;}
+    return node;
+}
+int store_publish(unsigned i,u32 node,u32 parent,const char *name){
+    u32 actual;
+    if(!node || scratch[i]!=node || scratchVol[i]!=1 || fs_parent(1,node,&actual)<0 ||
+       actual!=parent || fs_rename(1,node,name)<0)return -1;
+    scratch[i]=0;
+    return 0;
 }
 static int temp_read_at(int vol,u32 inode,u32 off,void *dst,u32 max){
     if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=MAX_INODES)return -1;

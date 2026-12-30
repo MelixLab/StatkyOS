@@ -40,6 +40,8 @@ void read_rtc(Clock *c);
 u32 load_volume(unsigned,const char *,u32,u32,u32,u64 *);
 void drop_temp(unsigned);
 int temp_io(unsigned,unsigned,FsReq *);
+int store_stage(unsigned,u32,u32,unsigned);
+int store_publish(unsigned,u32,u32,const char *);
 int fs_image_path(unsigned,u32,char *,char *);
 u32 load_module(const char *,u32,u32,u32,u64 *);
 void fs_init(void);
@@ -49,6 +51,7 @@ int fs_stat(int,Volume *);
 int fs_table(int,u32,FsReq *);
 int fs_lookup(int,const char *,u32 *);
 int fs_read(int,u32,void *,u32);
+int fs_deb_key(unsigned,u32 *,u32 *,u32 *);
 u32 fs_size(int,u32);
 int fs_write(int,u32,const void *,u32);
 int fs_create(int,u32,const char *,u8,unsigned);
@@ -82,6 +85,7 @@ int pkg_load(int idx);                 // 1 when /Apps/<id> exists on disk
 unsigned pkg_perms(int idx);           // approved permissions
 int pkg_path_allowed(int pid,int vol,int inode);
 int pkg_list_allowed(int pid,int vol,u32 parent);
+int store_copy(u32,u32,u32,const char *,u32,unsigned,const u8 *);
 int pkg_install(const char *path,unsigned grant,int *outIdx);
 int pkg_uninstall(int idx);
 int pkg_set_perms(int idx,unsigned grant);

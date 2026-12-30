@@ -5,17 +5,51 @@ enum { VM_BASE=0x60000000, VM_PAGES=16384, VM_END=VM_BASE+VM_PAGES*4096,
        FRAME_BASE=0x10000000, FRAME_COUNT=65536 };
 #define VM_DATA __attribute__((section(".linuxvm"),aligned(4096)))
 // ET_EXEC uses low addresses up to the supervisor tables at 16 MiB.
-// PIE and its dependencies have a distinct 32 MiB range. The loader only
+// Small PIEs use private tables. A large PIE and its children share segment metadata, never page tables. The loader only
 // sees a temporary supervisor alias while constructing the new task.
-enum { IMAGE_PAGES=8192, IMAGE_ALIAS=0x48000000, PIE_BASE=0x40000000,
+enum { IMAGE_PAGES=8192, WIDE_PAGES=131072, IMAGE_ALIAS=0x20000000, PIE_BASE=0x40000000,
        SLAB_PAGES=768, STACK_BOTTOM=BASE+(SLAB_PAGES+1)*4096 };
-static u64 image_pt[COUNT][IMAGE_PAGES] VM_DATA;
+enum { LINUX_OWNERS=27 };
+enum { WIDE_TABLES=3 };
+static u64 small_pt[LINUX_OWNERS-APP_FIRST][IMAGE_PAGES] VM_DATA;
+static u64 wide_pt[WIDE_TABLES][WIDE_PAGES] VM_DATA;
+static unsigned wide_slot[COUNT]; // one-based table index or zero
+static u64 *image_pt[COUNT];
+static unsigned wide_owner;
+// Address-space owner for a task slot. Linux threads created with CLONE_VM
+// share their leader's tables and state; ordinary tasks own their slot.
+static unsigned mm_owner[COUNT];
+#define MM(i) (mm_owner[i])
+static u64 linux_fs[COUNT];
+static unsigned image_count(unsigned i){return wide_slot[i]?WIDE_PAGES:IMAGE_PAGES;}
+typedef struct {unsigned vol,node,offset,start,file,end,flags;} FileSegment;
+typedef struct {FileSegment seg[192];unsigned count,resident;} WideImage;
+static WideImage wide_meta[WIDE_TABLES];
+#include "linux_bundle.h"
+int linux_pinned(unsigned vol,unsigned node){
+    if(vol==1 && node)for(unsigned i=APP_FIRST;i<LINUX_OWNERS;i++)
+        if(tasks[i].alive && linux_state[i].bundle==node)return 1;
+    for(unsigned i=APP_FIRST;i<LINUX_OWNERS;i++)if(wide_slot[i]){
+        WideImage *meta=wide_meta+wide_slot[i]-1;
+        for(unsigned j=0;j<meta->count;j++)if(meta->seg[j].vol==vol && meta->seg[j].node==node)return 1;
+    }
+    return 0;
+}
 static unsigned linux_build_slot;
-static u64 vm_pt[COUNT][VM_PAGES] VM_DATA;
+static u64 vm_store[LINUX_OWNERS-APP_FIRST][VM_PAGES] VM_DATA;
+static u64 *vm_pt[COUNT];
+static void wide_drop(unsigned i){
+    wide_slot[i]=0;
+    if(wide_owner==i){
+        wide_owner=0;
+        for(unsigned j=APP_FIRST;j<LINUX_OWNERS;j++)if(wide_slot[j]){wide_owner=j;break;}
+    }
+}
 static u32 free_frame[FRAME_COUNT] VM_DATA;
 static unsigned available;
 static u64 vm_nx;
 static void linux_vm_init(void){
+    for(unsigned i=APP_FIRST;i<LINUX_OWNERS;i++)vm_pt[i]=vm_store[i-APP_FIRST];
     unsigned count=*(volatile u32*)0x600;
     if(!count || count>64)return;
     // The lower 256 MiB contain the kernel, DMA, native slabs and surfaces.
@@ -48,6 +82,7 @@ static void vm_flush(unsigned page){
 static void image_flush(u64 addr){
     asm volatile("invlpg (%0)"::"r"(addr):"memory");
 }
+#include "linux_sparse.h"
 static void image_free(unsigned i,unsigned first,unsigned end){
     for(unsigned j=first;j<end;j++){
         u64 *pte=&image_pt[i][j];
@@ -61,18 +96,31 @@ static void image_directory(unsigned i,unsigned va,unsigned pages,int install){
         tasks[i].pd[addr>>30][(addr>>21)&511]=install?((u64)&image_pt[i][j]|7):0;
     }
 }
-unsigned linux_image_begin(unsigned base){
+unsigned linux_image_begin(unsigned base,int wide){
     unsigned i=linux_build_slot;
-    if(!paging || i<APP_FIRST || i==SVC_SLOT || i>=COUNT)return 0;
+    if(!paging || i<APP_FIRST || i==SVC_SLOT || i>=COUNT || i>=LINUX_OWNERS)return 0;
+    if(wide && base!=PIE_BASE)return 0;
+    unsigned count=wide?WIDE_PAGES:IMAGE_PAGES;
+    for(unsigned j=0;j<count/512;j++)
+        if(tasks[current].pd[0][256+j] || (base==PIE_BASE && tasks[i].pd[1][j]))return 0;
+    if(wide){
+        unsigned mask=0,k=1;
+        for(unsigned j=APP_FIRST;j<LINUX_OWNERS;j++)mask|=1u<<wide_slot[j];
+        while(k<=WIDE_TABLES && (mask&(1u<<k)))k++;
+        if(k>WIDE_TABLES)return 0;
+        if(!wide_owner)wide_owner=i;
+        wide_slot[i]=k;wide_meta[k-1].count=wide_meta[k-1].resident=0;
+    }
+    image_pt[i]=wide?wide_pt[wide_slot[i]-1]:small_pt[i-APP_FIRST];
     LinuxState *l=&linux_state[i];
-    l->base=base;l->map=base==PIE_BASE?PIE_BASE+IMAGE_PAGES*4096:0x1000000;
-    for(unsigned j=0;j<IMAGE_PAGES;j++)image_pt[i][j]=0;
-    for(unsigned j=0;j<IMAGE_PAGES;j+=512)
-        tasks[current].pd[1][64+j/512]=(u64)&image_pt[i][j]|3;
+    l->base=base;l->map=base==PIE_BASE?PIE_BASE+count*4096:0x1000000;
+    for(unsigned j=0;j<count;j++)image_pt[i][j]=0;
+    for(unsigned j=0;j<count;j+=512)
+        tasks[current].pd[0][256+j/512]=(u64)&image_pt[i][j]|3;
     return IMAGE_ALIAS;
 }
 static int image_allocate(unsigned i,unsigned first,unsigned end,unsigned alias){
-    if(end>IMAGE_PAGES)return 0;
+    if(end>image_count(i))return 0;
     unsigned need=0;
     for(unsigned j=first;j<end;j++)if(!image_pt[i][j] && j>=SLAB_PAGES)need++;
     if(need>available)return 0;
@@ -85,6 +133,73 @@ static int image_allocate(unsigned i,unsigned first,unsigned end,unsigned alias)
         asm volatile("rep stosq":"+D"(ptr),"+c"(n):"a"(0):"memory");
     }
     return 1;
+}
+// Wide images retain only PT_LOAD metadata. Populate a page through either
+// the temporary supervisor alias (relocations) or a faulting user's mapping.
+int linux_record_segment(unsigned vol,unsigned node,unsigned offset,unsigned start,
+                         unsigned file,unsigned size,unsigned flags){
+    if(!wide_slot[linux_build_slot])return 0;
+    WideImage *meta=&wide_meta[wide_slot[linux_build_slot]-1];
+    FileSegment *regions=meta->seg;
+    if(meta->count>=192 || size>WIDE_PAGES*4096 ||
+       start>WIDE_PAGES*4096-size || file>size)return 0;
+    for(unsigned j=0;j<meta->count;j++){
+        FileSegment *r=regions+j;
+        if(start<r->end && r->start<start+size)return 0;
+        if((start>>12)<=((r->end-1)>>12) && (r->start>>12)<=((start+size-1)>>12)
+           && ((r->flags|flags)&3)==3)return 0;
+    }
+    regions[meta->count++]=(FileSegment){vol,node,offset,start,file,start+size,flags};
+    return 1;
+}
+static int wide_page(unsigned i,unsigned page,int loading,unsigned access){
+    if(!wide_slot[i] || page>=WIDE_PAGES)return 0;
+    WideImage *meta=&wide_meta[wide_slot[i]-1];
+    FileSegment *regions=meta->seg;
+    u64 *pte=image_pt[i]+page;
+    if(*pte)return loading;
+    unsigned lo=page*4096,hi=lo+4096,flags=0;
+    for(unsigned j=0;j<meta->count;j++){
+        FileSegment *r=regions+j;
+        if(lo<r->end && hi>r->start)flags|=r->flags;
+    }
+    if(!flags || (access&~flags))return 0;
+    unsigned base=loading?IMAGE_ALIAS:PIE_BASE;
+    if(!image_allocate(i,page,page+1,base))return 0;
+    for(unsigned j=0;j<meta->count;j++){
+        FileSegment *r=regions+j;
+        unsigned a=lo>r->start?lo:r->start,b=hi<r->start+r->file?hi:r->start+r->file;
+        if(a<b && fs_read_at(r->vol,r->node,r->offset+(a-r->start),(void*)(u64)(base+a),b-a)<0){
+            image_free(i,page,page+1);image_flush(base+lo);return 0;
+        }
+    }
+    if(loading){
+        if(flags&1)*pte|=0x200;
+        if(flags&2)*pte|=0x400;
+    }else{
+        if(flags&1)*pte&=~vm_nx;
+        if(!(flags&2))*pte&=~2ull;
+        image_flush(base+lo);
+        if(!meta->resident++)logline("ELF demand page ready");
+        stats.proc[i].privateKB+=4;
+    }
+    return 1;
+}
+int linux_prefetch(unsigned offset,unsigned bytes){
+    if(!wide_slot[linux_build_slot])return 1;
+    for(unsigned p=offset/4096;p<(offset+bytes+4095)/4096;p++)
+        if(!wide_page(linux_build_slot,p,1,0))return 0;
+    return 1;
+}
+static int linux_page_fault(u64 error,u64 ip){
+    u64 va;asm volatile("mov %%cr2,%0":"=r"(va));
+    unsigned m=MM(current);
+    if((error&7)==7 && va>=HIGH_LO && va<HIGH_HI && linux_state[m].brk && high_watch(va,ip))
+        return 1;
+    if((error&13)==4 && va>=HIGH_LO && va<HIGH_HI && linux_state[m].brk)
+        return high_touch(va,error&2,error&16);
+    if((error&13)!=4 || va<PIE_BASE || va>=VM_BASE || !linux_state[m].brk)return 0;
+    return wide_page(m,(va-PIE_BASE)>>12,0,(error&2?2:0)|(error&16?1:0));
 }
 int linux_image_segment(unsigned offset,unsigned size,unsigned flags){
     unsigned i=linux_build_slot,first=offset>>12,end=(offset+size+4095)>>12;
@@ -102,8 +217,8 @@ int linux_image_segment(unsigned offset,unsigned size,unsigned flags){
 static void linux_image_finish(unsigned i,int success){
     LinuxState *l=&linux_state[i];
     if(!l->base)return;
-    for(unsigned j=0;j<IMAGE_PAGES/512;j++)tasks[current].pd[1][64+j]=0;
-    for(unsigned j=0;j<IMAGE_PAGES;j++){
+    for(unsigned j=0;j<image_count(i)/512;j++)tasks[current].pd[0][256+j]=0;
+    for(unsigned j=0;j<image_count(i);j++){
         u64 *pte=&image_pt[i][j];
         if(!*pte)continue;
         image_flush(IMAGE_ALIAS+4096*j);
@@ -111,32 +226,39 @@ static void linux_image_finish(unsigned i,int success){
         if(!(*pte&0x400))*pte&=~2ull;
         *pte&=~0x600ull;
     }
-    if(!success){image_free(i,0,IMAGE_PAGES);l->base=0;}
+    if(!success){image_free(i,0,image_count(i));wide_drop(i);l->base=0;}
 }
 static unsigned linux_brk(u64 addr){
-    LinuxState *l=&linux_state[current];
+    unsigned m=MM(current);
+    LinuxState *l=&linux_state[m];
     if(addr<l->heap || addr>l->map)return l->brk;
     unsigned before=(l->brk-l->base+4095)/4096,after=(addr-l->base+4095)/4096;
-    if(after>before && !image_allocate(current,before,after,l->base))return l->brk;
+    if(after>before && !image_allocate(m,before,after,l->base))return l->brk;
     if(after<before){
-        image_free(current,after,before);
+        image_free(m,after,before);
         for(unsigned j=after;j<before;j++)image_flush(l->base+j*4096);
     }
-    stats.proc[current].privateKB+=4*(after-before);
+    stats.proc[m].privateKB+=4*(after-before);
     return l->brk=addr;
 }
 static void linux_release(unsigned i){
     LinuxState *l=&linux_state[i];
+    if(i>=LINUX_OWNERS){l->brk=0;l->base=0;return;}
     if(!l->brk)return;
+    l->bundle=l->libs=0;
+    high_release(i);
+    for(unsigned s=0;s<SHM_SLOTS;s++)if(l->shm[s].used||l->shm[s].maps){
+        shm_free_pages(s);l->shm[s].used=0;l->shm[s].maps=0;l->shm[s].fdless=0;l->shm[s].anon=0;l->shm[s].size=0;l->shm[s].seals=0;
+    }
     image_directory(i,l->base,(l->map-l->base)/4096,0);
-    image_free(i,0,IMAGE_PAGES);
+    image_free(i,0,image_count(i));wide_drop(i);
     l->base=0;
     for(unsigned j=0;j<VM_PAGES;j++){
         u64 *pte=&vm_pt[i][j];
         if(!*pte)continue;
         free_frame[available++]=(u32)*pte&~4095u;
         *pte=0;
-        if(current==i)vm_flush(j);
+        if(MM(current)==i)vm_flush(j);
     }
     for(unsigned j=0;j<VM_PAGES/512;j++)tasks[i].pd[1][256+j]=0;
     linux_state[i].brk=0;
@@ -147,11 +269,29 @@ static void linux_install_vm(unsigned i){
         tasks[i].pd[1][256+j]=(u64)&vm_pt[i][512*j]|7;
 }
 static s64 vm_change(u64 addr,u64 len,u64 prot,int release){
-    if(addr<VM_BASE || addr>=VM_END || (addr&4095) || !len || len>VM_END-addr)return -22;
+    if((addr&4095) || !len)return -22;
+    unsigned m=MM(current);
+    LinuxState *l=&linux_state[m];
+    if(addr>=HIGH_LO && addr<HIGH_HI){
+        if(!release && prot!=0 && prot!=1 && prot!=3 && prot!=5)return -22;
+        return high_change(addr,len,prot,!release);
+    }
+    // GNU_RELRO only needs to remove write access from the image.
+    if(!release && prot==1 && addr>=l->base && addr<l->map && len<=l->map-addr){
+        for(u64 p=addr;p<addr+len;p+=4096){
+            unsigned j=(p-l->base)/4096;
+            if(!image_pt[m][j] && !wide_page(m,j,0,0))return -12;
+        }
+        for(u64 p=addr;p<addr+len;p+=4096){
+            image_pt[m][(p-l->base)/4096]&=~2ull;image_flush(p);
+        }
+        return 0;
+    }
+    if(addr<VM_BASE || addr>=VM_END || len>VM_END-addr)return -22;
     unsigned first=(addr-VM_BASE)/4096,end=first+(len+4095)/4096;
-    u64 *tab=vm_pt[current];
+    u64 *tab=vm_pt[m];
     if(!release){
-        if(prot!=0 && prot!=1 && prot!=3)return -22;
+        if(prot!=0 && prot!=1 && prot!=3 && prot!=5)return -22;
         for(unsigned j=first;j<end;j++)if(!tab[j])return -12;
     }
     for(unsigned j=first;j<end;j++){
@@ -159,40 +299,124 @@ static s64 vm_change(u64 addr,u64 len,u64 prot,int release){
         unsigned pa=(u32)tab[j]&~4095u;
         if(release){
             free_frame[available++]=pa;tab[j]=0;
-            stats.proc[current].privateKB-=4;
-        }else tab[j]=pa|vm_nx|(prot==3?7:prot==1?5:0);
+            stats.proc[m].privateKB-=4;
+        }else tab[j]=pa|(tab[j]&0x200)|(prot==5?0:vm_nx)|(prot==3?7:prot?5:0);
         vm_flush(j);
     }
     return 0;
 }
 static s64 linux_map(Frame *f){
     u64 length=f->rsi,prot=f->rdx,flags=f->r10;
-    if(!length || (prot!=0 && prot!=1 && prot!=3) || (flags!=2 && flags!=34))return -22;
+    // MAP_PRIVATE with optional FIXED, ANONYMOUS and legacy DENYWRITE.
+    if(!length || (prot!=0 && prot!=1 && prot!=3 && prot!=5) ||
+       !(flags&3) || (flags&~0x2c833ull) || (f->r9&4095))return -22;
+    if((flags&32) && ((flags&16)?f->rdi>=HIGH_LO:(prot==0 || length>=VM_END-VM_BASE || (flags&0x4000))))
+        return high_map(f->rdi,length,prot,flags&16);
     if(length>VM_END-VM_BASE)return -12;
     unsigned pages=(length+4095)/4096,bytes=0,node=0;
-    if(flags==2){
-        if(f->r8<3 || f->r8>=3+LINUX_FILES)return -9;
-        LinuxFile *file=&linux_state[current].files[f->r8-3];
-        if(!file->open)return -9;
-        if(file->dir || file->device)return -19;
-        node=file->inode;
-        unsigned size=fs_size(0,node);
-        if((f->r9&4095) || f->r9>=size || (pages-1)*4096>=size-f->r9)return -22;
+    unsigned m=MM(current);
+    if(!(flags&32)){
+        unsigned ffd=(unsigned)f->r8;
+        if(ffd<3 || ffd>=3+LINUX_FILES)return -9;
+        LinuxFile *filep=&linux_state[m].files[ffd-3];
+        if(!filep->open)return -9;
+        if(filep->device==3){
+            unsigned slot=filep->inode,size=linux_state[m].shm[slot].size;
+            if(f->r9>=size || !size)return -22;
+            bytes=size-f->r9;if(bytes>pages*4096)bytes=pages*4096;
+            unsigned start_page=f->r9>>12;
+            if(start_page+pages>SHM_MAX_PAGES)return -12;
+            loghex("SHM mmap slot/pages/off",((u64)slot<<32)|pages,start_page,size);
+            loghex("SHM mmap flags/prot/maps",flags,prot,linux_state[m].shm[slot].maps);
+            if(slot==2 && f->usp>=HIGH_LO && f->usp<HIGH_HI-16)loghex("SHM c2 ret/q",*(u64*)f->usp,*(u64*)(f->usp+8),size);
+            u64 len=(u64)pages*4096;
+            int priv=(flags&2)!=0;
+            if(priv){
+                s64 haddr;
+                if(flags&16){
+                    if(f->rdi<HIGH_LO || f->rdi>=HIGH_HI || len>HIGH_HI-f->rdi || (f->rdi&4095))return -22;
+                    haddr=high_map(f->rdi,len,prot,1);
+                }else haddr=high_map(0,len,prot,0);
+                if(haddr<0)return haddr;
+                if(prot){
+                    for(unsigned j=0;j<pages;j++)
+                        if(!high_map_private_page(m,(u64)haddr+4096ull*j,shm_pages[slot][start_page+j],prot)){
+                            high_change((u64)haddr,len,0,0);return -12;
+                        }
+                }
+                loghex("SHM private map slot/pages/size",slot,pages,size);
+                return haddr;
+            }
+            u64 tprot=high_tag_prot(prot,slot,start_page);
+            s64 haddr;
+            if(flags&16){
+                if(f->rdi<HIGH_LO || f->rdi>=HIGH_HI || len>HIGH_HI-f->rdi || (f->rdi&4095))return -22;
+                haddr=high_map(f->rdi,len,tprot,1);
+            }else haddr=high_map(0,len,tprot,0);
+            if(haddr<0)return haddr;
+            for(unsigned j=0;j<pages;j++)
+                if(!high_map_shared_page(m,(u64)haddr+4096ull*j,slot,start_page+j,prot,m==MM(current))){
+                    high_change((u64)haddr,len,0,0);return -12;
+                }
+            linux_state[m].shm[slot].maps++;
+            loghex("SHM mapped slot/maps/size",slot,linux_state[m].shm[slot].maps,size);
+            return haddr;
+        }
+        if(filep->dir || filep->device)return -19;
+        node=filep->inode;
+        unsigned size=linux_disk_size(node);
+        if(f->r9>=size)return -22;
         bytes=size-f->r9;if(bytes>pages*4096)bytes=pages*4096;
+        // Shared objects and data files are mapped in the large sparse area
+        // with committed frames so the 64 MiB small-map window stays free.
+        u64 len=(u64)pages*4096;
+        s64 haddr;
+        if(flags&16){
+            if(f->rdi<HIGH_LO || f->rdi>=HIGH_HI || len>HIGH_HI-f->rdi || (f->rdi&4095))return -22;
+            if(prot==0)return high_map(f->rdi,len,0,1);
+            haddr=high_map(f->rdi,len,3,1);
+        }else{
+            if(prot==0)return high_map(0,len,0,0);
+            haddr=high_map(0,len,3,0);
+        }
+        if(haddr<0)return haddr;
+        u64 start=(u64)haddr;
+        for(unsigned j=0;j<pages;j++){
+            u64 va=start+4096ull*j;
+            if(!high_touch(va,1,0)){high_change(start,len,0,0);return -12;}
+            unsigned n=bytes>j*4096?(bytes-j*4096>4096?4096:bytes-j*4096):0;
+            if(n && linux_disk_read(node,f->r9+j*4096,(u8*)va,n)<0){
+                high_change(start,len,0,0);return -5;
+            }
+        }
+        stats.proc[m].privateKB+=pages*4;
+        if(prot!=3){s64 rc=high_change(start,len,prot,1);if(rc){high_change(start,len,0,0);return rc;}}
+        return (s64)start;
     }
-    if(pages>available)return -12;
-    u64 *tab=vm_pt[current];unsigned run=0,first=0;
-    for(unsigned j=0;j<VM_PAGES;j++){
-        run=tab[j]?0:run+1;
-        if(run==pages){first=j+1-pages;break;}
+    u64 *tab=vm_pt[m];unsigned first=0;
+    if(flags&16){
+        u64 addr=f->rdi;
+        if(addr<VM_BASE || addr>=VM_END || (addr&4095) || length>VM_END-addr)return -22;
+        first=(addr-VM_BASE)/4096;
+        unsigned need=0;
+        for(unsigned j=first;j<first+pages;j++)if(!tab[j])need++;
+        if(need>available)return -12;
+        vm_change(addr,length,0,1);
+    }else{
+        if(pages>available)return -12;
+        unsigned run=0;
+        for(unsigned j=0;j<VM_PAGES;j++){
+            run=tab[j]?0:run+1;
+            if(run==pages){first=j+1-pages;break;}
+        }
+        if(run!=pages)return -12;
     }
-    if(run!=pages)return -12;
     for(unsigned j=first;j<first+pages;j++){
-        tab[j]=free_frame[--available]|vm_nx|7;vm_flush(j);
+        tab[j]=free_frame[--available]|vm_nx|7|((flags&32)?0x200:0);vm_flush(j);
     }
-    stats.proc[current].privateKB+=pages*4;
+    stats.proc[MM(current)].privateKB+=pages*4;
     u64 start=VM_BASE+4096*first;
-    if(bytes && fs_read_at(0,node,f->r9,(u8*)start,bytes)<0){
+    if(bytes && linux_disk_read(node,f->r9,(u8*)start,bytes)<0){
         vm_change(start,length,0,1);return -5;
     }
     void *dst=(void*)(start+bytes);u64 n=pages*4096-bytes;
@@ -201,9 +425,43 @@ static s64 linux_map(Frame *f){
     return start;
 }
 
+// MADV_DONTNEED on private anonymous memory discards contents, not the
+// reservation. High mappings fault back in; eager pages retain their flags.
+static s64 linux_advise(u64 addr,u64 len,u64 advice){
+    if((addr&4095) || (advice!=4 && advice>2))return -22;
+    if(!len)return 0;
+    unsigned m=MM(current);
+    if(addr>=HIGH_LO && addr<HIGH_HI){
+        if(len>HIGH_HI-addr)return -12;
+        u64 end=addr+((len+4095)&~4095ull),pos=addr;
+        for(unsigned j=0;j<high_count[m] && pos<end;j++){
+            HighArea *r=high_areas[m]+j;
+            if(r->lo>pos)return -12;
+            if(r->hi>pos)pos=r->hi;
+        }
+        if(pos<end)return -12;
+        if(advice==4)high_walk(m,&tasks[m].pml4[64],30,HIGH_LO,addr,end,1,0);
+        return 0;
+    }
+    if(addr<VM_BASE || addr>=VM_END || len>VM_END-addr)return -12;
+    u64 *tab=vm_pt[m];
+    unsigned first=(addr-VM_BASE)>>12,end=first+((len+4095)>>12);
+    for(unsigned j=first;j<end;j++){
+        if(!tab[j])return -12;
+        if(advice==4 && !(tab[j]&0x200))return -22;
+    }
+    if(advice==4)for(unsigned j=first;j<end;j++){
+        u64 saved=tab[j],dst=VM_BASE+4096ull*j,n=512;
+        tab[j]=saved|7|vm_nx;vm_flush(j);
+        asm volatile("rep stosq":"+D"(dst),"+c"(n):"a"(0):"memory");
+        tab[j]=saved;vm_flush(j);
+    }
+    return 0;
+}
+
 static unsigned linux_private_kb(unsigned i){
-    unsigned pages=1024-SLAB_PAGES-1;
-    for(unsigned j=0;j<IMAGE_PAGES;j++)if(image_pt[i][j])pages++;
+    unsigned pages=1024-SLAB_PAGES-1+high_pages[i];
+    for(unsigned j=0;j<image_count(i);j++)if(image_pt[i][j])pages++;
     for(unsigned j=0;j<VM_PAGES;j++)if(vm_pt[i][j])pages++;
     return pages*4+sizeof tasks[i].stack/1024;
 }

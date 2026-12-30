@@ -40,7 +40,7 @@ static int lift[TASK_SLOTS],dockCount=9;
 enum { ANIM_NONE=0, ANIM_OPEN, ANIM_MIN, ANIM_CLOSE };
 static const unsigned animDur[]={0,22,20,16};
 static unsigned animKind[PKG_SLOTS],anim[PKG_SLOTS];
-static u32 frame[TW*(APP_MAX_H+46)];
+static u32 frame[TW*(X11_MAX_H+46)];
 // Which window currently owns the shared frame buffer and its content hash.
 static int frameOwner=-1;
 static unsigned frameSig[PKG_SLOTS];
@@ -58,6 +58,22 @@ static int clkOk;
 static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
 static const char *wdname[]={"日","一","二","三","四","五","六"};
 static int app_icon(int i){if(i==7)return 5;if(i==6)return 9;if(i==5)return 8;if(i==11)return 8;if(i>=APP_FIRST)return apps.slot[i].window.icon;if(i>=PKG_SLOT0)return 5;return i;}
+static ArtQuery windowArt[(TASK_SLOTS-APP_FIRST)];
+static unsigned windowGeneration[(TASK_SLOTS-APP_FIRST)];
+static void draw_app(int x,int y,int slot,int size){
+    unsigned id=app_icon(slot);
+    if(slot>=APP_FIRST && slot<APP_FIRST+(TASK_SLOTS-APP_FIRST) && (id&ART_DYNAMIC)){
+        unsigned k=slot-APP_FIRST;
+        ArtQuery *r=windowArt+k;
+        if(windowGeneration[k]!=id || r->instance!=apps.slot[slot].instance){
+            r->inode=slot;r->instance=apps.slot[slot].instance;r->art.magic=0;
+            if(!call(APP_ART,(u32)r))windowGeneration[k]=id;
+        }
+        if(draw_art(x,y,size,&r->art))return;
+        id=5;
+    }
+    icon(x,y,id,size);
+}
 static char pkgTitle[PKG_MAX][30];
 static const char *title_of(int i){
     if(i>=APP_FIRST)return apps.slot[i].window.title[0]?apps.slot[i].window.title:apps.slot[i].name;
@@ -471,7 +487,7 @@ static void draw_window(int i,Window *cover){
         if(fused && i!=5)box(0,0,w,46,0,fused);
         else mica_frame(p,i,light,fused);
         u32 ink=INK;
-        icon(16,11,app_icon(i),24);
+        draw_app(16,11,i,24);
         label(49,11,title_of(i),ink,1);
         if(!kind && light && control){
             int close=control==2;
@@ -654,7 +670,7 @@ static void render_desktop(void){
         int running=id!=4 && win[id].visible;
         int rise=(lift[i]*4+3)/7;
         if(hover==i || (running && focus==id))box(x+24-tile/2,by+5-rise/2,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
-        icon(x+24-size/2,by+26-size/2-rise,app_icon(id),size);
+        draw_app(x+24-size/2,by+26-size/2-rise,id,size);
         if(running){
             int w=focus==id?16:6;
             box(x+24-w/2,by+44,w,3,1,focus==id?BLUE:0x838c96);
@@ -931,13 +947,15 @@ static void draw_start_menu(int w,int h){
     // Pinned apps section.
     int ids[START_N],n=start_filter(ids);
     label(24,76,qn?"搜索结果":"已固定",INK,1);
+    box(w-130,64,110,31,8,0xe5edff);
+    icon(w-121,69,22,20);label(w-94,69,"软件商店",BLUE,0);
     box(20,98,w-40,1,0,LINE);
     if(!n)label(180,220,"没有匹配的应用",DIM,1);
     int cw=start_cell_w();
     for(int k=0;k<n && k<START_N;k++){
         int lx=20+(k%3)*cw,ly=108+(k/3)*100;
         if(k==startHov)box(lx+4,ly,cw-8,88,14,0xe6efff);
-        icon(lx+cw/2-24,ly+8,app_icon(ids[k]),48);
+        draw_app(lx+cw/2-24,ly+8,ids[k],48);
         int tw=text_w(title_of(ids[k]),14,8);
         label(lx+(cw-tw)/2,ly+62,title_of(ids[k]),k==startHov?BLUE:INK,0);
     }
@@ -993,6 +1011,10 @@ static int start_click(int px,int py){
     if(!hit(px,py,x,y,w,h)){close_start();refresh=1;return 1;}
     if(hit(px,py,x+w-64,y+h-60,44,34)){startPw=1;refresh=1;return 1;}
     int ids[START_N],n=start_filter(ids);
+    if(hit(px,py,x+w-130,y+64,110,31)){
+        startOpen=0;startClose=0;startPw=0;
+        call(STORE_ACTION,0);refresh=1;return 1;
+    }
     int k=start_cell_at(px,py,n);
     if(k>=0){
         startOpen=0;startClose=0;startPw=0;

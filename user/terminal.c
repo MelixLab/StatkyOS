@@ -600,6 +600,8 @@ static void do_help(void){
     help_row("ver","查看系统与终端版本");
     help_row("date","显示当前日期和时间");
     help_row("cls","清空屏幕");
+    help_row("dns <host>","Resolve a DNS A record via NetSvc");
+    help_row("store","打开软件商店");
     help_row("gpu","查看显卡、显存与 3D 合成状态");
     help_row("tasklist","列出正在运行的应用和内存占用");
     help_row("exit","关闭终端");
@@ -837,6 +839,28 @@ static int runLine(const char *raw){
         out("密码已更新。",0);
         return 0;
     }
+    if(!scmp(tok,"dns")){
+        NetReq q={0};
+        if(!*rest || slen(rest)>=28){out("dns <host> (1-27 characters)",1);return lastError=1;}
+        q.op=NET_OP_DNS;copyb(q.text,rest,slen(rest)+1);
+        if(call(NETREQ,(u32)&q)){out("Network service unavailable",1);return lastError=1;}
+        for(int i=0;i<600;i++){
+            int status=(int)call(NETPOLL,(u32)&q);
+            if(status<0)break;
+            if(status==1){
+                if(q.result!=1){out("DNS lookup failed",1);return lastError=1;}
+                char address[32];int n=0;
+                for(int shift=24;shift>=0;shift-=8){
+                    if(n)cat(address,&n,".");
+                    catn(address,&n,(q.value>>shift)&255);
+                }
+                out(address,0);return lastError=0;
+            }
+            call(WAIT,0);
+        }
+        out("DNS timeout",1);return lastError=1;
+    }
+    if(!scmp(tok,"store")){return run_program("/System/Apps/Store.stx","")?0:1;}
     if(!scmp(tok,"disks")){
         static DiskList drives;
         if(call(DISK_LIST,(u32)&drives))return lastError=1;
@@ -1184,10 +1208,7 @@ void app(void){
             if(c==10 || c==13){submit();continue;}
             if(c==8 || c==127){if(inputN>0){do{inputN--;}while(inputN>0 && (((u8)input[inputN]&0xC0)==0x80));}input[inputN]=0;continue;}
             if(c==27)continue;
-            if(c>=32 && c<127 && inputN<MAXB-2){
-                char pb[180];int pn=0;prompt_text(pb,&pn);
-                if(dispw(pb)+dispw(input)+1<=COLS){input[inputN++]=(char)c;input[inputN]=0;}
-            }
+            if(c>=32 && c<127 && inputN<MAXB-2){input[inputN++]=(char)c;input[inputN]=0;}
         }
         ConsoleChunk chunk;
         while((int)call(CONSOLE_READ,(u32)&chunk)>0)out(chunk.text,0);

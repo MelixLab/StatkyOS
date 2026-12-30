@@ -46,7 +46,7 @@ static void zero_bytes(void *d, unsigned n) {
 // Interrupts stay disabled here: raising the timer IRQ would let the scheduler
 // switch away mid-sync. A busy wait is enough for slirp / VMware NAT to answer.
 static void tick(void) {
-    for (volatile unsigned i = 0; i < 2000000; i++) {}
+    for (volatile unsigned i = 0; i < 100000; i++) {}
 }
 
 // Common per-frame parse: learn the gateway MAC from ARP, watch for our NTP
@@ -186,6 +186,7 @@ static int SYSV net_dns(const char *name, unsigned *ip) {
 static void rtl_tx(const u8 *frame, unsigned len) {
     if (len > sizeof txbuf) return;
     copy_bytes(txbuf, frame, len);
+    asm volatile("" ::: "memory"); // Publish the DMA buffer before starting TX.
     unsigned d = tx_desc & 3u;
     tx_desc++;
     outl((u16)(iobase + 0x20 + d * 4), (u32)(u64)txbuf);   // TSAD[d]
@@ -196,6 +197,7 @@ static int rtl_poll(const u8 *want_ip, unsigned *epoch) {
     for (;;) {
         u16 cbr = (u16)(inw((u16)(iobase + 0x3a)) & 8191u);
         if (cbr == rx_off) break;
+        asm volatile("" ::: "memory"); // Read DMA data after the producer index.
         u8 hdr[4];
         for (int i = 0; i < 4; i++) hdr[i] = rxbuf[(rx_off + i) & 8191u];
         u16 st = (u16)(hdr[0] | (hdr[1] << 8));
@@ -207,7 +209,8 @@ static int rtl_poll(const u8 *want_ip, unsigned *epoch) {
         }
         u8 pkt[1524];
         for (unsigned i = 0; i < len; i++) pkt[i] = rxbuf[(rx_off + 4 + i) & 8191u];
-        rx_off = (rx_off + len + 4 + 3) & ~3u;
+        // The ring contains both a four-byte header and the stripped FCS.
+        rx_off = (rx_off + len + 8 + 3) & ~3u;
         rx_off &= 8191u;
         outw((u16)(iobase + 0x38), (u16)((rx_off - 16) & 8191u));  // CAPR off by 16
         if (frame_ntp(pkt, len, want_ip, epoch)) got = 1;
@@ -320,7 +323,6 @@ static int poll_rx(const u8 *want_ip, unsigned *epoch) {
 static int SYSV net_ntp(unsigned *utc) {
     static const u8 servers[2][4] = { { 216, 239, 35, 0 }, { 162, 159, 200, 1 } };
     int gw = 0;
-    rx_off = 0;
     for (unsigned t = 0; t < 60 && !gw; t++) {
         if ((t % 15) == 0) send_arp();
         poll_rx(0, 0);
@@ -365,10 +367,10 @@ static int rtl8139_init(unsigned dev, unsigned fn, Net *n) {
 
     zero_bytes(rxbuf, sizeof rxbuf);
     outl((u16)(iobase + 0x30), (u32)(u64)rxbuf);            // RBSTART
-    outl((u16)(iobase + 0x44), 0x0000008fu);           // RCR: AB|AM|AP|AAP|WRAP
+    outl((u16)(iobase + 0x44), 0x0000000fu);           // RCR: AB|AM|AP|AAP, wrap at 8 KiB
     outw((u16)(iobase + 0x3c), 0);                     // IntrMask: polled
     outw((u16)(iobase + 0x3e), 0xffff);                // clear IntrStatus
-    outl((u16)(iobase + 0x37), 0x0c);                  // ChipCmd: Rx+Tx enable
+    outb((u16)(iobase + 0x37), 0x0c);                  // ChipCmd: Rx+Tx enable
     outl((u16)(iobase + 0x40), 0x03000700u);           // TCR: IFG96 + max DMA burst
     outb((u16)(iobase + 0xec), 0x3c);                  // TxThresh
 
