@@ -342,11 +342,73 @@ static void charge(void){
     elapsed[current]+=now-stamp;
     stamp=now;
 }
+// ---- Multicore bring-up ----------------------------------------------------
+// APs are woken with INIT-SIPI-SIPI and run a minimal idle loop in long mode
+// from the trampoline copied to 0x7000. Mailbox pages 0x600000+id*0x1000 and
+// AP stacks 0x611000+id*0x1000 stay identity mapped in every task CR3.
+extern u8 ap_tramp_start[],ap_tramp_end[],ap_pm32[],ap_lm64[];
+typedef struct { volatile unsigned online,apic,kind,pad; volatile u64 idle; } CpuMail;
+#define CPU_MAIL(id) ((volatile CpuMail*)(0x600000u+(id)*0x1000u))
+static unsigned cpuCount=1,cpuBspApic=0;
+void ap_main(unsigned id){
+    if(id>=SMP_MAX)id=SMP_MAX-1;
+    volatile CpuMail *m=CPU_MAIL(id);
+    m->apic=id;m->online=1;
+    for(;;)asm volatile("cli; hlt":::"memory");
+}
+static void apic_write(u32 off,u32 v){*(volatile u32*)(0xfee00000u+off)=v;}
+static u32 apic_read(u32 off){return *(volatile u32*)(0xfee00000u+off);}
+static void apic_send(unsigned id,u32 lo){
+    for(int i=0;i<100000 && (apic_read(0x300)&0x1000);i++);
+    apic_write(0x310,id<<24);apic_write(0x300,lo);
+    for(int i=0;i<100000 && (apic_read(0x300)&0x1000);i++);
+}
+static void cpu_delay(unsigned n){for(volatile unsigned i=0;i<n;i++)asm volatile("pause");}
+static void smp_init(void){
+    for(unsigned a=0x600000;a<0x61a000;a+=4)*(volatile u32*)a=0;
+    for(unsigned a=0x7000;a<0x8000;a+=4)*(volatile u32*)a=0;
+    copy((void*)0x7000,ap_tramp_start,(unsigned)(ap_tramp_end-ap_tramp_start));
+    *(volatile u32*)0x77e0=0x7000u+(u32)(ap_pm32-ap_tramp_start);
+    *(volatile u16*)0x77e4=0x08;
+    *(volatile u32*)0x77e8=0x7000u+(u32)(ap_lm64-ap_tramp_start);
+    *(volatile u16*)0x77ec=0x18;
+    *(volatile u16*)0x77f0=39;*(volatile u32*)0x77f2=0x7800;
+    volatile u64 *g=(volatile u64*)0x7800;
+    g[0]=0;g[1]=0x00cf9a000000ffffULL;g[2]=0x00cf92000000ffffULL;
+    g[3]=0x00af9a000000ffffULL;g[4]=0x00cf92000000ffffULL;
+    u32 lo,hi;asm volatile("rdmsr":"=a"(lo),"=d"(hi):"c"(0x1b));
+    lo=(lo&0xfff00000u)|0xfee00000u|0x800u;
+    asm volatile("wrmsr"::"c"(0x1b),"a"(lo),"d"(hi));
+    apic_write(0xf0,0x1ff);
+    cpuBspApic=(apic_read(0x20)>>24)&0xff;
+    volatile CpuMail *m0=CPU_MAIL(cpuBspApic<SMP_MAX?cpuBspApic:0);
+    m0->online=1;m0->apic=cpuBspApic;m0->kind=0;
+    cpuCount=1;
+    for(unsigned id=1;id<SMP_MAX;id++){
+        volatile CpuMail *m=CPU_MAIL(id);m->online=0;
+        apic_send(id,0x00004500u);cpu_delay(300000);
+        apic_send(id,0x00008500u);cpu_delay(300000);
+        apic_send(id,0x00004607u);cpu_delay(200000);
+        apic_send(id,0x00004607u);
+        int ok=0;
+        for(unsigned t=0;t<2000000;t++){if(m->online){ok=1;break;}asm volatile("pause");}
+        if(ok){m->kind=id<2?0:1;cpuCount++;}
+    }
+    stats.cpuCount=cpuCount;
+    for(unsigned i=0;i<SMP_MAX;i++){
+        stats.cpuKind[i]=cpuCount<=2?(i?1:0):(i<2?0:1);
+        stats.coreLoad[i]=0;
+    }
+    logline(cpuCount>=4?"SMP: 4 cores online (2P+2E)":cpuCount==1?"SMP: single core":"SMP: APs online");
+}
 static void sample(void){
     unsigned now=clock_now(),dt=now-period;
     if(!dt)return;
     stats.idleCPU=idle>=dt?100:idle*100u/dt;
     stats.cpu=100-stats.idleCPU;
+    stats.cpuCount=cpuCount;
+    for(unsigned i=0;i<SMP_MAX;i++)stats.coreLoad[i]=0;
+    if(cpuCount)stats.coreLoad[0]=stats.cpu;
     for(int i=0;i<COUNT;i++){
         stats.proc[i].cpu=elapsed[i]*100u/dt;
         elapsed[i]=0;
@@ -422,6 +484,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,addr,addr,0x83);
     map_page2m(p,0,0,0x83);
     map_page2m(p,0x200000,0x200000,0x83);
+    map_page2m(p,0x600000,0x600000,0x83); // AP mailboxes/stacks (SMP)
     // The 4 MiB user region spans two 2 MiB PDEs; pt[0..511] and pt[512..1023]
     // are the two page tables behind them.
     p->pd[0][BASE>>21]=(u64)&p->pt[0]|7;
@@ -1892,6 +1955,7 @@ void kmain(void){
     tables();acct_init();devices_init();svc_init();linux_vm_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
+    smp_init();
     create(0,VIDEO|INPUT|MODE|POWER,0,0);
     create(1,CLIENT|MANAGE,0,0);create(2,CLIENT,0,0);
     // int 48(KEY), require -1, then attempt OUT. Unexpected success hits UD2.

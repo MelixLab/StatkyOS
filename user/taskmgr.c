@@ -2,7 +2,7 @@
 // Pulse 0.5: Windows-style task manager (processes + performance).
 static Stats st;
 static u32 surface[TW*TH];
-static unsigned history[8][60],last,frames,reads,traffic,peak=10;
+static unsigned history[8][60],coreHistory[SMP_MAX][60],last,frames,reads,traffic,peak=10;
 static int view,metric,selected=-1;
 static unsigned confirm;
 static int pausable(void){return selected==2 || selected==3;}
@@ -72,6 +72,10 @@ static void update(void){
     unsigned dt=st.uptime-last;
     if(!dt)return;
     for(int k=0;k<8;k++)for(int j=0;j<59;j++)history[k][j]=history[k][j+1];
+    for(unsigned c=0;c<SMP_MAX;c++){
+        for(int j=0;j<59;j++)coreHistory[c][j]=coreHistory[c][j+1];
+        coreHistory[c][59]=st.coreLoad[c]>100?100:st.coreLoad[c];
+    }
     // Registered memory in use (kernel + framebuffers + live task slabs),
     // stored in tenths of MiB so the chart and labels share one unit.
     history[0][59]=st.cpu;
@@ -103,6 +107,21 @@ static void chart(int x,int y,int w,int h,int k,int large){
         for(int j=v+1;j<=h;j++)blend(x+i,y+j,colors[k],large?38-(j-v)*24/h:38);
         if(i){line(x+i-1,y+prev,x+i,y+v,colors[k]);if(large)line(x+i-1,y+prev-1,x+i,y+v-1,colors[k]);}
         prev=v;
+    }
+}
+// Per-logical-core history strip used by the multicore CPU overview.
+static void core_chart(int x,int y,int w,int h,int c){
+    if(w<8 || h<8)return;
+    u32 col=st.cpuKind[c]?0x008f86:BLUE;
+    for(int j=1;j<=2;j++)box(x,y+j*h/3,w,1,0,0xe7edf4);
+    int prev=h;
+    for(int i=0;i<w;i++){
+        unsigned a=i*59/(w-1),b=(i*59)%(w-1);
+        unsigned v=coreHistory[c][a]*(w-1-b)+coreHistory[c][a+(a<59)]*b;
+        int yy=h-2-(int)(v*(h-4)/((w-1)*100));
+        for(int j=yy+1;j<=h;j++)blend(x+i,y+j,col,28);
+        if(i)line(x+i-1,y+prev,x+i,y+yy,col);
+        prev=yy;
     }
 }
 static const char *busy_text(char *buf,unsigned percent,int active){
@@ -179,7 +198,25 @@ static void performance(void){
         putnum(pb,p,(st.memTotalKB)/1024," MiB");
         label(wx,130,pb,DIM,0);
     }
-    chart(246,162,565,158,k,1);
+    if(k==0){
+        unsigned n=st.cpuCount?st.cpuCount:1;
+        if(n>SMP_MAX)n=SMP_MAX;
+        int cols=n<=2?(int)n:(n<=4?2:4);
+        int rows=((int)n+cols-1)/cols;
+        int gap=10,pw=(565-gap*(cols-1))/cols,ph=(146-gap*(rows-1))/rows;
+        for(unsigned i=0;i<n;i++){
+            int x=246+(int)(i%cols)*(pw+gap),y=158+(int)(i/cols)*(ph+gap);
+            box(x,y,pw,ph,4,0xfbfcfd);
+            box(x,y,pw,1,0,LINE);box(x,y+ph-1,pw,1,0,LINE);
+            box(x,y,1,ph,0,LINE);box(x+pw-1,y,1,ph,0,LINE);
+            char b[28],ps[12];
+            int p=put(b,0,st.cpuKind[i]?"E-Core ":"P-Core ");putnum(b,p,i,"");
+            label(x+8,y+5,b,DIM,0);
+            putnum(ps,0,st.coreLoad[i],"%");
+            rlabel(x+pw-8,y+5,ps,INK,1);
+            core_chart(x+8,y+28,pw-16,ph-34,(int)i);
+        }
+    }else chart(246,162,565,158,k,1);
     if(k==1)num1(760,130,peak,units[k],DIM,0);
     else number(743,130,peak,units[k],DIM,0);
     label(244,327,"60 秒",DIM,0);label(800,327,"0",DIM,0);

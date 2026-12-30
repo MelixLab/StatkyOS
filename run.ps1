@@ -31,7 +31,7 @@ if (!$Qemu -or !(Test-Path -LiteralPath $Qemu)) {
 # VMware Workstation on this machine.
 if (!$Accel) { $Accel='tcg' }
 $cpu='qemu64,+rdrand'
-$opts=@('-machine','pc,vmport=on','-accel',$Accel,'-cpu',$cpu,'-m','512','-vga','vmware','-netdev','user,id=n0','-device','rtl8139,netdev=n0')
+$opts=@('-machine','pc,vmport=on','-accel',$Accel,'-cpu',$cpu,'-smp','4','-m','512','-vga','vmware','-netdev','user,id=n0','-device','rtl8139,netdev=n0')
 $firmware=Join-Path (Split-Path -Parent $Qemu) "share"
 if (Test-Path "$firmware\bios-256k.bin") { $opts+=@("-L",$firmware) }
 if ($Rom) { $opts+=@('-bios','build/test.rom') }

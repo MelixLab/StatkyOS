@@ -4,6 +4,8 @@ typedef unsigned short u16;
 typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef long long s64;
+// Logical CPU table exposed to Pulse and the scheduler.
+enum { SMP_MAX=8 };
 enum { WIDTH=1152, HEIGHT=720, BASE=0x4000000, SIZE=0x400000,
        CANVAS=BASE+SIZE, BACK=CANVAS+SIZE, TM=BACK+SIZE, PAD=TM+SIZE,
        TW=844, TH=464, ATLAS=PAD+SIZE, FW=842,FH=462, NW=524, NH=362,
@@ -295,6 +297,11 @@ typedef struct {
     // Self-drawn title strip: x offset from which the strip drags the window.
     // Zero keeps the compositor's legacy behaviour.
     unsigned styleDrag[TASK_SLOTS];
+    // Multicore topology and real per-core utilisation samples (0..100).
+    // cpuKind: 0 = performance core (P-core), 1 = efficiency core (E-core).
+    unsigned cpuCount;
+    unsigned cpuKind[SMP_MAX];
+    unsigned coreLoad[SMP_MAX];
 } Stats;
 typedef struct {
     unsigned year,month,day,hour,minute,second,weekday;

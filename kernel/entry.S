@@ -134,3 +134,65 @@ emergency: .incbin "build/emergency.bin"
 .balign 4
 .global font
 font: .incbin "build/rescue-font.bin"
+
+# ---- AP bootstrap trampoline ------------------------------------------------
+# Copied to physical 0x7000 and started with SIPI vector 0x07. Runs in real
+# mode with CS base 0x7000, switches to flat 32-bit protected mode, then long
+# mode using the already-present boot page tables at 0x8000. All absolute
+# operands below are fixed addresses inside the copied page / mailbox area.
+.section .rodata
+.balign 16
+.global ap_tramp_start, ap_tramp_end, ap_pm32, ap_lm64
+ap_tramp_start:
+.code16
+    cli
+    xor %ax,%ax
+    mov %ax,%ds
+    mov %ax,%es
+    mov %ax,%ss
+    mov $0x6800,%sp
+    lgdt 0x77f0
+    mov %cr0,%eax
+    or $1,%eax
+    mov %eax,%cr0
+    ljmpl *0x77e0
+ap_pm32:
+.code32
+    mov $0x10,%ax
+    mov %ax,%ds
+    mov %ax,%es
+    mov %ax,%ss
+    mov %cr4,%eax
+    or $0x20,%eax
+    mov %eax,%cr4
+    mov $0x8000,%eax
+    mov %eax,%cr3
+    mov $0xc0000080,%ecx
+    rdmsr
+    or $0x100,%eax
+    wrmsr
+    mov %cr0,%eax
+    or $0x80000001,%eax
+    mov %eax,%cr0
+    ljmp *0x77e8
+ap_lm64:
+.code64
+    mov $0x20,%ax
+    mov %ax,%ds
+    mov %ax,%es
+    mov %ax,%ss
+    mov $0xfee00020,%edx
+    mov (%rdx),%eax
+    shr $24,%eax
+    and $7,%eax
+    mov %eax,%edi
+    shl $12,%rax
+    add $0x611000,%rax
+    mov %rax,%rsp
+    xor %ebp,%ebp
+    movabs $ap_main,%rax
+    call *%rax
+1:  cli
+    hlt
+    jmp 1b
+ap_tramp_end:
