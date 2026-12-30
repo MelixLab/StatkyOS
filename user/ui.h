@@ -2,9 +2,9 @@
 #include "../abi.h"
 #include "iconlib.h"
 extern const u8 font[];
-// Statky UI Kit: one shared design system for every native window and flyout.
-// Applications draw into off-screen surfaces; Prism owns window chrome,
-// composition, shadows, system borders and presentation.
+// Statky Native UI (SUI): tiny immediate-mode C drawing layer. Windows and
+// native apps draw directly without an external toolkit, much like Win32/GDI.
+// Higher-level WinUI-style components live in statdesign.h.
 enum { INK=0x202124, DIM=0x565b61, LINE=0xe5e6e8, PANEL=0xf5f6f8, ACTIVE=0xe5f1fc, BLUE=0x0067c0, WHITE=0xffffff, GREEN=0x078e79 };
 enum {
     UI_RADIUS=10,        // system window corner radius
@@ -39,9 +39,6 @@ static u32 mix(u32 a,u32 b,unsigned t){
 // on every repaint. The result only depends on (radius,x,y), so precompute it
 // once per module (17^3 bytes) instead of making cards and scrolling CPU-bound.
 static u8 ui_cov[17][17][17];
-// Lift 4-bit glyph coverage along a soft gamma curve. Linear expansion makes
-// thin Noto strokes look brittle on 1x panels; this is grayscale smoothing.
-static const u8 ui_glyph_alpha[16]={0,66,93,114,132,148,162,175,187,198,208,218,227,236,245,255};
 static int ui_ready;
 static int coverage_raw(int x,int y,int r){
     if(x>=r || y>=r)return 256;
@@ -167,8 +164,8 @@ static int label(int x,int y,const char *s,u32 color,int size){
         }else{
             for(int j=0;j<h;j++)for(int i=0;i<w;i+=2){
                 int a=*p++;
-                if(a&240)blend(x+i,y+j,color,ui_glyph_alpha[a>>4]);
-                if(a&15)blend(x+i+1,y+j,color,ui_glyph_alpha[a&15]);
+                if(a&240)blend(x+i,y+j,color,(a>>4)*17);
+                if(a&15)blend(x+i+1,y+j,color,(a&15)*17);
             }
         }
         x+=advance;

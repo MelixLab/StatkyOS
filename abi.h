@@ -29,6 +29,12 @@ typedef struct {
 typedef struct {u32 vol,inode,instance;AppArt art;} ArtQuery;
 #define ART_MAGIC 0x31545241u
 #define ART_DYNAMIC 0x80000000u
+// Floating shell islands shared by Desktop.stx (paints BACK) and Prism.stx
+// (composites icons and hover feedback on top of BACK).
+#define DOCK_BOTTOM 14
+#define DOCK_H 56
+#define STATUS_W 148
+#define STATUS_H 44
 enum { STORE_SOURCE, STORE_INSTALLED, STORE_ADD, STORE_REMOVE, STORE_RUN, STORE_SEND, STORE_RECEIVE, STORE_DOWNLOAD, STORE_STAGE, STORE_PUBLISH, STORE_OPEN, STORE_READ, STORE_DATA, STORE_LIST };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过

@@ -3,6 +3,7 @@
 // system border (or honours STYLE_BORDERLESS), the dock, flyouts and pointer.
 // The desktop shell only paints the wallpaper and taskbar into BACK.
 #include "ui.h"
+#include "statdesign.h"
 #include "recovery.h"
 typedef struct { int x,y,w,h,visible; unsigned seen; int max; } Window;
 typedef struct { char text[64]; } Notif;
@@ -199,24 +200,34 @@ static void date_text(char *out){
     n=appnum(out,n,d);n=sapp(out,n," 日 星期");
     sapp(out,n,wdname[weekday_of(y,m,d)]);
 }
-static int dock_step(void){return clamp((sw-212)/(dockCount+1),18,50);}
+// Floating dock layout: a separate system island (start button) beside a long
+// frosted app island, both detached from the screen edges like macOS.
+#define DOCK_GAP 14
+#define DOCK_PAD 10
+static int dock_top_y(void){return sh-DOCK_BOTTOM-DOCK_H;}
+static int dock_step(void){
+    int avail=sw-68-DOCK_GAP-20-24;
+    int step=(dockCount>0?avail/dockCount:48);
+    return clamp(step,32,48);
+}
+static int dock_sys_w(void){return 68;}
+static int dock_app_w(void){return dockCount*dock_step()+DOCK_PAD*2;}
+static int dock_sys_x(void){
+    int total=dock_sys_w()+DOCK_GAP+dock_app_w();
+    int x=(sw-total)/2;if(x<8)x=8;
+    return x;
+}
+static int dock_app_x(void){return dock_sys_x()+dock_sys_w()+DOCK_GAP;}
 static void dock_metrics(int *bx,int *by,int *bw){
-    *bw=(dockCount+1)*dock_step();
-    *bx=(sw-*bw)/2;
-    *by=sh-52;
+    *bw=dock_app_w();*bx=dock_app_x();*by=dock_top_y();
 }
-// Dock slots: Start button followed by seven applications.
-static int dock_slot_x(int slot){
-    int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    return bx+slot*dock_step()+dock_step()/2-24;
-}
-static int dock_icon_x(int i){return dock_slot_x(i+1);}
-static int dock_start_x(void){return dock_slot_x(0);}
+static int dock_icon_x(int i){return dock_app_x()+DOCK_PAD+i*dock_step();}
+static int dock_start_x(void){return dock_sys_x()+(dock_sys_w()-48)/2;}
 static void dock_center(int id,int *cx,int *cy){
-    int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    for(int i=0;i<dockCount;i++)if(dock[i]==id){*cx=dock_icon_x(i)+24;*cy=by+26;return;}
-    *cx=sw/2;*cy=sh-48;
+    for(int i=0;i<dockCount;i++)if(dock[i]==id){*cx=dock_icon_x(i)+24;*cy=dock_top_y()+DOCK_H/2;return;}
+    *cx=sw/2;*cy=dock_top_y()+DOCK_H/2;
 }
+static int work_bottom(void){return sh-DOCK_BOTTOM-DOCK_H-10;}
 // Windows 11 style bottom-right tray: network line icon, then the clock. The
 // control centre and power menu moved to the taskbar right-click menu.
 static int statusHot,netHot;
@@ -237,9 +248,11 @@ static void menu_metrics(int *x,int *y,int *w,int *h){
 // taskbar right-click menu.
 // Tray layout: clock right-aligned at sw-20 (width 36), network glyph sits
 // directly to its left with a 4px gap.
+static int status_x(void){return sw-18-STATUS_W;}
+static int status_y(void){return sh-DOCK_BOTTOM-STATUS_H;}
 static void status_net_rect(int *x,int *w){
     *w=44;
-    *x=sw-20-36-4-*w;
+    *x=status_x()+6;
 }
 static int status_net_rect_x(void){int x,w;status_net_rect(&x,&w);return x;}
 // Network flyout opened by clicking the network icon in the tray.
@@ -249,7 +262,7 @@ static void netmenu_metrics(int *x,int *y,int *w,int *h){
     *w=268;*h=172;
     int nx,nw;status_net_rect(&nx,&nw);
     *x=clamp(nx+24-*w/2,6,sw-*w-6);
-    *y=sh-62-*h;
+    *y=status_y()-*h-10;
 }
 static void render_netmenu(void){
     int x,y,w,h;netmenu_metrics(&x,&y,&w,&h);
@@ -281,15 +294,17 @@ static void render_netmenu(void){
     frameOwner=-1;
 }
 static void render_status(void){
-    // The shell paints the taskbar; the compositor only draws tray hover.
+    // The desktop shell paints the floating status island into BACK; the
+    // compositor adds hover affordances after windows are composed.
     char tb[16];clock_text(tb,0);
     int tw=text_w(tb,14,8)-4;
-    int tx=sw-20-tw;
+    int tx=status_x()+STATUS_W-14-tw;
     int nx,nw;status_net_rect(&nx,&nw);
-    int h=statusHot=hit(mx,my,tx-4,sh-39,tw+12,26);
-    if(h)box(tx,sh-10,tw,2,1,BLUE);
-    int nh=netHot=hit(mx,my,nx,sh-39,nw,26);
-    if(nh)box(nx+10,sh-10,24,2,1,BLUE);
+    int sy=status_y();
+    int h=statusHot=hit(mx,my,tx-4,sy+4,tw+12,36);
+    if(h)box(tx,sy+STATUS_H-7,tw,2,1,BLUE);
+    int nh=netHot=hit(mx,my,nx,sy+4,nw,36);
+    if(nh)box(nx+10,sy+STATUS_H-7,24,2,1,BLUE);
 }
 static int cursorOn;
 static void cursor(int draw){
@@ -401,7 +416,7 @@ static int browser_win(Window *p){
     return i>=APP_FIRST && i<TASK_SLOTS && (i==BROWSER_SLOT || apps.slot[i].window.icon==21);
 }
 static int chrome_h(Window *p){return ((p-win)==10 || browser_win(p))?0:46;}
-static int win_h(Window *p){return p->max?(sh-52):scaled(p->h+chrome_h(p));}
+static int win_h(Window *p){return p->max?work_bottom():scaled(p->h+chrome_h(p));}
 static void toggle_max(int i){
     Window *p=win+i;
     if(!p->visible || animKind[i])return;
@@ -512,15 +527,24 @@ static void draw_window_shadow(int x,int y,int w,int h,int r,Window *cover,int s
     if(x0>=x1 || y0>=y1 || strength<=0)return;
     int cx0=x+r,cx1=x+w-r-1,cy0=sy+r,cy1=sy+h-r-1;
     for(int py=y0;py<y1;py++){
-        if(py>=y && py<y+h){
-            if(cover && py>=win_y(cover)+8 && py<win_y(cover)+win_h(cover)-8)continue;
-        }
         for(int px=x0;px<x1;px++){
-            if(px>=x && px<x+w && py>=y && py<y+h)continue;
             if(cover && px>=win_x(cover)+8 && px<win_x(cover)+win_w(cover)-8 &&
                py>=win_y(cover)+8 && py<win_y(cover)+win_h(cover)-8)continue;
             int d;
-            if(px<x && py>=cy0 && py<cy1+1)d=x-px;
+            if(px>=x && px<x+w && py>=sy && py<sy+h){
+                // Inside the shifted rectangle only rounded corner cut-outs lie
+                // outside the silhouette. Shade them too, otherwise a rounded
+                // window shows bright square notches where it meets its shadow.
+                int dx=0,dy=0;
+                if(px<x+r)dx=px-(x+r);
+                else if(px>=x+w-r)dx=px-(x+w-r-1);
+                if(py<sy+r)dy=py-(sy+r);
+                else if(py>=sy+h-r)dy=py-(sy+h-r-1);
+                if(!dx || !dy)continue;
+                int dist=isqrt(dx*dx+dy*dy);
+                if(dist<=r)continue;
+                d=dist-r;
+            }else if(px<x && py>=cy0 && py<cy1+1)d=x-px;
             else if(px>=x+w && py>=cy0 && py<cy1+1)d=px-(x+w-1);
             else if(py<sy && px>=cx0 && px<cx1+1)d=sy-py;
             else if(py>=sy+h && px>=cx0 && px<cx1+1)d=py-(sy+h-1);
@@ -595,15 +619,13 @@ static void draw_window(int i,Window *cover){
         u32 ink=INK;
         draw_app(16,11,i,24);
         label(49,11,title_of(i),ink,1);
-        if(!kind && light && control){
-            int close=control==2;
-            ui_border_rect(w-(close?46:88),7,34,32,9,close?0xffe4e8:0xe4e9f1,close?0xf1c4cb:0xd5dce8);
-        }
         box(w-77,23,12,1,0,ink);
         for(int j=-5;j<=5;j++){
             dot(w-29+j,23+j,ink);dot(w-29+j,23-j,ink);
         }
-        box(0,45,w,1,0,LINE);
+        // Keep each application's original title-bar grammar: only fused
+        // surfaces and the file viewer ask for a hairline under the title.
+        if((fused && i!=5) || i==7)box(0,45,w,1,0,LINE);
         }
     }
     // A cached frame lives on `pixels == frame`; restore the canvas target.
@@ -713,14 +735,14 @@ static void anim_rect(int i,unsigned tt,int *x0,int *y0,int *x1,int *y1){
     *x0=ccx-dw/2-m;*y0=ccy-dh/2+dyOff-m;*x1=ccx-dw/2+dw+m;*y1=ccy-dh/2+dyOff+dh+m;
 }
 static int dock_hover(int x,int y){
-    int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    if(!hit(x,y,bx+dock_step(),by,dockCount*dock_step(),52))return -1;
-    return (x-bx)/dock_step()-1;
+    int ax=dock_app_x(),by=dock_top_y(),step=dock_step();
+    int x0=ax+DOCK_PAD,x1=x0+dockCount*step;
+    if(y<by || y>=by+DOCK_H || x<x0 || x>=x1)return -1;
+    int i=(x-x0)/step;
+    return i>=0 && i<dockCount?i:-1;
 }
 static int start_hover(int x,int y){
-    int sx=dock_start_x();
-    int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    return hit(x,y,sx+24-dock_step()/2,by+4,dock_step(),44);
+    return hit(x,y,dock_sys_x(),dock_top_y(),dock_sys_w(),DOCK_H);
 }
 static void render_desktop(void){
     target(canvas,sw,sh);
@@ -741,23 +763,33 @@ static void render_desktop(void){
     }
     for(int i=0;i<ORDER_N;i++)
         draw_window(order[i],win+order[i]==cover?0:cover);
-    if(damOn && damY1<=sh-54 && hover<0)return;
-    int bx,by,bw;dock_metrics(&bx,&by,&bw);
-    int size=clamp(dock_step()-4,14,36),tile=size+4;
+    int by=dock_top_y();
+    if(damOn && damY1<=by-SHADOW_R && hover<0)return;
+    int sx=dock_sys_x(),swd=dock_sys_w(),ax=dock_app_x(),aw=dock_app_w();
+    // Two independent frosted capsules, detached from the bottom edge and
+    // separated by a small gap: system launcher island + application island.
+    draw_window_shadow(sx,by,swd,DOCK_H,16,0,170);
+    draw_window_shadow(ax,by,aw,DOCK_H,16,0,160);
+    sk_glass_panel(sx,by,swd,DOCK_H,16,196,0xcfdae8);
+    sk_glass_panel(ax,by,aw,DOCK_H,16,188,0xcfdae8);
+    int size=clamp(dock_step()-10,24,36),tile=44;
+    int cy=by+DOCK_H/2;
     for(int i=0;i<dockCount;i++){
         int x=dock_icon_x(i),id=dock[i];
         int running=id!=4 && win[id].visible;
-        int rise=(lift[i]*4+3)/7;
-        if(hover==i || (running && focus==id))box(x+24-tile/2,by+5-rise/2,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
-        draw_app(x+24-size/2,by+26-size/2-rise,id,size);
+        int rise=(lift[i]*6+3)/7;
+        if(hover==i)ui_border_rect(x+24-tile/2,cy-tile/2-rise/2,tile,tile,12,0xffffff,0xcfdcea);
+        draw_app(x+24-size/2,cy-size/2-rise,id,size);
         if(running){
-            int w=focus==id?16:6;
-            box(x+24-w/2,by+44,w,3,1,focus==id?BLUE:0x838c96);
+            int w=focus==id?14:5;
+            box(x+24-w/2,by+DOCK_H-9,w,3,1,focus==id?BLUE:0x7f8b99);
         }
     }
-    int sx=dock_start_x();
-    if(startOpen || start_hover(mx,my))box(sx+24-tile/2,by+5,tile,42,5,WHITE);
-    icon(sx+24-size/2,by+26-size/2,0,size);
+    if(startOpen || start_hover(mx,my)){
+        int scx=sx+swd/2;
+        ui_border_rect(scx-tile/2,cy-tile/2,tile,tile,12,0xffffff,0xcfdcea);
+    }
+    icon(sx+(swd-size)/2,cy-size/2,0,size);
     if(hover>=0 && lift[hover]>=4){
         int x=dock_icon_x(hover),id=dock[hover];
         int w=id>=PKG_SLOT0?text_w(title_of(id),14,8)+26:id==2?54:id==4?84:id==5?66:id==6?54:id==10?42:98;
@@ -768,7 +800,6 @@ static void render_desktop(void){
         box(tx,ty,w,33,11,0x17233b);
         label(tx+13,ty+5,title_of(id),WHITE,0);
     }
-
 }
 // Control centre flyout. Drawn into `frame` first, then composited onto the
 // canvas with a slide-up + fade animation as it opens and closes.
@@ -790,7 +821,7 @@ static void draw_cc(void){
     for(int k=0;k<6;k++){
         int col=k%2,row=k/2;
         int x=24+col*(tw+12),y=52+row*(th+10);
-        ui_card(x,y,tw,th,UI_CARD_RADIUS,0xf4f7fd,0xdde4ef);
+        sk_card(x,y,tw,th,UI_CARD_RADIUS,skTheme.card,0xdde4ef);
         u32 accent=BLUE;
         if(k==2 || k==3)accent=0x008f86;
         if(k==4)accent=0x8651db;
@@ -994,7 +1025,7 @@ static void start_metrics(int *x,int *y,int *w,int *h){
     *x=(sw-*w)/2;
     if(*x<12)*x=12;
     if(*x+*w>sw-12)*x=sw-12-*w;
-    *y=sh-52-*h-10;
+    *y=dock_top_y()-*h-12;
 }
 static int start_cell_w(void){return (SM_W-40)/3;}
 static int start_cell_xy(int k,int *cx,int *cy){
@@ -1036,7 +1067,7 @@ static void draw_start_menu(int w,int h){
     int cw=start_cell_w();
     for(int k=0;k<n && k<START_N;k++){
         int lx=20+(k%3)*cw,ly=108+(k/3)*100;
-        if(k==startHov)ui_card(lx+4,ly,cw-8,88,UI_CARD_RADIUS,0xedf4ff,0xc4d8f7);
+        if(k==startHov)sk_card(lx+4,ly,cw-8,88,UI_CARD_RADIUS,0xedf4ff,0xc4d8f7);
         draw_app(lx+cw/2-24,ly+8,ids[k],48);
         int tw=text_w(title_of(ids[k]),14,8);
         label(lx+(cw-tw)/2,ly+62,title_of(ids[k]),k==startHov?BLUE:INK,0);
@@ -1051,7 +1082,7 @@ static void draw_start_menu(int w,int h){
         int px,py;start_pw_box(&px,&py);
         int x,y,pw,ph;start_metrics(&x,&y,&pw,&ph);
         int lx=px-x,ly=py-y;
-        ui_card(lx-1,ly-1,126,124,14,WHITE,0xc9d5ea);
+        sk_card(lx-1,ly-1,126,124,14,WHITE,0xc9d5ea);
         const char *items[]={"锁屏","重启","关机"};
         for(int k=0;k<3;k++){
             int ry=ly+6+k*36;
@@ -1164,7 +1195,7 @@ static void render_switcher(void){
     label(84,16,title_of(swTarget),INK,1);
     label(84,46,"Alt+Tab 切换窗口",DIM,0);
     target(canvas,sw,sh);
-    int x=(sw-w)/2,y=sh-52-h-76;
+    int x=(sw-w)/2,y=dock_top_y()-h-76;
     int alpha=fade*ein/256;
     if(alpha>0)scaled_window(x,y,w,h,alpha,w,h);
     frameOwner=-1;
@@ -1184,7 +1215,7 @@ static void render_toast(void){
     label(16,10,"通知",DIM,0);
     label(16,32,toastText,INK,1);
     target(canvas,sw,sh);
-    int x=sw-w-18+(256-e)*w/256+slide, y=sh-52-h-14;
+    int x=sw-w-18+(256-e)*w/256+slide, y=dock_top_y()-h-16;
     if(alpha>0)scaled_window(x,y,w,h,alpha,w,h);
     frameOwner=-1;
 }
@@ -1242,7 +1273,7 @@ static void sync_apps(void){
                 w->w=a->window.w;w->h=a->window.h;
                 w->max=0;
                 w->x=clamp((sw-win_w(w))/2+20*((i-APP_FIRST)%6),0,sw-win_w(w));
-                w->y=clamp((sh-54-win_h(w))/2+20*((i-APP_FIRST)%6),0,sh-54-win_h(w));
+                w->y=clamp((work_bottom()-win_h(w))/2+20*((i-APP_FIRST)%6),0,work_bottom()-win_h(w));
                 w->visible=0;frameOwner=-1;
                 // The WebDeck browser host starts with the desktop but does not
                 // open a window on its own; the dock (or opening a .html file)
@@ -1374,7 +1405,7 @@ static void layout_windows(int oldW,int oldH,int oldScale){
         int prevH=((p->h+chrome_h(p))*oldScale+512)/1024;
         // p->x/p->y always hold the restored (non-maximised) position.
         p->x=remap_axis(p->x,oldW-prevW,sw-scaled(p->w));
-        p->y=remap_axis(p->y,oldH-54-prevH,sh-54-scaled(p->h+chrome_h(p)));
+        p->y=remap_axis(p->y,oldH-DOCK_BOTTOM-DOCK_H-10-prevH,sh-DOCK_BOTTOM-DOCK_H-10-scaled(p->h+chrome_h(p)));
     }
     drag=0;
 }
@@ -1694,7 +1725,7 @@ void app(void){
         if(netmenu){
             if(clicked){
                 int x,y,w,h;netmenu_metrics(&x,&y,&w,&h);
-                if(!hit(mx,my,x,y,w,h) || hit(mx,my,status_net_rect_x(),sh-39,44,26)){
+                if(!hit(mx,my,x,y,w,h) || hit(mx,my,status_net_rect_x(),status_y()+4,44,36)){
                     netmenu=0;refresh=1;
                 }
             }
@@ -1727,8 +1758,8 @@ void app(void){
         if(start_hover(mx,my)!=start_hover(px,py))refresh=1;
         {
             char tb[16];clock_text(tb,0);int tw=text_w(tb,14,8)-4;
-            int tx=sw-20-tw,nx,nw;status_net_rect(&nx,&nw);
-            if(statusHot!=hit(mx,my,tx-4,sh-39,tw+12,26) || netHot!=hit(mx,my,nx,sh-39,nw,26))refresh=1;
+            int tx=status_x()+STATUS_W-14-tw,nx,nw;status_net_rect(&nx,&nw);
+            if(statusHot!=hit(mx,my,tx-4,status_y()+4,tw+12,36) || netHot!=hit(mx,my,nx,status_y()+4,nw,36))refresh=1;
         }
         for(int i=0;i<dockCount;i++){
             int diff=(i==hover?7:0)-lift[i];
@@ -1758,7 +1789,7 @@ void app(void){
                 rclick=0;
             }else if(start_hover(mx,my)){
                 open_start();refresh=1;rclick=0;
-            }else if(my>=sh-52 && netHot){netmenu=!netmenu;if(netmenu)netmenuAt=st.uptime;refresh=1;}
+            }else if(my>=status_y() && netHot){netmenu=!netmenu;if(netmenu)netmenuAt=st.uptime;refresh=1;}
             else click();
             rclick=0;
         }
@@ -1768,7 +1799,7 @@ void app(void){
         if(drag && win[drag].max)drag=0;
         if(drag && old!=m && win[drag].visible){
             Window *p=win+drag;
-            int hi=sh-54-win_h(p);if(hi<0)hi=0;
+            int hi=work_bottom()-win_h(p);if(hi<0)hi=0;
             int nx=clamp(mx-dx,0,sw-win_w(p)),ny=clamp(my-dy,0,hi);
             if(nx!=p->x || ny!=p->y){
                 // Rebuild the union of the old and new window boxes (including
@@ -1818,7 +1849,7 @@ void app(void){
             if(panel)dam_add(cc_px()-32,cc_py()-20,cc_px()+cc_pw()+32,cc_py()+cc_ph()+36);
             if(topmenu){int x,y,w,h;menu_metrics(&x,&y,&w,&h);dam_add(x-32,y-24,x+w+32,y+h+36);}
             if(netmenu){int x,y,w,h;netmenu_metrics(&x,&y,&w,&h);dam_add(x-32,y-24,x+w+32,y+h+36);}
-            if(toast_on())dam_add(sw-360,sh-52-64-32,sw,sh);
+            if(toast_on())dam_add(sw-380,dock_top_y()-64-40,sw,sh);
             if(damOn && old!=m){
                 dam_add(px-4,py-4,px+32,py+36);
                 dam_add(mx-4,my-4,mx+32,my+36);

@@ -72,24 +72,20 @@ static void clock_text(char *out){
         out[3]='0'+mm/10;out[4]='0'+mm%10;out[5]=0;
     }
 }
-static int status_net_rect_x(void){return sw-20-36-4-44;}
+static int status_net_rect_x(void){return sw-18-STATUS_W+6;}
 static void taskbar(void){
-    for(int x=0;x<sw;x++){
-        int p=x*MICA_STEPS*256/sw,k=p>>8;
-        u32 color=mix(tint[k],tint[k+1],p&255);
-        for(int j=0;j<BAR_HEIGHT;j++){
-            unsigned seed=(unsigned)(j*sw+x)*0x9e3779b9u;
-            int grain=((seed^(seed>>16))*0x85ebca6bu)>>30;
-            back[(sh-BAR_HEIGHT+j)*sw+x]=mix(color,0xfafafb,j?226+grain-j/14:247);
-        }
-    }
+    // No full-width taskbar strip: the clock/network tray lives in its own
+    // floating frosted pill at the bottom-right, matching the detached dock.
+    int sx=sw-18-STATUS_W, sy=sh-DOCK_BOTTOM-STATUS_H;
+    ui_border_rect(sx,sy,STATUS_W,STATUS_H,16,0xf8fafc,0xcfdae8);
     char tb[16];clock_text(tb);
     // ':' advances 4px, the other glyphs 8px: subtract the 4px overcount.
     int tw=text_w(tb,14,8)-4;
-    label(sw-20-tw+2,sh-37,tb,INK,0);
+    int tx=sx+STATUS_W-14-tw;
+    label(tx+2,sy+(STATUS_H-18)/2,tb,INK,0);
     int id=19;
     if(st.netPresent)id=st.netLink?20:18;
-    icon(status_net_rect_x()+12,sh-36,id,20);
+    icon(status_net_rect_x()+12,sy+12,id,20);
 }
 static unsigned net_sig(void){
     return (st.netPresent?1u:0)|(st.netLink?2u:0)|((unsigned)st.netSpeed<<2)|(st.netTimeOk?0x80000000u:0);
