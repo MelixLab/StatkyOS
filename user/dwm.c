@@ -688,7 +688,7 @@ static void anim_rect(int i,unsigned tt,int *x0,int *y0,int *x1,int *y1){
         int tx=win_x(p),ty=win_y(p),tw=win_w(p),th=win_h(p);
         int x=animX[i]+(tx-animX[i])*e/256,y=animY[i]+(ty-animY[i])*e/256;
         int dw=animW[i]+(tw-animW[i])*e/256,dh=animH[i]+(th-animH[i])*e/256;
-        *x0=x-8;*y0=y-8;*x1=x+dw+8;*y1=y+dh+8;return;
+        *x0=x-SHADOW_R-6;*y0=y-SHADOW_R-6;*x1=x+dw+SHADOW_R+6;*y1=y+dh+SHADOW_R+SHADOW_Y+6;return;
     }
     int cx,cy;dock_center(i,&cx,&cy);
     int wc=win_x(p)+w/2,hc=win_y(p)+h/2;
@@ -709,7 +709,7 @@ static void anim_rect(int i,unsigned tt,int *x0,int *y0,int *x1,int *y1){
     int dw=w*scale/256,dh=h*scale/256;
     if(dw<8)dw=8;
     if(dh<8)dh=8;
-    int m=6;
+    int m=SHADOW_R+6;
     *x0=ccx-dw/2-m;*y0=ccy-dh/2+dyOff-m;*x1=ccx-dw/2+dw+m;*y1=ccy-dh/2+dyOff+dh+m;
 }
 static int dock_hover(int x,int y){
@@ -1797,9 +1797,17 @@ void app(void){
                 for(int k=0;k<ORDER_N-1 && active;k++)if(animKind[order[k]])active=0;
             }
             if(active){
-                if(oldAnim==active){dam_add(ax,ay,bx,by);}
-                anim_rect(active,st.uptime-anim[active],&ax,&ay,&bx,&by);
-                if(damOn)dam_add(ax,ay,bx,by);
+                if(oldAnim==active){
+                    dam_add(ax,ay,bx,by);
+                    anim_rect(active,st.uptime-anim[active],&ax,&ay,&bx,&by);
+                    if(damOn)dam_add(ax,ay,bx,by);
+                }else{
+                    // First frame of a new animation: rebuild the whole desktop
+                    // once so any just-dismissed flyout underneath cannot remain.
+                    dam_clear();
+                    anim_rect(active,st.uptime-anim[active],&ax,&ay,&bx,&by);
+                }
+                oldAnim=active;
             }else oldAnim=0;
             // Flyouts slide/fade above the desktop: recompose only their
             // footprint (with shadow margin) from BACK + windows first.
