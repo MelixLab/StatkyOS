@@ -22,23 +22,45 @@ typedef struct {
 typedef struct {u32 type,flags;u64 offset,va,pa,file,mem,align;} Segment;
 // Map ELF segments through a temporary supervisor mapping. Keep addresses
 // from the file virtual until validated against their own PT_LOAD segment.
-extern unsigned linux_image_begin(unsigned);
+extern unsigned linux_image_begin(unsigned,int);
+extern int linux_record_segment(unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned);
+extern int linux_prefetch(unsigned,unsigned);
+static int wide;
+static char interpreter[104];
+unsigned linux_entry_va,linux_at_base;
+// PT_INTERP is resolved only on the system volume inside /Linux.
+static int read_interpreter(unsigned vol,unsigned node,unsigned size,const Segment *ph){
+    unsigned n=ph->file;
+    if(interpreter[0] || ph->file<3 || ph->file>sizeof interpreter-6 ||
+       ph->offset>size || ph->file>size-ph->offset)return 0;
+    const char prefix[]="/Linux";
+    for(unsigned j=0;j<6;j++)interpreter[j]=prefix[j];
+    char *path=interpreter+6;
+    if(fs_read_at(vol,node,ph->offset,(u8*)path,n)<0 || path[0]!='/' || path[n-1])return 0;
+    for(unsigned j=1;j<n-1;j++){
+        if((u8)path[j]<32 || path[j]==92 || path[j]==':' ||
+           (path[j-1]=='/' && (path[j]=='.' || path[j]=='/')))return 0;
+    }
+    return path[n-2]!='/';
+}
 extern int linux_image_segment(unsigned,unsigned,unsigned);
-enum { MAX_OBJECTS=24, MAX_SEGMENTS=48 };
+enum { MAX_OBJECTS=64, MAX_SEGMENTS=48 };
 typedef struct {
     u32 bias,nsym,dynamic,ndyn,strtab,strsz,symtab,rela,relasz,plt,pltsz;
     unsigned count;
     Segment seg[MAX_SEGMENTS];
     char name[64];
 } Object;
-static Object objects[MAX_OBJECTS];
+static Object objects[MAX_OBJECTS] __attribute__((section(".linuxvm")));
 static unsigned object_count,alias,image_base,image_limit;
 static u32 checked(Object *obj,u64 addr,u64 size,unsigned flags){
     if(!size)return 0;
     for(unsigned i=0;i<obj->count;i++){
         Segment *s=obj->seg+i;
         if(s->type!=1 || (s->flags&flags)!=flags || addr<s->va || size>s->mem || addr-s->va>s->mem-size)continue;
-        return alias+(u32)addr+obj->bias-image_base;
+        unsigned off=(u32)(addr+obj->bias-image_base);
+        if(wide && !linux_prefetch(off,size))return 0;
+        return alias+off;
     }
     return 0;
 }
@@ -147,24 +169,31 @@ static int load_object(Object *o,unsigned vol,unsigned node,unsigned size,const 
     int exec=0,loaded=0;
     for(unsigned i=0;i<o->count;i++){
         Segment *s=o->seg+i;
+        if(s->type==3 && o!=objects)return 0;
         if(s->type!=1)continue;
         if(s->file>s->mem || s->offset>size || s->file>size-s->offset)return 0;
         if(!s->mem)continue;
         if(s->va>=image_limit || (s->flags&3)==3 || ((s->va^s->offset)&4095))return 0;
         u64 va=s->va+o->bias;
         if(va<base || va>=image_limit || s->mem>image_limit-va)return 0;
-        if(!linux_image_segment(va-image_base,s->mem,s->flags))return 0;
-        if(s->file && fs_read_at(vol,node,s->offset,(u8*)(u64)(alias+va-image_base),s->file)<0)return 0;
+        if(wide){
+            if(!linux_record_segment(vol,node,s->offset,va-image_base,s->file,s->mem,s->flags))return 0;
+        }else{
+            if(!linux_image_segment(va-image_base,s->mem,s->flags))return 0;
+            if(s->file && fs_read_at(vol,node,s->offset,(u8*)(u64)(alias+va-image_base),s->file)<0)return 0;
+        }
         if(va+s->mem>*end)*end=va+s->mem;
+        if((s->flags&1) && e->entry>=s->va && e->entry-s->va<s->file)exec=1;
         if(o==objects){
             if(s->offset<=e->phoff && e->phoff+56u*e->count<=s->offset+s->file){
                 linux_phdr=va+e->phoff-s->offset;linux_phnum=e->count;
             }
-            if((s->flags&1) && e->entry>=s->va && e->entry-s->va<s->file)exec=1;
         }
         loaded=1;
     }
-    if(!loaded || (o==objects && !exec))return 0;
+    if(!loaded || ((o==objects || interpreter[0]) && !exec))return 0;
+    // The interpreter performs relocations itself, including its own.
+    if(interpreter[0])return 1;
     for(unsigned i=0;i<o->count;i++){
         Segment *s=o->seg+i;
         if(s->type!=2)continue;
@@ -177,12 +206,36 @@ static int load_object(Object *o,unsigned vol,unsigned node,unsigned size,const 
 static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
     linux_phdr=linux_phnum=0;
     image_base=e->type==3?0x40000000:0x400000;
-    image_limit=e->type==3?0x42000000:0x1000000;
-    alias=linux_image_begin(image_base);if(!alias)return 0;
+    wide=interpreter[0]=linux_at_base=0;
+    {
+        if(!e->count || e->count>MAX_SEGMENTS || e->phsize!=56 ||
+           e->phoff>size || e->count*56u>size-e->phoff)return 0;
+        Segment *ph=objects[0].seg;
+        if(fs_read_at(vol,inode,e->phoff,(u8*)ph,e->count*56u)<0)return 0;
+        for(unsigned j=0;j<e->count;j++){
+            if(e->type==3 && ph[j].type==1 && (ph[j].va>=0x2000000 || ph[j].mem>0x2000000-ph[j].va))wide=1;
+            if(ph[j].type==3 && !read_interpreter(vol,inode,size,ph+j))return 0;
+        }
+    }
+    image_limit=e->type==3?(wide?0x60000000:0x42000000):0x1000000;
+    alias=linux_image_begin(image_base,wide);if(!alias)return 0;
     for(unsigned i=0;i<sizeof objects;i++)((volatile u8*)objects)[i]=0;
     object_count=1;
     unsigned end=image_base;
     if(!load_object(objects,vol,inode,size,e,&end))return 0;
+    if(wide)logline("ELF wide segments registered");
+    linux_entry_va=e->entry+objects[0].bias;
+    if(interpreter[0]){
+        logline(interpreter);
+        u32 node;ElfHeader h;
+        if(fs_lookup(0,interpreter,&node)<0){load_error=4;return 0;}
+        if(!linux_phdr || fs_read_at(0,node,0,(u8*)&h,64)<0 ||
+           !load_object(objects+1,0,node,fs_size(0,node),&h,&end))return 0;
+        linux_at_base=objects[1].bias;
+        loaded_linux=((end+4095)&~4095u)-image_base;
+        loaded_kb=loaded_linux/1024;loaded_pe32=0;load_error=0;
+        return linux_at_base+h.entry;
+    }
     for(unsigned i=1;i<object_count;i++){
         char path[80]="/Linux/lib/";unsigned j=0;
         do{path[11+j]=objects[i].name[j];}while(objects[i].name[j++]);
@@ -328,15 +381,17 @@ u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *p
     static u8 hdr[64];
     // Existing file with an invalid or unsupported image.
     load_error=2;
-    if(size<64 || size>32u*1024*1024)return 0;
+    if(size<64)return 0;
     if(fs_read_at(vol,inode,0,hdr,64)<0)return 0;
     const u32 *h=(const u32*)hdr;
     if(h[0]==0x464c457f && pt && limit==0x3e0000){
+        if(size>512u*1024*1024)return 0;
         load_error=3;
         u32 entry=load_elf(vol,inode,size,(void*)hdr);
         if(entry)logline(path);
         return entry;
     }
+    if(size>32u*1024*1024)return 0;
     if(h[0]==0x31585453 || h[0]==0x31444b53){
         // STX1 user image or SKD1 kernel driver. All offsets are relative to base.
         u32 entry=h[3],code=h[4],rw=h[5],file=h[6],mem=h[7];

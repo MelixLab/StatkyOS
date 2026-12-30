@@ -105,7 +105,8 @@ restore:
     cmpq $0,linux_fs_base(%rip)
     je .Lrestore_regs
     mov linux_fs_base(%rip),%rax
-    xor %edx,%edx
+    mov %rax,%rdx
+    shr $32,%rdx
     mov $0xc0000100,%ecx
     wrmsr
 .Lrestore_regs:

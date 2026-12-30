@@ -316,13 +316,30 @@ static int read_num(const char *s,const char **endp){
     return v;
 }
 static void copy_bytes(void *d,const void *s,int n){for(int i=0;i<n;i++)((u8*)d)[i]=((const u8*)s)[i];}
+// Shared staging space for serialized package and catalog installs.
+static u8 filebuf[PKG_FILE_MAX];
+int store_copy(u32 volume,u32 src,u32 dir,const char *name,u32 size,unsigned uid,const u8 *download){
+    if(size<64 || size>sizeof filebuf)return -2;
+    if(download)copy_bytes(filebuf,download,size);
+    else if(fs_read_at(volume,src,0,filebuf,size))return -2;
+    const u8 *p=filebuf;
+    if(p[0]!=127 || p[1]!='E' || p[2]!='L' || p[3]!='F' || p[4]!=2 || p[5]!=1 ||
+       (p[16]!=2 && p[16]!=3) || p[17] || p[18]!=62 || p[19])return -2;
+    // Publish only after the complete executable has been written.
+    int node=fs_create(1,dir,".installing",FS_FILE,uid);
+    if(node<0)return -4;
+    if(fs_write(1,node,filebuf,size)<0 || fs_rename(1,node,name)<0){
+        fs_delete(1,node);return -4;
+    }
+    return 0;
+}
 static int store_file_vol(int srcVol,int dir,u32 src,u32 srcOff,int len,const char *name){
     if(len<=0 || len>PKG_FILE_MAX)return -1;
     if(fs_lookup_child(0,(u32)dir,name,0)==0)return -1; // never overwrite
     int slot=fs_create(0,(u32)dir,name,1,0);
     if(slot<0)return -1;
     static u8 chunk[512];
-    static u8 filebuf[PKG_FILE_MAX];
+
     int written=0;
     while(written<len){
         int take=len-written;

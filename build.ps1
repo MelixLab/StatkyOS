@@ -1,4 +1,6 @@
-param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang,[switch]$TestCrash)
+param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang,[switch]$TestCrash,[switch]$Glibc,[switch]$ChromeRuntime)
+if($ChromeRuntime -or (Test-Path "$PSScriptRoot/build/glibc/libc.so.6") -or (Test-Path 'D:/Statky-build-archive/build-live/glibc/libc.so.6')){$Glibc=$true}
+$diskMiB=if($ChromeRuntime){160}else{64}
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if (!$Bin) {
@@ -71,6 +73,7 @@ New-StatkyModule Tools.stx user/tools.c 0x4000000 app
 New-StatkyModule Viewer.stx user/viewer.c 0x4000000 app
 New-StatkyModule Terminal.stx user/terminal.c 0x4000000 app
 New-StatkyModule Bench.stx user/bench.c 0x4000000 app
+New-StatkyModule Store.stx user/store.c 0x4000000 app
 New-StatkyModule Package.stx user/package.c 0x4000000 app
 New-StatkyModule Browser.stx user/browser.c 0x4000000 app
 New-StatkyModule NetSvc.stx user/netsvc.c 0x4000000 app
@@ -100,13 +103,13 @@ $boot=[IO.File]::ReadAllBytes("$PWD\build\boot.bin")
 $payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")
 if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 262144) {throw 'Invalid image layout'}
 function New-Volume($offsetSectors,$mods){
-    $vol="$PWD\build\vol.img"
+    $vol="$PWD/build/Statky-tmp-vol.img"
     $rel=@($mods | ForEach-Object {
         $p=$_[0]
         if($p.StartsWith($PWD.Path+'\')){$p=$p.Substring($PWD.Path.Length+1)}
         "$p=$($_[1])"
     })
-    & node tools/mkfs.js $vol 63 "--mbr=1024" @rel 2>&1 | Out-Host
+    & node tools/mkfs.js $vol ($diskMiB-1) "--mbr=1024" @rel 2>&1 | Out-Host
     if ($LASTEXITCODE) {throw "mkfs failed"}
     $bytes=[IO.File]::ReadAllBytes($vol)
     $off=$offsetSectors*512
@@ -114,7 +117,7 @@ function New-Volume($offsetSectors,$mods){
     [Array]::Copy($bytes,446,$image,446,16)
 }
 function New-DiskImage($mods){
-    $img=[byte[]]::new(64MB)
+    $img=[byte[]]::new($diskMiB*1MB)
     $boot.CopyTo($img,0)
     $payload.CopyTo($img,512)
     $script:image=$img
@@ -136,6 +139,7 @@ $mods=@(
     @("$PWD\build\system\Viewer.stx",'/System/Apps/Viewer.stx'),
     @("$PWD\build\system\Terminal.stx",'/System/Apps/Terminal.stx'),
     @("$PWD\build\system\Bench.stx",'/System/Apps/Bench.stx'),
+    @("$PWD\build\system\Store.stx",'/System/Apps/Store.stx'),
     @("$PWD\build\system\Package.stx",'/System/Apps/Package.stx'),
     @("$PWD\build\system\Browser.stx",'/System/Apps/Browser.stx'),
     @("$PWD\docs\demo.html",'/System/Docs/demo.html'),
@@ -163,6 +167,14 @@ Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-nostdlib','-no-pie','--image-base=0x400000','--build-id=none','-o','build/dynmain.elf','build/linux-start.o','build/dynmain.o','build/libstatky.so')
 $mods+=,@("$PWD/build/dynmain.elf",'/Linux/bin/dynmain.elf')
 $mods+=,@("$PWD/build/libstatky.so",'/Linux/lib/libstatky.so')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIE','-Os','-Wall','-Werror','-c','linux/sparse.c','-o','build/sparse.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-pie','--no-dynamic-linker','--build-id=none','-o','build/sparse.elf','build/linux-start.o','build/sparse.o')
+$mods+=,@("$PWD/build/sparse.elf",'/Linux/bin/sparse.elf')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-c','linux/interp.S','-o','build/interp.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-e','_start','--build-id=none','-o','build/ld-probe.so','build/interp.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-pie','--dynamic-linker=/lib/ld-probe.so','--build-id=none','-o','build/handoff.elf','build/linux-start.o','build/sparse.o')
+$mods+=,@("$PWD/build/ld-probe.so",'/Linux/lib/ld-probe.so')
+$mods+=,@("$PWD/build/handoff.elf",'/Linux/bin/handoff.elf')
 # PIE with a transitive shared-library dependency and a large zero-fill segment.
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIC','-Os','-Wall','-Werror','-c','linux/bridge.c','-o','build/bridge.o')
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-soname','libbridge.so','--build-id=none','-o','build/libbridge.so','build/bridge.o','build/libstatky.so')
@@ -173,10 +185,68 @@ $mods+=,@("$PWD/build/libbridge.so",'/Linux/lib/libbridge.so')
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-O2','-Wall','-Werror','-c','linux/complex.c','-o','build/complex.o')
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/complex.elf','build/linux-start.o','build/complex.o')
 $mods+=,@("$PWD/build/complex.elf",'/Linux/bin/complex.elf')
+# Threads and futex ABI test (clone + blocking wait queues).
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-Os','-Wall','-Werror','-c','linux/futex.c','-o','build/futex.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/futex.elf','build/linux-start.o','build/futex.o')
+$mods+=,@("$PWD/build/futex.elf",'/Linux/bin/futex.elf')
+Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fno-pic','-Os','-Wall','-Werror','-c','linux/identity.c','-o','build/identity.o')
+Invoke-Compiler ld.lld @('-m','elf_x86_64','-static','--image-base=0x400000','--build-id=none','-o','build/identity.elf','build/linux-start.o','build/identity.o')
+$mods+=,@("$PWD/build/identity.elf",'/Linux/bin/identity.elf')
+function Find-LinuxDeps([string]$folder){
+    $local="$PWD/build/$folder"
+    if(Test-Path -LiteralPath $local){return $local}
+    $archive="D:/Statky-build-archive/build-live/$folder"
+    if(Test-Path -LiteralPath $archive){return $archive}
+    throw "Missing Linux dependencies in $local"
+}
+if($Glibc){
+    $glibcDir=Find-LinuxDeps 'glibc'
+    $mods+=,@("$glibcDir/ld-linux-x86-64.so.2",'/Linux/lib64/ld-linux-x86-64.so.2')
+    $mods+=,@("$glibcDir/hello.elf",'/Linux/bin/hello.elf')
+    $mods+=,@("$glibcDir/hello.elf",'/Catalog/hello.elf')
+    foreach($lib in 'libc.so.6','libm.so.6','libpthread.so.0','libdl.so.2','librt.so.1','libresolv.so.2'){
+        $mods+=,@("$glibcDir/$lib","/Linux/lib/x86_64-linux-gnu/$lib")
+    }
+    foreach($doc in 'libc6-copyright','hello-copyright'){
+        $mods+=,@("$glibcDir/$doc","/Linux/share/doc/$doc")
+    }
+}
+if($ChromeRuntime){
+    $libDir=Find-LinuxDeps 'chrome-libs'
+    $mods+=,@("$PWD/linux/fonts.conf",'/Linux/etc/fonts/fonts.conf')
+    # Local test fonts stay outside source control.
+    if($env:STATKY_LINUX_FONT){
+        $font=(Get-Item -LiteralPath $env:STATKY_LINUX_FONT -ErrorAction Stop).FullName
+        $mods+=,@($font,'/Linux/usr/share/fonts/Statky.ttf')
+    }elseif(Test-Path -LiteralPath "$PWD/build/ChromeStable/fonts"){
+        foreach($font in (Get-ChildItem -LiteralPath "$PWD/build/ChromeStable/fonts" -File -Filter '*.ttf')){
+            $mods+=,@($font.FullName,"/Linux/usr/share/fonts/$($font.Name)")
+        }
+    }
+    Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIE','-Os','-Wall','-Werror','-c','linux/xpaint.c','-o','build/xpaint.o')
+    Invoke-Compiler ld.lld @('-m','elf_x86_64','-pie','--dynamic-linker=/lib64/ld-linux-x86-64.so.2','--build-id=none','-o','build/xpaint.elf','build/linux-start.o','build/xpaint.o',"$libDir/libxcb.so.1","$glibcDir/libc.so.6")
+    $mods+=,@("$PWD/build/xpaint.elf",'/Linux/bin/xpaint.elf')
+    $mods+=,@("$PWD/build/xpaint.elf",'/Catalog/xpaint.elf')
+    foreach($lib in (Get-Content -LiteralPath "$libDir/libraries.txt")){
+        if($lib -notmatch '^[a-zA-Z0-9_+.-]+[.]so([.][a-zA-Z0-9_.-]+)?$'){throw 'Invalid shared library name'}
+        $mods+=,@("$libDir/$lib","/Linux/lib/x86_64-linux-gnu/$lib")
+    }
+    $mods+=,@("$libDir/notices.txt","/Linux/share/doc/chrome-libs.txt")
+    $rtRoot=if($env:STATKY_CHROME_DIR){Join-Path $env:STATKY_CHROME_DIR 'rt'}elseif(Test-Path 'D:\Statky-build-archive\rt'){'D:\Statky-build-archive\rt'}else{"$PWD\build\ChromeStable\rt"}
+    $handler="$PWD/build/ChromeStable/chrome_crashpad_handler"
+    if((Test-Path -LiteralPath $handler) -and !(Test-Path -LiteralPath "$rtRoot/chrome_crashpad_handler")){
+        $mods+=,@($handler,'/Linux/chrome_crashpad_handler')
+    }
+    foreach($rt in (Get-ChildItem -LiteralPath $rtRoot -Recurse -File)){
+        $rel=$rt.FullName.Substring($rtRoot.Length).Replace('\','/')
+        $mods+=,@($rt.FullName,"/Linux$rel")
+    }
+}
 $image=$null
 $image=New-DiskImage $mods
-[IO.File]::WriteAllBytes("$PWD\build\Statky.img",$image)
-Write-Host "Statky.img ready ($($payload.Length) bytes in boot payload)"
+$imageName=if($ChromeRuntime){'Statky-Chrome.img'}else{'Statky.img'}
+[IO.File]::WriteAllBytes("$PWD/build/$imageName",$image)
+Write-Host "$imageName ready ($($payload.Length) bytes in boot payload)"
 New-Binary rom @('tools/rom.S') @('-Ttext=0xf0000')
 $rom=[byte[]]::new(512KB)
 $payload.CopyTo($rom,0)

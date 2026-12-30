@@ -85,6 +85,7 @@ static void copyb(void *d,const void *s,unsigned n){
 // Icon id of a module file, matching the icons used on the desktop dock and task list.
 static int ends(const char *s,const char *t);
 static int app_icon(const char *name){
+    if(ends(name,".deb") || !compare(name,"Store.stx"))return 22;
     if(ends(name,".html") || ends(name,".htm"))return 21;
     static const char *mods[]={"Prism.stx","Pulse.stx","Memo.stx","Atlas.stx","Beacon.stx","Settings.stx","Tools.stx","Viewer.stx","Desktop.stx","Terminal.stx","Browser.stx"};
     static const int ids[]={0,1,2,3,6,8,9,5,3,10,21};
@@ -116,7 +117,18 @@ static void order(void){
         list[j]=key;
     }
 }
+static ArtQuery fileArt[ROWS+1];
+static int file_art(int row,FsEntry *e,int x,int y,int size){
+    if(e->type==FS_DIR || (!ends(e->name,".elf") && !ends(e->name,".deb")))return 0;
+    ArtQuery *r=fileArt+row;
+    if(r->vol!=(u32)vol || r->inode!=e->inode){
+        r->vol=vol;r->inode=e->inode;r->instance=0;r->art.magic=0;
+        if(call(APP_ART,(u32)r))return 0;
+    }
+    return draw_art(x,y,size,&r->art);
+}
 static void take_entries(void){
+    for(int i=0;i<=ROWS;i++)fileArt[i].inode=0;
     count=0;
     for(int i=0;i<(int)req.count && i<256;i++){
         if(!contains(req.entries[i].name))continue;
@@ -236,6 +248,11 @@ static void open_item(int i){
     if(i<0 || i>=count)return;
     FsEntry *e=&list[i];
     if(e->type==FS_DIR){navigate(vol,(int)e->inode,1);return;}
+    if(ends(e->name,".deb")){
+        SpawnReq file={vol,e->inode};
+        if((int)call(STORE_ACTION,(u32)&file)<0)error=5;
+        return;
+    }
     if((ends(e->name,".stx") || ends(e->name,".elf") || ends(e->name,".exe"))){
         spawn_file(vol,e->inode);
         return;
@@ -668,7 +685,8 @@ static void draw_props(void){
     int rx=x+PROP_W-24;
     box(x-2,y-2,PROP_W+4,PROP_H+4,14,0xd6dfee);
     box(x,y,PROP_W,PROP_H,13,WHITE);
-    icon(x+22,y+18,propType==FS_DIR?3:app_icon(propName),36);
+    if(selected<0 || selected>=count || !file_art(ROWS,&list[selected],x+22,y+18,36))
+        icon(x+22,y+18,propType==FS_DIR?3:app_icon(propName),36);
     int nw=text_w(propName,16,8);
     if(nw>330){nw=330;}
     label(x+70,y+15,propName,INK,1);
@@ -861,11 +879,12 @@ static void paint(void){
         FsEntry *e=&list[i];
         if(i==selected){box(199,y,626,39,3,ACTIVE);box(199,y+10,3,19,1,BLUE);}
         int id=e->type==FS_DIR?3:app_icon(e->name);
-        icon(211,y+7,id,24);
+        if(!file_art(k,e,211,y+7,24))icon(211,y+7,id,24);
         label(245,y+8,e->name,INK,0);
         if(e->flags&IF_PROTECTED)lib_icon(714,y+10,IL_LOCK,20,0x9a6700);
         const char *type=e->type==FS_DIR?"文件夹":(ends(e->name,".html")||ends(e->name,".htm"))?"HTML 文档":"文本文档";
         if(vol==0 && !compare(path,"/System/Drivers"))type="设备驱动";
+        else if(ends(e->name,".deb"))type="Debian 软件包";
         else if(ends(e->name,".elf"))type="Linux ELF";
         else if(ends(e->name,".stx"))type="应用程序";
         label(475,y+8,type,DIM,0);
@@ -874,7 +893,7 @@ static void paint(void){
             else number_text(618,y+8,(e->size+1023)/1024," KiB",DIM);
         }
         int launchable=e->type!=FS_DIR && (ends(e->name,".stx") || ends(e->name,".elf") || ends(e->name,".exe"));
-        if(i==selected)label(754,y+8,launchable?"启动":e->type==FS_DIR?"打开":"打开方式",BLUE,0);
+        if(i==selected)label(754,y+8,ends(e->name,".deb")?"安装":launchable?"启动":e->type==FS_DIR?"打开":"打开方式",BLUE,0);
         else lib_icon(788,y+9,IL_ANGLE_RIGHT,20,DIM);
     }
     if(!count){icon(476,214,3,48);label(452,280,filter[0]?"没有匹配项":"文件夹为空",DIM,1);}

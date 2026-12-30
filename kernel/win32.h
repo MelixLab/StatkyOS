@@ -11,7 +11,7 @@ typedef struct {
     unsigned heap_va,heap_end,data_va,last_error,pid,tls_next,exited;
     unsigned tls[16];
 } WinState;
-static WinState win_state[COUNT];
+static WinState win_state[COUNT] __attribute__((section(".linuxvm")));
 // ---- user-memory helpers ---------------------------------------------------
 static int win_str(unsigned va,char *out,unsigned max){
     if(!va)return 0;
@@ -586,7 +586,9 @@ static u32 h_time(Frame *f,const u32 *a){(void)f;u32 p=a[0];
     if(p && valid(p,4,1))*(u32*)(u64)p=t;return t;
 }
 static u32 h_rand(Frame *f,const u32 *a){(void)f;(void)a;
-    unsigned x=linux_rand(&linux_state[current]);return x&0x7fff;
+    static u32 state=0x9e3779b9u;
+    state^=state<<13;state^=state>>17;state^=state<<5;
+    return state&0x7fff;
 }
 static u32 h_puts(Frame *f,const u32 *a){
     (void)f;char s[240];if(!win_str(a[0],s,sizeof s))return 0;

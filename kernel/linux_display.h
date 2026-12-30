@@ -25,27 +25,29 @@ static s64 fb_write(LinuxFile *fd,u64 ptr,u64 count){
     if(fd->pos>=FB_BYTES)return -28;
     if(count>FB_BYTES-fd->pos)count=FB_BYTES-fd->pos;
     if(!linux_range(ptr,count,0))return -14;
-    if(!stats.proc[current].updates){
-        WindowSpec spec={FB_WIDTH,FB_HEIGHT,8,{0}};
-        copy(&apps.slot[current].window,&spec,sizeof spec);
+    unsigned m=MM(current);
+    if(!stats.proc[m].updates){
+        WindowSpec spec={FB_WIDTH,FB_HEIGHT,5,{0}};linux_window_spec(m,&spec);
+        copy(&apps.slot[m].window,&spec,sizeof spec);
         if(count<FB_BYTES)for(unsigned i=0;i<FB_BYTES/4;i++)((u32*)PKGSURF)[i]=0;
     }
     copy((void*)(PKGSURF+fd->pos),(void*)ptr,count);
     fd->pos+=count;
-    heartbeat[current]=ticks;pending[current]=0;
-    stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
-    stats.proc[current].updates++;tasks[0].sleeping=0;
+    heartbeat[m]=ticks;pending[m]=0;
+    stats.late&=~(1u<<m);stats.ask&=~(1u<<m);
+    stats.proc[m].updates++;tasks[0].sleeping=0;
     return count;
 }
 typedef struct {u64 sec,usec;u16 type,code;int value;} LinuxInput;
 static s64 pointer_read(Frame *f,LinuxFile *fd,u64 ptr,u64 bytes){
     if(!bytes)return 0;
     if(bytes<sizeof(LinuxInput))return -22;
-    LinuxState *l=&linux_state[current];
-    heartbeat[current]=ticks;pending[current]=0;
-    while(!l->remaining && head[current]!=tail[current]){
-        unsigned e=events[current][head[current]];
-        head[current]=(head[current]+1)&63;
+    unsigned m=MM(current);
+    LinuxState *l=&linux_state[m];
+    heartbeat[m]=ticks;pending[m]=0;
+    while(!l->remaining && head[m]!=tail[m]){
+        unsigned e=events[m][head[m]];
+        head[m]=(head[m]+1)&63;
         if(e&CLICK){l->click=e;l->remaining=6;}
     }
     if(!l->remaining){

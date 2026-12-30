@@ -11,7 +11,7 @@ static void sync_time(void){
     // works for every program (taskbar clock, tray panel, ...).
     NetReq r;
     r.op=NET_OP_TIME;r.ip=0;r.result=0;r.value=0;r.text[0]=0;
-    if(call(NETTX,(u32)&r) && r.result && r.value){
+    if(call(NETTX,(u32)&r)==0 && r.result && r.value){
         call(NETSETTIME,r.value);
     }
 }
@@ -44,8 +44,9 @@ void app(void){
                 // Resolve the hostname through the kernel network driver.
                 NetReq q;
                 q.op=NET_OP_DNS;q.ip=0;q.result=0;q.value=0;q.text[0]=0;
-                for(int k=0;k<27 && req.text[k];k++)q.text[k]=req.text[k];
-                if(call(NETTX,(u32)&q)){rep.result=q.result;rep.value=q.value;}
+                for(int k=0;k<27;k++)q.text[k]=req.text[k];
+                q.text[27]=0;
+                if(call(NETTX,(u32)&q)==0){rep.result=q.result;rep.value=q.value;}
             }
             call(NETREPLY,(u32)&rep);
         }

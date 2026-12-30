@@ -20,7 +20,16 @@ enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIS
                    NETINFO,NETTX,NETRX,NETREQ,NETPOLL,NETREPLY,NETSETTIME,PRIVSET,PRIVQUERY,
                    AUTH,WHOAMI,USERS,USERADD,USERDEL,PASSWD,
                    FSATTR,FSCHMOD,FSTAKEOVER,
-                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST,WIN32CALL };
+                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST,WIN32CALL,STORE_ACTION,APP_ART };
+typedef struct {
+    char title[64],summary[128],version[24];
+    u16 pixels[32*32]; // straight-alpha ARGB4444
+    u32 hasIcon,magic;
+} AppArt;
+typedef struct {u32 vol,inode,instance;AppArt art;} ArtQuery;
+#define ART_MAGIC 0x31545241u
+#define ART_DYNAMIC 0x80000000u
+enum { STORE_SOURCE, STORE_INSTALLED, STORE_ADD, STORE_REMOVE, STORE_RUN, STORE_SEND, STORE_RECEIVE, STORE_DOWNLOAD, STORE_STAGE, STORE_PUBLISH, STORE_OPEN, STORE_READ, STORE_DATA, STORE_LIST };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
 // 内核邮箱请求一次会话：
@@ -50,7 +59,7 @@ typedef struct { unsigned seq,owner; MessageBox box; } MessageEvent;
 // the user granted, and the kernel enforces the grant on every syscall the
 // package process makes.
 #define PKG_MAGIC "STATPKG1"
-#define PKG_MANIFEST_MAX (24*1024)
+#define PKG_MANIFEST_MAX (23*1024)
 #define PKG_FILE_MAX (512*1024)
 // Layout constants. Installed packages live in /Apps/<id> on the system
 // volume, their private data in /Data/<id>. Package processes own a fixed
@@ -59,7 +68,7 @@ typedef struct { unsigned seq,owner; MessageBox box; } MessageEvent;
 // compositor reads those pages through PACKBUF / PKGBUF0 / PKGBUF1.
 #define PKG_MAX 2
 // Each task has one bit in the recovery masks. V1 callers still receive 16 entries.
-#define TASK_SLOTS 32
+#define TASK_SLOTS 64
 #define LEGACY_SLOTS 16
 #define G3W 320
 #define G3H 192
@@ -94,6 +103,7 @@ enum { NET_OP_TIME=1, NET_OP_PING=2, NET_OP_DNS=3 };
 typedef struct { unsigned op,ip,result,value; char text[28]; } NetReq;
 typedef struct { unsigned present,link,speed,timeOk,localTime,ip,gw; u8 mac[6]; } NetInfo;
 #define APP_MAX_H 480
+#define X11_MAX_H 528
 typedef struct { unsigned w,h,icon; char title[40]; } WindowSpec;
 typedef struct { unsigned instance; char name[28]; WindowSpec window; } AppInfo;
 typedef struct { AppInfo slot[TASK_SLOTS]; } AppList;

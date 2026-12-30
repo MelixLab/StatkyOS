@@ -41,7 +41,7 @@ enum { ANIM_NONE=0, ANIM_OPEN, ANIM_MIN, ANIM_CLOSE, ANIM_MAX, ANIM_RESTORE };
 static const unsigned animDur[]={0,22,20,16,16,16};
 static unsigned animKind[PKG_SLOTS],anim[PKG_SLOTS];
 static int animX[PKG_SLOTS],animY[PKG_SLOTS],animW[PKG_SLOTS],animH[PKG_SLOTS];
-static u32 frame[TW*(APP_MAX_H+46)];
+static u32 frame[TW*(X11_MAX_H+46)];
 // Which window currently owns the shared frame buffer and its content hash.
 static int frameOwner=-1;
 static unsigned frameSig[PKG_SLOTS];
@@ -57,6 +57,7 @@ static int lockWas,desktopShown;static unsigned desktopMask;
 static unsigned lastTitleClick;static int lastTitleWin;
 static int ease_out(int,int);
 static void scaled_window(int,int,int,int,int,int,int);
+static void draw_window_shadow(int,int,int,int,int,Window*,int);
 static int panel,powerMenu,locked,viewer,viewerSlot,askFor,startOpen,startHov=-1,startClose,startPw;
 static MessageEvent message;
 static int msgOpen,dialogX,dialogY,dialogDrag,grabX,grabY;
@@ -69,6 +70,22 @@ static int clkOk;
 static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
 static const char *wdname[]={"日","一","二","三","四","五","六"};
 static int app_icon(int i){if(i==7)return 5;if(i==6)return 9;if(i==5)return 8;if(i==11)return 8;if(i>=APP_FIRST)return apps.slot[i].window.icon;if(i>=PKG_SLOT0)return 5;return i;}
+static ArtQuery windowArt[(TASK_SLOTS-APP_FIRST)];
+static unsigned windowGeneration[(TASK_SLOTS-APP_FIRST)];
+static void draw_app(int x,int y,int slot,int size){
+    unsigned id=app_icon(slot);
+    if(slot>=APP_FIRST && slot<APP_FIRST+(TASK_SLOTS-APP_FIRST) && (id&ART_DYNAMIC)){
+        unsigned k=slot-APP_FIRST;
+        ArtQuery *r=windowArt+k;
+        if(windowGeneration[k]!=id || r->instance!=apps.slot[slot].instance){
+            r->inode=slot;r->instance=apps.slot[slot].instance;r->art.magic=0;
+            if(!call(APP_ART,(u32)r))windowGeneration[k]=id;
+        }
+        if(draw_art(x,y,size,&r->art))return;
+        id=5;
+    }
+    icon(x,y,id,size);
+}
 static char pkgTitle[PKG_MAX][30];
 static const char *title_of(int i){
     if(i>=APP_FIRST)return apps.slot[i].window.title[0]?apps.slot[i].window.title:apps.slot[i].name;
@@ -274,7 +291,10 @@ static void render_status(void){
     int nh=netHot=hit(mx,my,nx,sh-39,nw,26);
     if(nh)box(nx+10,sh-10,24,2,1,BLUE);
 }
+static int cursorOn;
 static void cursor(int draw){
+    if((draw && cursorOn) || (!draw && !cursorOn))return;
+    cursorOn=draw?1:0;
     for(int j=0;j<28 && my+j<sh;j++)for(int i=0;i<24 && mx+i<sw;i++){
         u32 *p=canvas+(my+j)*sw+mx+i;
         if(!draw){*p=saved[j*24+i];continue;}
@@ -301,9 +321,13 @@ static int ease_io(int t,int d){
     t=clamp(t,0,d);int u=t*256/d;
     return u*u*(768-2*u)/65536;
 }
+static const u32 ui_border_ink=UI_BORDER;
 static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin){
     if(dw<4 || dh<4 || alpha<=0)return;
-    int r=9*dh/hwin;if(r<3)r=3;if(r>16)r=16;
+    int r=UI_RADIUS*dh/hwin;if(r<3)r=3;if(r>16)r=16;
+    // Animated windows and flyouts share the same soft shadow as stationary
+    // windows; strength tracks their fade alpha so popovers grow in naturally.
+    draw_window_shadow(x,y,dw,dh,r,0,alpha);
     int vx0=x,vy0=y,vx1=x+dw,vy1=y+dh;
     if(clipOn && canvas==clipBase){
         if(vx0<clipX0)vx0=clipX0;if(vy0<clipY0)vy0=clipY0;
@@ -319,18 +343,24 @@ static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin)
         int dyMin=j<dh/2?j:dh-1-j;
         int sy=j*hwin/dh;
         const u32 *row=frame+sy*swin;
-        // Opaque straight interior row: full-speed copy, no per-pixel blend.
-        if(dyMin>=r && alpha>=256){
+        // Opaque middle rows with no horizontal edge in the clip: copy directly.
+        if(dyMin>=r && alpha>=256 && i0>0 && i1<dw && dw==swin){
             u32 *dst=canvas+yy*sw+x;
-            if(dw==swin){
-                const u32 *src=row+i0;u32 *q=dst+i0;unsigned c=(unsigned)(i1-i0);
-                copy_pixels(q,src,c);
-            }else for(int i=i0;i<i1;i++)dst[i]=row[column[i]];
+            copy_pixels(dst+i0,row+i0,(unsigned)(i1-i0));
+            continue;
+        }
+        if(dyMin>=r && alpha>=256 && i0>0 && i1<dw){
+            u32 *dst=canvas+yy*sw+x;
+            for(int i=i0;i<i1;i++)dst[i]=row[column[i]];
             continue;
         }
         if(dyMin>=r){
             u32 *dst=canvas+yy*sw+vx0;
-            for(int i=i0;i<i1;i++,dst++)*dst=mix(*dst,row[column[i]],alpha);
+            for(int i=i0;i<i1;i++,dst++){
+                u32 c=row[column[i]];
+                if((i==0 || i==dw-1))c=mix(c,ui_border_ink,190);
+                *dst=mix(*dst,c,alpha);
+            }
             continue;
         }
         for(int i=i0;i<i1;i++){
@@ -341,8 +371,8 @@ static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin)
                 else if(i>=dw-r)mask=coverage(dw-1-i,dyMin,r);
             }
             if(!mask)continue;
-            int sx=column[i];
-            u32 c=row[sx];
+            u32 c=row[column[i]];
+            if(j==0 || j==dh-1 || i==0 || i==dw-1)c=mix(c,ui_border_ink,190);
             int a=alpha*mask/256;
             if(a>=256)dot(xx,yy,c);
             else blend(xx,yy,c,a);
@@ -458,13 +488,75 @@ static void mica_frame(Window *p,int id,int active,u32 fused){
         }
     }
 }
-// Only the corner patches vary in both axes. Cache the falloff so
-// moving a window doesn't redo distance and division at every pixel.
-static u8 shadow[36][36];
+// Soft ambient shadow: one cached falloff profile shared by every edge and a
+// real rounded-box distance for the corners. Only the ring outside the window
+// is touched, and the loop is clipped to the damaged rectangle, so moving a
+// window does not shade the whole screen.
+enum { SHADOW_R=28, SHADOW_Y=6 };
+static u8 shadow_fall[SHADOW_R+1];
 static void init_shadow(void){
-    for(int y=0;y<36;y++)for(int x=0;x<36;x++){
-        int v=clamp(1120-x*x-y*y,0,1120);
-        shadow[y][x]=v*v/18000;
+    for(int d=0;d<=SHADOW_R;d++){
+        int t=SHADOW_R-d;
+        int a=t*t*46/(SHADOW_R*SHADOW_R);
+        shadow_fall[d]=(u8)a;
+    }
+}
+static void draw_window_shadow(int x,int y,int w,int h,int r,Window *cover,int strength){
+    int sy=y+SHADOW_Y;
+    int x0=x-SHADOW_R,x1=x+w+SHADOW_R,y0=sy-SHADOW_R,y1=sy+h+SHADOW_R;
+    if(clipOn && canvas==clipBase){
+        if(x0<clipX0)x0=clipX0;if(y0<clipY0)y0=clipY0;
+        if(x1>clipX1)x1=clipX1;if(y1>clipY1)y1=clipY1;
+    }
+    if(x0<0)x0=0;if(y0<0)y0=0;if(x1>sw)x1=sw;if(y1>sh)y1=sh;
+    if(x0>=x1 || y0>=y1 || strength<=0)return;
+    int cx0=x+r,cx1=x+w-r-1,cy0=sy+r,cy1=sy+h-r-1;
+    for(int py=y0;py<y1;py++){
+        if(py>=y && py<y+h){
+            if(cover && py>=win_y(cover)+8 && py<win_y(cover)+win_h(cover)-8)continue;
+        }
+        for(int px=x0;px<x1;px++){
+            if(px>=x && px<x+w && py>=y && py<y+h)continue;
+            if(cover && px>=win_x(cover)+8 && px<win_x(cover)+win_w(cover)-8 &&
+               py>=win_y(cover)+8 && py<win_y(cover)+win_h(cover)-8)continue;
+            int d;
+            if(px<x && py>=cy0 && py<cy1+1)d=x-px;
+            else if(px>=x+w && py>=cy0 && py<cy1+1)d=px-(x+w-1);
+            else if(py<sy && px>=cx0 && px<cx1+1)d=sy-py;
+            else if(py>=sy+h && px>=cx0 && px<cx1+1)d=py-(sy+h-1);
+            else{
+                int qx=px<x+r?x+r:x+w-r-1;
+                int qy=py<sy+r?sy+r:sy+h-r-1;
+                int dx=px-qx,dy=py-qy;
+                d=isqrt(dx*dx+dy*dy)-r;
+            }
+            if(d<0 || d>SHADOW_R)continue;
+            int a=shadow_fall[d]*strength/256;
+            if(a)blend(px,py,0x0f173b,a);
+        }
+    }
+}
+// Crisp 1px hairline border around the complete window silhouette, including
+// rounded corners (outer coverage minus 1px-inset inner coverage). This is the
+// system frame Windows/macOS applications get from their compositor, not from
+// each app's improvised toolbar.
+static void draw_window_border(int x,int y,int w,int h,int r,int active){
+    u32 c=active?UI_BORDER_ACTIVE:UI_BORDER;
+    int a=active?220:180;
+    int xa=x+r,xb=x+w-r-1;
+    if(xb>=xa)for(int px=xa;px<=xb;px++){blend(px,y,c,a);blend(px,y+h-1,c,a);}
+    int ya=y+r,yb=y+h-r-1;
+    if(yb>=ya)for(int py=ya;py<=yb;py++){blend(x,py,c,a);blend(x+w-1,py,c,a);}
+    for(int cy=0;cy<r;cy++)for(int cx=0;cx<r;cx++){
+        int outer=coverage(cx,cy,r);
+        int inner=(cx>=1 && cy>=1)?coverage(cx-1,cy-1,r-1):0;
+        int ring=outer-inner;
+        if(ring<=0)continue;
+        int aa=a*ring/256;
+        blend(x+cx,y+cy,c,aa);
+        blend(x+w-1-cx,y+cy,c,aa);
+        blend(x+cx,y+h-1-cy,c,aa);
+        blend(x+w-1-cx,y+h-1-cy,c,aa);
     }
 }
 static void draw_window(int i,Window *cover){
@@ -474,7 +566,8 @@ static void draw_window(int i,Window *cover){
     // Dirty-rectangle clip: a window that does not intersect the damaged
     // rectangle is skipped entirely (no surface copy, no mica, no shadow).
     if(clipOn && canvas==clipBase && !kind){
-        int x0=win_x(p)-52,y0=win_y(p)-52,x1=win_x(p)+win_w(p)+52,y1=win_y(p)+win_h(p)+52;
+        int x0=win_x(p)-SHADOW_R-2,y0=win_y(p)-SHADOW_R-2;
+        int x1=win_x(p)+win_w(p)+SHADOW_R+2,y1=win_y(p)+win_h(p)+SHADOW_R+SHADOW_Y+2;
         if(x1<clipX0 || x0>=clipX1 || y1<clipY0 || y0>=clipY1)return;
     }
     int w=p->w,h=p->h+chrome_h(p);
@@ -500,17 +593,17 @@ static void draw_window(int i,Window *cover){
         if(fused && i!=5)box(0,0,w,46,0,fused);
         else mica_frame(p,i,light,fused);
         u32 ink=INK;
-        icon(16,11,app_icon(i),24);
+        draw_app(16,11,i,24);
         label(49,11,title_of(i),ink,1);
         if(!kind && light && control){
             int close=control==2;
-            box(w-(close?46:88),7,34,32,9,close?0xffe4e8:0xe4e9f1);
+            ui_border_rect(w-(close?46:88),7,34,32,9,close?0xffe4e8:0xe4e9f1,close?0xf1c4cb:0xd5dce8);
         }
         box(w-77,23,12,1,0,ink);
         for(int j=-5;j<=5;j++){
             dot(w-29+j,23+j,ink);dot(w-29+j,23-j,ink);
         }
-        if((fused && i!=5) || i==7)box(0,45,w,1,0,LINE);
+        box(0,45,w,1,0,LINE);
         }
     }
     // A cached frame lives on `pixels == frame`; restore the canvas target.
@@ -527,52 +620,35 @@ static void draw_window(int i,Window *cover){
         return;
     }
     if(!kind){
-        int x=win_x(p),y=win_y(p),r=scaled(9);
+        int x=win_x(p),y=win_y(p),r=UI_RADIUS;
         if(w!=srcW || h!=srcH)
             for(int a=0;a<w;a++)sampleX[a]=sample_at(a,srcW,w);
-        // Drop shadow: only the band around the window is blended. The
-        // interior is skipped (it is overwritten by the opaque frame copy),
-        // which cuts shadow work from the whole box to its perimeter.
-        for(int b=-14;b<h+26;b++){
+        draw_window_shadow(x,y,w,h,r,cover,256);
+        // Composite the cached frame with rounded top and bottom corners in one
+        // pass. The interior is copied as whole rows; only the corner radius
+        // bands are blended per pixel.
+        for(int b=0;b<h;b++){
             int yy=y+b;
             if(yy<0 || yy>=sh)continue;
+            if(clipOn && canvas==clipBase && (yy<clipY0 || yy>=clipY1))continue;
             int dy=b<h/2?b:h-1-b;
-            int sy=clamp(b-7,r,h-1-r)-(b-7);
-            int spans[2][2],ns=0;
-            if(dy<0){spans[ns][0]=-20;spans[ns][1]=w+20;ns=1;}
-            else if(dy<r){
-                spans[0][0]=-20;spans[0][1]=r;
-                spans[1][0]=w-r;spans[1][1]=w+20;ns=2;
-            }else{
-                spans[0][0]=-20;spans[0][1]=0;
-                spans[1][0]=w;spans[1][1]=w+20;ns=2;
-            }
-            for(int s=0;s<ns;s++){
-                int a0=spans[s][0],a1=spans[s][1];
-                if(clipOn && (yy<clipY0 || yy>=clipY1))continue;
-                a0=clamp(a0,(clipOn?clipX0:0)-x,sw-x);
-                a1=clamp(a1,-x,(clipOn?clipX1:sw)-x);
-                const u8 *weights=shadow[ab(sy)];
-                u32 *base=canvas+yy*sw+x;
-                for(int a=a0;a<a1;a++){
-                    int sx=a<r?r-a:a>=w-r?a-w+r+1:0;
-                    base[a]=mix(base[a],0x0f173b,weights[sx]);
-                }
-            }
-            if(dy<0)continue;
-            // A stationary foreground window is opaque inside its corner radius.
-            if(cover && x>=win_x(cover) && x+w<=win_x(cover)+win_w(cover) &&
-               yy>=win_y(cover)+scaled(9) && yy<win_y(cover)+win_h(cover)-scaled(9))continue;
-            u32 *dst=canvas+yy*sw+x;
-            const u32 *row=window_row(b,w,h,srcW,srcH);
             int edge=dy<r?r:0;
-            for(int a=0;a<edge;a++){
-                int k=coverage(a,dy,r);
-                dst[a]=mix(dst[a],row[a],k);
-                dst[w-1-a]=mix(dst[w-1-a],row[w-1-a],k);
+            const u32 *row=window_row(b,w,h,srcW,srcH);
+            u32 *dst=canvas+yy*sw+x;
+            if(!edge){
+                blit(dst,row,w);
+            }else{
+                for(int a=0;a<edge;a++){
+                    int k=coverage(a,dy,r);
+                    if(k>=256){dst[a]=row[a];dst[w-1-a]=row[w-1-a];}
+                    else if(k){dst[a]=mix(dst[a],row[a],k);dst[w-1-a]=mix(dst[w-1-a],row[w-1-a],k);}
+                }
+                blit(dst+edge,row+edge,w-2*edge);
             }
-            blit(dst+edge,row+edge,w-2*edge);
         }
+        // Draw the frame outline over the composited body so it stays crisp
+        // over translucent mica title bars and light client backgrounds.
+        draw_window_border(x,y,w,h,r,light);
         return;
     }
     unsigned dur=animDur[kind];
@@ -646,51 +722,25 @@ static int start_hover(int x,int y){
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
     return hit(x,y,sx+24-dock_step()/2,by+4,dock_step(),44);
 }
-// Keep a cursor-free snapshot of the layers below a moving foreground window.
-// Only use it for consecutive damage-only frames, never across a full repaint.
-static int cachedTop;
-static u32 *const underlay=(void*)UNDERLAY;
-static void restore_exposed(Window *p,int animated){
-    int x=win_x(p),w=win_w(p),h=win_h(p);
-    for(int y=damY0;y<damY1;y++){
-        int base=y*sw;
-        int left=damX1,right=damX1;
-        if(!animated && y>=win_y(p) && y<win_y(p)+h){
-            int edge=(y-win_y(p)<9 || win_y(p)+h-y<=9)?9:0;
-            left=clamp(x+edge,damX0,damX1);
-            right=clamp(x+w-edge,left,damX1);
-        }
-        if(left>damX0)blit(canvas+base+damX0,underlay+base+damX0,left-damX0);
-        if(right<damX1)blit(canvas+base+right,underlay+base+right,damX1-right);
-    }
-}
 static void render_desktop(void){
     target(canvas,sw,sh);
-    int top=order[ORDER_N-1];
-    int moving=(drag==top || animKind[top]) && !startOpen && !panel && !powerMenu &&
-        !topmenu && !netmenu && !askFor && !msgOpen && !locked && !viewer && hover<0 && !toast_on() && !swActive;
-    for(int k=0;k<ORDER_N-1 && moving;k++)if(animKind[order[k]])moving=0;
-    if(moving && damOn && cachedTop==top){
-        restore_exposed(win+top,animKind[top]);
-        draw_window(top,0);
-    }else{
-        cachedTop=0;
-        blit(canvas,back,sw*sh);
-        render_status();
-        int capture=moving && !damOn;
-        Window *cover=0;
-        if(!capture)for(int k=ORDER_N-1;k>=0;k--){
-            int id=order[k];
-            if(win[id].visible && !animKind[id]){cover=win+id;break;}
-        }
-        for(int i=0;i<ORDER_N;i++){
-            if(capture && i==ORDER_N-1){
-                blit(underlay,canvas,sw*sh);
-                cachedTop=top;
-            }
-            draw_window(order[i],win+order[i]==cover?0:cover);
-        }
+    // Always rebuild the damaged rectangle from the clean desktop layer.
+    // No underlay snapshots or stale partial-pixel paths are involved, which
+    // makes window moves, flyouts and overlapping windows deterministic.
+    // When a dirty rectangle is active only copy that band, not the whole
+    // 3.3 MiB framebuffer, so dragging stays responsive under software VGA.
+    if(clipOn && canvas==clipBase){
+        for(int yy=clipY0;yy<clipY1;yy++)
+            blit(canvas+yy*sw+clipX0,back+yy*sw+clipX0,clipX1-clipX0);
+    }else blit(canvas,back,sw*sh);
+    render_status();
+    Window *cover=0;
+    for(int k=ORDER_N-1;k>=0;k--){
+        int id=order[k];
+        if(win[id].visible && !animKind[id]){cover=win+id;break;}
     }
+    for(int i=0;i<ORDER_N;i++)
+        draw_window(order[i],win+order[i]==cover?0:cover);
     if(damOn && damY1<=sh-54 && hover<0)return;
     int bx,by,bw;dock_metrics(&bx,&by,&bw);
     int size=clamp(dock_step()-4,14,36),tile=size+4;
@@ -699,7 +749,7 @@ static void render_desktop(void){
         int running=id!=4 && win[id].visible;
         int rise=(lift[i]*4+3)/7;
         if(hover==i || (running && focus==id))box(x+24-tile/2,by+5-rise/2,tile,42,6,mix(canvas[(by+6)*sw+x+4],WHITE,hover==i?200:156));
-        icon(x+24-size/2,by+26-size/2-rise,app_icon(id),size);
+        draw_app(x+24-size/2,by+26-size/2-rise,id,size);
         if(running){
             int w=focus==id?16:6;
             box(x+24-w/2,by+44,w,3,1,focus==id?BLUE:0x838c96);
@@ -740,7 +790,7 @@ static void draw_cc(void){
     for(int k=0;k<6;k++){
         int col=k%2,row=k/2;
         int x=24+col*(tw+12),y=52+row*(th+10);
-        box(x,y,tw,th,13,0xf4f7fd);
+        ui_card(x,y,tw,th,UI_CARD_RADIUS,0xf4f7fd,0xdde4ef);
         u32 accent=BLUE;
         if(k==2 || k==3)accent=0x008f86;
         if(k==4)accent=0x8651db;
@@ -968,24 +1018,26 @@ static void start_pw_box(int *px,int *py){
 static void draw_start_menu(int w,int h){
     // Card background first; the frame buffer is shared with window chrome.
     box(0,0,w,h,0,0xf6f8fc);
-    // Header: brand glyph and search field.
+    // Header: brand glyph and search field (shared input grammar).
     icon(22,18,0,36);
-    box(68,16,w-88,40,6,WHITE);
-    box(70,54,w-92,2,1,BLUE);
     int qn=0;while(startQuery[qn])qn++;
+    ui_border_rect(68,16,w-88,40,9,WHITE,qn?BLUE:UI_FIELD);
+    if(qn)box(70,54,w-92,2,1,BLUE);
     if(qn)label(84,25,startQuery,INK,0);
     else label(84,25,"搜索应用",DIM,0);
     if(qn && (st.uptime/50)%2)box(84+text_w(startQuery,14,8)+1,25,2,18,0,BLUE);
     // Pinned apps section.
     int ids[START_N],n=start_filter(ids);
     label(24,76,qn?"搜索结果":"已固定",INK,1);
+    ui_border_rect(w-130,64,110,31,9,0xe5edff,0xbfd5f7);
+    icon(w-121,69,22,20);label(w-94,69,"软件商店",BLUE,0);
     box(20,98,w-40,1,0,LINE);
     if(!n)label(180,220,"没有匹配的应用",DIM,1);
     int cw=start_cell_w();
     for(int k=0;k<n && k<START_N;k++){
         int lx=20+(k%3)*cw,ly=108+(k/3)*100;
-        if(k==startHov)box(lx+4,ly,cw-8,88,14,0xe6efff);
-        icon(lx+cw/2-24,ly+8,app_icon(ids[k]),48);
+        if(k==startHov)ui_card(lx+4,ly,cw-8,88,UI_CARD_RADIUS,0xedf4ff,0xc4d8f7);
+        draw_app(lx+cw/2-24,ly+8,ids[k],48);
         int tw=text_w(title_of(ids[k]),14,8);
         label(lx+(cw-tw)/2,ly+62,title_of(ids[k]),k==startHov?BLUE:INK,0);
     }
@@ -993,14 +1045,13 @@ static void draw_start_menu(int w,int h){
     label(24,h-36,"Statky OS",DIM,0);
     // Single power button; its submenu opens upward on click. The glyph is the
     // Lucide power icon rasterized into build/icons.bin (id 15).
-    box(w-64,h-60,44,34,10,startPw?0xe2e8f5:0xf1f5fc);
+    ui_border_rect(w-64,h-60,44,34,10,startPw?0xe2e8f5:0xf1f5fc,startPw?0xb9c9e0:0xd7deea);
     lib_icon(w-54,h-53,IL_SHUTDOWN,24,INK);
     if(startPw){
         int px,py;start_pw_box(&px,&py);
         int x,y,pw,ph;start_metrics(&x,&y,&pw,&ph);
         int lx=px-x,ly=py-y;
-        box(lx-1,ly-1,126,124,14,0xc9d5ea);
-        box(lx,ly,124,122,12,WHITE);
+        ui_card(lx-1,ly-1,126,124,14,WHITE,0xc9d5ea);
         const char *items[]={"锁屏","重启","关机"};
         for(int k=0;k<3;k++){
             int ry=ly+6+k*36;
@@ -1041,6 +1092,10 @@ static int start_click(int px,int py){
     if(!hit(px,py,x,y,w,h)){close_start();refresh=1;return 1;}
     if(hit(px,py,x+w-64,y+h-60,44,34)){startPw=1;refresh=1;return 1;}
     int ids[START_N],n=start_filter(ids);
+    if(hit(px,py,x+w-130,y+64,110,31)){
+        startOpen=0;startClose=0;startPw=0;
+        call(STORE_ACTION,0);refresh=1;return 1;
+    }
     int k=start_cell_at(px,py,n);
     if(k>=0){
         startOpen=0;startClose=0;startPw=0;
@@ -1134,10 +1189,10 @@ static void render_toast(void){
     frameOwner=-1;
 }
 static void render(void){
-    if(!damOn)cachedTop=0;
+    set_clip(canvas,0,0,0,0,0);
     if(damOn)clip_to(canvas,damX0,damY0,damX1,damY1,sw,sh);
-    if(viewer){render_viewer();if(damOn)set_clip(canvas,0,0,0,0,0);return;}
-    if(locked){render_lock();if(damOn)set_clip(canvas,0,0,0,0,0);return;}
+    if(viewer){set_clip(canvas,0,0,0,0,0);render_viewer();return;}
+    if(locked){set_clip(canvas,0,0,0,0,0);render_lock();return;}
     render_desktop();
     if(startOpen)render_start_anim();
     if(panel)render_cc();
@@ -1460,7 +1515,7 @@ void app(void){
         else if(!locked)lockWas=0;
         if(desktopSeen!=st.proc[8].updates){
             // The first complete wallpaper may arrive after the initial frame.
-            frameOwner=-1;cachedTop=0;
+            frameOwner=-1;
             desktopSeen=st.proc[8].updates;refresh=1;
         }
         if(pkgSeen!=st.pkgGen){
@@ -1507,14 +1562,16 @@ void app(void){
             msgOpen=1;place_dialog();
         }
         unsigned req=(askFor || msgOpen)?0:call(REQUEST,0);
-        int clientUpdate=0;
         if(req && req!=4 && req!=9 && req<PKG_SLOTS && req!=8)open_window(req);
         for(int i=1;i<PKG_SLOTS;i++){
             if(i==4 || i==8 || i==9)continue;
             if(win[i].visible && win[i].seen!=st.proc[i].updates){
-                if(i!=cachedTop)cachedTop=0;
-                if(i==focus && i>=APP_FIRST && order[ORDER_N-1]==i)clientUpdate=i;
-                else refresh=1;
+                // A client published a new surface: recomposite just its window
+                // rectangle instead of repainting the whole desktop.
+                int wx=win_x(win+i),wy=win_y(win+i);
+                dam_add(wx-SHADOW_R-2,wy-SHADOW_R-2,
+                        wx+win_w(win+i)+SHADOW_R+2,wy+win_h(win+i)+SHADOW_R+SHADOW_Y+2);
+                refresh=1;
             }
             if(animKind[i])refresh=1;
             win[i].seen=st.proc[i].updates;
@@ -1525,7 +1582,7 @@ void app(void){
         if(swActive){if(st.uptime-swAt>30)swActive=0;else refresh=1;}
         unsigned m=call(POINTER,0),key;
         int px=mx,py=my;
-        if(m!=old && !refresh)cursor(0);
+        if(m!=old)cursor(0);
         mx=clamp(m&4095,0,sw-1);my=clamp((m>>12)&4095,0,sh-1);
         int clicked=(m&0x1000000) && !(old&0x1000000);
         int rclicked=(m&0x2000000) && !(old&0x2000000);
@@ -1606,14 +1663,14 @@ void app(void){
         }
         if(locked){
             if(clicked){locked=0;refresh=1;}
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
         if(viewer){
             if(clicked)viewer_action(mx,my);
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1622,14 +1679,14 @@ void app(void){
             if(clicked){menu_click(mx,my);}
             else if(rclicked){topmenu=0;refresh=1;}
             if(topmenu && st.uptime-topmenuAt<11)refresh=1;
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
         if(powerMenu){
             if(clicked)handle_power_click(mx,my);
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1643,7 +1700,7 @@ void app(void){
             }
             else if(rclicked){netmenu=0;refresh=1;}
             if(netmenu && st.uptime-netmenuAt<13)refresh=1;
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1660,7 +1717,7 @@ void app(void){
             }
             if(panel&&!panelClose && st.uptime-panelAt<16)refresh=1;
             if(panel&&panelClose && st.uptime-panelAt<18)refresh=1;
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1706,7 +1763,7 @@ void app(void){
             rclick=0;
         }
         if(!(m&0x1000000) && drag){
-            frameOwner=-1;cachedTop=0;refresh=1;
+            frameOwner=-1;refresh=1;
         }
         if(drag && win[drag].max)drag=0;
         if(drag && old!=m && win[drag].visible){
@@ -1714,63 +1771,50 @@ void app(void){
             int hi=sh-54-win_h(p);if(hi<0)hi=0;
             int nx=clamp(mx-dx,0,sw-win_w(p)),ny=clamp(my-dy,0,hi);
             if(nx!=p->x || ny!=p->y){
-                if(!refresh){
-                    // Damage only the old and new window boxes (with shadow
-                    // margin) plus the old and new cursor.
-                    int ww=win_w(p)+20,hh=win_h(p)+26;
-                    dam_add(p->x-20,p->y-14,p->x+ww,p->y+hh);
-                    dam_add(nx-20,ny-14,nx+ww,ny+hh);
-                    dam_add(px-4,py-4,px+32,py+36);
-                    dam_add(mx-4,my-4,mx+32,my+36);
-                    refresh=1;
-                }else dam_clear();
-                p->x=nx;p->y=ny;
+                // Rebuild the union of the old and new window boxes (including
+                // shadow falloff) plus both cursor footprints.
+                dam_add(p->x-SHADOW_R-2,p->y-SHADOW_R-2,
+                        p->x+win_w(p)+SHADOW_R+2,p->y+win_h(p)+SHADOW_R+SHADOW_Y+2);
+                dam_add(nx-SHADOW_R-2,ny-SHADOW_R-2,
+                        nx+win_w(p)+SHADOW_R+2,ny+win_h(p)+SHADOW_R+SHADOW_Y+2);
+                dam_add(px-4,py-4,px+32,py+36);
+                dam_add(mx-4,my-4,mx+32,my+36);
+                p->x=nx;p->y=ny;refresh=1;
             }
         }
         if(!(m&0x1000000))drag=0;
-        // The focused client is opaque and already on top. Preserve its rounded
-        // bottom corners and the cursor, and avoid recompositing the desktop.
-        if(clientUpdate && chrome_h(win+clientUpdate)==0)refresh=1;
-        if(clientUpdate && !refresh && m==old && !drag && !startOpen && !panel &&
-           !powerMenu && !topmenu && !netmenu && !askFor && !msgOpen && !viewer &&
-           !locked && !notifCount && windowScale==1024 && hover<0 &&
-           !win[clientUpdate].max && !toast_on() && !swActive){
-            Window *p=win+clientUpdate;
-            int x=p->x,y=p->y+chrome_h(p),w=p->w,h=p->h;
-            if(x>=0 && y>=0 && x+w<=sw && y+h<=sh && h>9){
-                cursor(0);
-                const u32 *src=(const u32*)APPBUF(clientUpdate);
-                for(int j=0;j<h;j++){
-                    int edge=j<h-9?0:9;
-                    blit(canvas+(y+j)*sw+x+edge,src+j*w+edge,w-2*edge);
-                }
-                frameOwner=-1;
-                cursor(1);show(x,y,w,h);
-                clientUpdate=0;
-            }
-        }
-        if(clientUpdate)refresh=1;
         if(refresh){
             // Window open/minimise/close animations repaint only the swept
             // rectangle of the animated window instead of the whole desktop.
             // Use the last rendered bounds, since a slow frame can skip ticks.
             static int oldAnim,ax,ay,bx,by;
-            int plain=!drag && !startOpen && !panel && !powerMenu && !topmenu && !netmenu && !askFor && !msgOpen && !viewer && !locked && hover<0 && !toast_on() && !swActive;
-            for(int k=0;k<dockCount && plain;k++)if(lift[k])plain=0;
-            int active=plain?order[ORDER_N-1]:0;
-            if(active && animKind[active]){
-                for(int k=0;k<ORDER_N-1;k++)if(animKind[order[k]])active=0;
-            }else active=0;
+            int full=locked || viewer || askFor || msgOpen || powerMenu || swActive;
+            if(full)dam_clear();
+            int active=0;
+            if(!full && !drag && !startOpen && !panel && !topmenu && !netmenu && hover<0 && !toast_on()){
+                active=order[ORDER_N-1];
+                if(!animKind[active])active=0;
+                for(int k=0;k<ORDER_N-1 && active;k++)if(animKind[order[k]])active=0;
+            }
             if(active){
-                if(oldAnim==active && cachedTop==active){
-                    dam_add(ax,ay,bx,by);
-                    dam_add(px-4,py-4,px+32,py+36);
-                    dam_add(mx-4,my-4,mx+32,my+36);
-                }
+                if(oldAnim==active){dam_add(ax,ay,bx,by);}
                 anim_rect(active,st.uptime-anim[active],&ax,&ay,&bx,&by);
                 if(damOn)dam_add(ax,ay,bx,by);
+            }else oldAnim=0;
+            // Flyouts slide/fade above the desktop: recompose only their
+            // footprint (with shadow margin) from BACK + windows first.
+            if(startOpen){
+                int x,y,w,h;start_metrics(&x,&y,&w,&h);
+                dam_add(x-32,y-24,x+w+32,y+h+40);
             }
-            oldAnim=active;
+            if(panel)dam_add(cc_px()-32,cc_py()-20,cc_px()+cc_pw()+32,cc_py()+cc_ph()+36);
+            if(topmenu){int x,y,w,h;menu_metrics(&x,&y,&w,&h);dam_add(x-32,y-24,x+w+32,y+h+36);}
+            if(netmenu){int x,y,w,h;netmenu_metrics(&x,&y,&w,&h);dam_add(x-32,y-24,x+w+32,y+h+36);}
+            if(toast_on())dam_add(sw-360,sh-52-64-32,sw,sh);
+            if(damOn && old!=m){
+                dam_add(px-4,py-4,px+32,py+36);
+                dam_add(mx-4,my-4,mx+32,my+36);
+            }
             render();cursor(1);
             show(0,0,sw,sh);
             dam_clear();refresh=0;
