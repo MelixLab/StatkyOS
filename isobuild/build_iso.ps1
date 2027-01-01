@@ -59,7 +59,12 @@ cmd /c copy /b /y "$zeroPrefix" + "$(Join-Path $build 'vol.img')" "$stageImg" | 
 if ($LASTEXITCODE) { throw 'copy /b failed' }
 Remove-Item $zeroPrefix -Force
 if ((Get-Item $stageImg).Length -ne $imgSize) { throw 'BOOT.IMG size mismatch' }
-$fs = [IO.File]::Open($stageImg, 'Open', 'ReadWrite')
+$fs = $null
+for ($try = 0; $try -lt 20 -and -not $fs; $try++) {
+    try { $fs = [IO.File]::Open($stageImg, 'Open', 'ReadWrite') }
+    catch { Start-Sleep -Milliseconds 250 }
+}
+if (-not $fs) { throw 'BOOT.IMG is still locked by another process' }
 try {
     $fs.Position = 0;          $fs.Write($boot, 0, $boot.Length); $fs.Flush()
     $fs.Position = 2048;       $fs.Write($kernel, 0, $kernel.Length); $fs.Flush()
@@ -98,7 +103,7 @@ while ($off -lt $rootLen) {
 }
 if ($extent -le 0) { throw 'BOOT.IMG not found in ISO root' }
 if ($fileLen -ne $imgSize) { throw "BOOT.IMG length mismatch: $fileLen vs $imgSize" }
-$lbaHits = Find-Pattern $iso ([byte[]](0xC9, 0xB3, 0xA7, 0x51))
+$lbaHits = @(Find-Pattern $iso ([byte[]](0xC9, 0xB3, 0xA7, 0x51)) | Where-Object { $_ -ge ($extent * 2048) -and $_ -lt ($extent * 2048 + 2048) })
 if ($lbaHits.Count -ne 1) { throw "img_lba marker count: $($lbaHits.Count)" }
 $lbaPos = $lbaHits[0]
 $iso[$lbaPos]   = [byte]($extent -band 0xFF)

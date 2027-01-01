@@ -2,9 +2,12 @@
 #include "../abi.h"
 #include "iconlib.h"
 extern const u8 font[];
+extern const u8 fontcjk[];
 enum { INK=0x202124, DIM=0x565b61, LINE=0xe5e6e8, PANEL=0xf5f6f8, ACTIVE=0xe5f1fc, BLUE=0x0067c0, WHITE=0xffffff, GREEN=0x078e79 };
+#ifndef STATKY_LIBC
 void *memcpy(void *d,const void *s,unsigned n){u8 *a=d;const u8 *b=s;while(n--)*a++=*b++;return d;}
 void *memset(void *d,int c,unsigned n){u8 *a=d;while(n--)*a++=(u8)c;return d;}
+#endif
 static u32 *pixels;
 static int width,height;
 // Dirty-rectangle clip: active only when pixels == clipBase (the canvas).
@@ -14,6 +17,17 @@ static int clipOn,clipX0,clipY0,clipX1,clipY1,clipW,clipH;
 static void clip_to(u32 *base,int x0,int y0,int x1,int y1,int w,int h){clipBase=base;clipOn=1;clipX0=x0;clipY0=y0;clipX1=x1;clipY1=y1;clipW=w;clipH=h;}
 static void set_clip(u32 *base,int on,int x0,int y0,int x1,int y1){clipBase=base;clipOn=on;clipX0=x0;clipY0=y0;clipX1=x1;clipY1=y1;}
 static void target(u32 *buf,int w,int h){pixels=buf;width=w;height=h;}
+// Poll the client rectangle published by the compositor. Returns 1 when the
+// logical window size changed, so the caller can re-target its surface.
+#ifdef USER
+static int client_sync(int *w,int *h){
+    unsigned s=winsize_get();
+    int nw=(int)(s&4095),nh=(int)((s>>12)&4095);
+    if(nw<1 || nh<1 || nw*(long)nh>(long)WIN_MAX_PIXELS)return 0;
+    if(nw==*w && nh==*h)return 0;
+    *w=nw;*h=nh;return 1;
+}
+#endif
 static int clamp(int a,int lo,int hi){return a<lo?lo:a>hi?hi:a;}
 static int ab(int a){return a<0?-a:a;}
 static int hit(int x,int y,int a,int b,int w,int h){return x>=a && y>=b && x<a+w && y<b+h;}
@@ -64,11 +78,67 @@ static void line(int x,int y,int a,int b,u32 c){
         else{blend(u>>8,v>>8,c,256-(u&255));blend((u>>8)+1,v>>8,c,u&255);}
     }
 }
+static int last_glyph_cp=32;
+static int cjk_find(unsigned cp){
+    const u8 *f=fontcjk;int n=*(const int*)f;const u16 *keys=(const u16*)(f+4);
+    int lo=0,hi=n;
+    while(lo<hi){int mid=(lo+hi)/2;if(keys[mid]==cp)return mid;if(keys[mid]<cp)lo=mid+1;else hi=mid;}
+    return -1;
+}
+static int cjk_adv(int size){return size==0?16:size==1?16:size==2?22:30;}
+// Packed 16x18 glyph: 18 big-endian row bitmasks, then 4-bit alpha for set pixels.
+static void cjk_load(const u8 *f,int n,int idx,u8 *g){
+    const u32 *offs=(const u32*)(f+4+n*2);
+    const u8 *p=f+offs[idx];
+    const u8 *m=p,*dp=p+36;int pos=0;
+    for(int y=0;y<18;y++){
+        int mask=(m[y*2]<<8)|m[y*2+1];
+        for(int x=0;x<16;x++){
+            u8 a=0;
+            if(mask&(0x8000>>x)){u8 b=dp[pos>>1];a=(pos&1)?(b&15):(b>>4);pos++;}
+            g[y*16+x]=a;
+        }
+    }
+}
+static int cjk_bil18(const u8 *g,int fx,int fy){
+    int x0=fx>>4,y0=fy>>4,tx=fx&15,ty=fy&15;
+    if(x0>15)x0=15;if(y0>17)y0=17;
+    int x1=x0<15?x0+1:x0,y1=y0<17?y0+1:y0;
+    int a=g[y0*16+x0]*(16-tx)+g[y0*16+x1]*tx;
+    int b=g[y1*16+x0]*(16-tx)+g[y1*16+x1]*tx;
+    return ((a*(16-ty)+b*ty)*17)>>8;
+}
+static void cjk_draw(int x,int y,unsigned cp,int size,u32 color){
+    int idx=cjk_find(cp);if(idx<0)return;
+    int n=*(const int*)fontcjk;
+    u8 g[18*16];
+    cjk_load(fontcjk,n,idx,g);
+    int sz=cjk_adv(size);
+    if(sz==16){
+        for(int j=0;j<18;j++)for(int i=0;i<16;i++){
+            int a=g[j*16+i];if(a)blend(x+i,y+j,color,a*17);
+        }
+        return;
+    }
+    if(sz>16){
+        int dw=(sz*16+9)/18,dx=(sz-dw)/2;
+        for(int j=0;j<sz;j++){
+            int fy=((2*j+1)*144)/sz;
+            for(int i=0;i<dw;i++){
+                int fx=((2*i+1)*128)/dw;
+                int a=cjk_bil18(g,fx,fy);
+                if(a*115/100<112)a=0;
+                if(a)blend(x+dx+i,y+j,color,255);
+            }
+        }
+        return;
+    }
+}
 static int glyph(const char **s){
     const u8 *p=(const u8*)*s;int k=*p++;
     if(k>=224){k=((k&15)<<12)|((p[0]&63)<<6)|(p[1]&63);p+=2;}
     else if(k>=192)k=((k&31)<<6)|(*p++&63);
-    *s=(const char*)p;
+    *s=(const char*)p;last_glyph_cp=k;
     int lo=0,hi=*(const int*)font;const u16 *keys=(const u16*)(font+4);
     while(lo<hi){
         int mid=(lo+hi)/2;
@@ -83,7 +153,11 @@ static int label(int x,int y,const char *s,u32 color,int size){
     const u8 *start=font+4+count*2;
     for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
     while(*s){
-        const u8 *p=start+glyph(&s)*(1+w*h/2);
+        int gi=glyph(&s);
+        if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){
+            cjk_draw(x,y,(unsigned)last_glyph_cp,size,color);x+=cjk_adv(size);continue;
+        }
+        const u8 *p=start+gi*(1+w*h/2);
         int advance=*p++;
         for(int j=0;j<h;j++)for(int i=0;i<w;i+=2){
             int a=*p++;
@@ -101,7 +175,7 @@ static int label_w(const char *s,int size){
     const u8 *start=font+4+count*2;
     for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
     int x=0;
-    while(*s){const u8 *p=start+glyph(&s)*(1+w*h/2);x+=*p;}
+    while(*s){int gi=glyph(&s);if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){x+=cjk_adv(size);continue;}const u8 *p=start+gi*(1+w*h/2);x+=*p;}
     return x;
 }
 static int number(int x,int y,u32 v,const char *unit,u32 color,int size){

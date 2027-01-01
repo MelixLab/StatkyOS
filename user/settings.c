@@ -1,9 +1,12 @@
 #include "ui.h"
-// Settings 0.5. Sidebar + title bar are one chrome surface; content pages live
+#include "cursorcfg.h"
+#include "filedlg.h"
+// Settings 0.6. Sidebar + title bar are one chrome surface; content pages live
 // on a rounded panel, each with its own heading row and back arrow.
 static Stats st;
-static u32 surface[SW*SH];
+static u32 surface[WIN_MAX_PIXELS];
 static int nav,page;
+static int AW=SW,AH=SH,OW=492;
 static AccountList ulist;
 static int udlg;                 // 1 = add account, 2 = delete confirm
 static char uname[16],upass[20],uconfirm[16],umsg[120];
@@ -15,15 +18,15 @@ static u32 role_color(unsigned r){return r==ROLE_SYSTEM?0x9a6700:r==ROLE_ADMIN?B
 static u32 role_bg(unsigned r){return r==ROLE_SYSTEM?0xfdf1d6:r==ROLE_ADMIN?0xe7efff:0xedf1f7;}
 static const unsigned uroles[4]={ROLE_USER,ROLE_ADMIN,ROLE_SYSTEM,ROLE_GUEST};
 static const char *urole_labels[4]={"普通用户","管理员","特殊权限","来宾"};
-static const unsigned modes[4][2]={{1024,768},{1152,720},{1280,720},{1280,800}};
-static const char *ratios[4]={"4:3","16:10","16:9","16:10"};
+static const unsigned modes[4][2]={{800,600},{1024,768},{1152,720},{1280,720}};
+static const char *ratios[4]={"4:3","4:3","16:10","16:9"};
+static int mode_ok(int j){int lim=st.gpuMaxW&&st.gpuMaxH;return !lim||(modes[j][0]<=st.gpuMaxW&&modes[j][1]<=st.gpuMaxH);}
 #define CHROME 0xf3f5fa
 #define BG     0xfbfcfe
 #define CARD   0xffffff
 #define EDGE   0xdde4ef
 #define TRACK  0xdfe5ee
 #define OX     206
-#define OW     492
 #define OY     26
 
 static int put(char *d,int n,const char *s){
@@ -46,8 +49,10 @@ static int mtext(const char *s,int size){
     const u8 *start=font+4+count*2;
     for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
     while(*s){
-        const u8 *p=start+glyph(&s)*(1+w*h/2);
-        x+=*p++;
+        int gi=glyph(&s);
+        if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){x+=cjk_adv(size);continue;}
+        const u8 *p=start+gi*(1+w*h/2);
+        x+=*p;
     }
     return x;
 }
@@ -107,11 +112,585 @@ static void navcard(int y,int id,const char *title,const char *sub){
     lab(OX+62,y+34,sub,DIM,0);
     chevron(OX+OW-30,y+23+OY,0x8a99b3);
 }
+static char ptrPath[64]="default";
+static int ptrSize=48;
+static char ptrThemes[12][28];
+static int ptrThemeN,ptrMsgTone,ptrPage,ptrTest,ptrBusy;
+static char ptrMsg[96];
+static const char *const ptrRoleNames[CF_ROLES]={
+    "箭头","帮助","后台工作","忙碌","十字","文本","手写","禁止",
+    "垂直调整","水平调整","对角调整 1","对角调整 2","移动","交替选择",
+    "链接选择","位置选择","用户账户"
+};
+static void paint(void);
+static void settings_cursor_sync(void);
+static void ptr_name(char *out,int max){
+    if(!ptrPath[0] || cc_ieq(ptrPath,"default")){
+        int n=0;const char *s="默认指针（内置箭头）";while(s[n] && n<max-1){out[n]=s[n];n++;}out[n]=0;
+        return;
+    }
+    char leaf[40];cc_leaf(ptrPath,leaf,sizeof leaf);
+    if(cc_ieq(leaf,"PandaTomato")){
+        int n=0;const char *s="胖达tomato（动态指针）";while(s[n] && n<max-1){out[n]=s[n];n++;}out[n]=0;
+        return;
+    }
+    int n=0;while(leaf[n] && n<max-1){out[n]=leaf[n];n++;}out[n]=0;
+}
+static void ptr_refresh(void){
+    if(cc_read_config(ptrPath,sizeof ptrPath,&ptrSize)<0){put(ptrPath,0,"default");ptrSize=48;}
+    if(!ptrPath[0])put(ptrPath,0,"default");
+    ptrThemeN=0;
+    u32 din=0,ds=0;u8 dt=0;
+    if(cc_lookup("/System/Cursors",&din,&dt,&ds)>=0 && dt==FS_DIR){
+        cc_req.vol=0;cc_req.parent=din;cc_req.count=0;cc_req.result=0;
+        if(!call(FSTABLE,(u32)&cc_req) && cc_req.result>=0){
+            for(unsigned i=0;i<cc_req.count && ptrThemeN<12;i++){
+                FsEntry *e=&cc_req.entries[i];
+                if(e->type!=FS_DIR || cc_ieq(e->name,"here"))continue;
+                int k=0;while(e->name[k] && k<27){ptrThemes[ptrThemeN][k]=e->name[k];k++;}
+                ptrThemes[ptrThemeN][k]=0;ptrThemeN++;
+            }
+        }
+    }
+    int pages=(1+ptrThemeN+4)/5;if(pages<1)pages=1;
+    if(ptrPage>=pages)ptrPage=pages-1;if(ptrPage<0)ptrPage=0;
+}
+static int ptr_apply(const char *path){
+    int n=0;
+    if(!path || !path[0] || cc_ieq(path,"default")){
+        const char *ds="default";while(ds[n]){ptrPath[n]=ds[n];n++;}ptrPath[n]=0;
+    }else{while(path[n] && n<63){ptrPath[n]=path[n];n++;}ptrPath[n]=0;}
+    int rc=cc_write_config(ptrPath,ptrSize);
+    if(rc<0){
+        int k=put(ptrMsg,0,"保存失败，代码 ");putnum(ptrMsg,k,(unsigned)(-rc),"");
+        ptrMsgTone=1;
+    }else{
+        put(ptrMsg,0,"已应用指针主题，桌面立即生效。");ptrMsgTone=0;
+    }
+    ptr_refresh();
+    return rc;
+}
+static void cursor_page(void){
+    heading("鼠标指针",0);
+    int tbx=OX+OW-124,tby=20,tbw=124,tbh=28;
+    box(tbx,tby,tbw,tbh,8,0xeaf2ff);
+    box(tbx+1,tby+1,tbw-2,tbh-2,7,0xf5f9ff);
+    {
+        const char *bt="指针角色测试";
+        label(tbx+(tbw-mtext(bt,0))/2,tby+7,bt,BLUE,0);
+    }
+    panel(OX,46,OW,62);
+    lib_icon(OX+18,46+18+OY,IL_MOUSE,28,INK);
+    lab(OX+58,54,"当前指针主题",DIM,0);
+    char name[48];ptr_name(name,sizeof name);
+    lab(OX+58,75,name,INK,1);
+    char szs[16];int sn=putnum(szs,0,(unsigned)ptrSize," px");
+    lab(OX+OW-20-mtext(szs,0),62,szs,BLUE,0);
+    (void)sn;
+    lab(OX+4,120,"指针主题",DIM,0);
+    int total=1+ptrThemeN,pages=(total+4)/5;if(pages<1)pages=1;
+    if(ptrPage>=pages)ptrPage=pages-1;if(ptrPage<0)ptrPage=0;
+    if(pages>1){
+        char pg[16];int pn=putnum(pg,0,(unsigned)(ptrPage+1)," / ");putnum(pg,pn,(unsigned)pages,"");
+        lab(OX+OW-224,124,pg,DIM,0);
+        box(OX+OW-162,116+OY,70,26,8,0xeef2f8);
+        lab(OX+OW-152,122,"上一页",ptrPage>0?INK:0xaab3c2,0);
+        box(OX+OW-86,116+OY,70,26,8,0xeef2f8);
+        lab(OX+OW-76,122,"下一页",ptrPage+1<pages?INK:0xaab3c2,0);
+    }
+    int base=ptrPage*5,rows=total-base;if(rows>5)rows=5;if(rows<0)rows=0;
+    for(int i=0;i<rows;i++){
+        int idx=base+i,y=140+i*36;
+        char rn[48];
+        int sel;
+        if(idx==0){put(rn,0,"默认指针（内置箭头）");sel=(!ptrPath[0]||cc_ieq(ptrPath,"default"));}
+        else{
+            char leaf[40];char tp[64];
+            const char *tn=ptrThemes[idx-1];
+            if(cc_ieq(tn,"PandaTomato"))put(rn,0,"胖达tomato（动态指针）");
+            else put(rn,0,tn);
+            put(tp,0,"/System/Cursors/");put(tp,slen(tp),tn);
+            cc_leaf(ptrPath,leaf,sizeof leaf);
+            sel=cc_ieq(leaf,tn) || cc_ieq(ptrPath,tp);
+        }
+        box(OX,y+OY,OW,32,9,sel?BLUE:EDGE);
+        box(OX+1,y+OY+1,OW-2,30,8,sel?0xeaf2ff:CARD);
+        lab(OX+16,y+7,rn,sel?BLUE:INK,0);
+        if(sel)lab(OX+OW-18-mtext("当前",0),y+7,"当前",BLUE,0);
+    }
+    // Windows cursor packages ship an .inf that maps all 17 cursor roles.
+    int by=326;
+    box(OX,by+OY,OW,36,9,0xeaf2ff);
+    box(OX+1,by+OY+1,OW-2,34,8,0xf5f9ff);
+    {
+        const char *bt="安装 Windows 指针包（.inf）";
+        int bw=mtext(bt,0);
+        lab(OX+(OW-bw)/2,by+9,bt,BLUE,0);
+    }
+    lab(OX+4,378,"指针大小",DIM,0);
+    {
+        const int vals[3]={32,48,64};
+        const char *labels[3]={"小 32","中 48","大 64"};
+        int bw=68,bx0=OX+OW-3*bw-2*5;
+        for(int k=0;k<3;k++){
+            int bx=bx0+k*(bw+5),on=ptrSize==vals[k];
+            box(bx,370+OY,bw,30,8,on?BLUE:0xeef2f8);
+            int tw=mtext(labels[k],0);
+            lab(bx+(bw-tw)/2,377,labels[k],on?WHITE:INK,0);
+        }
+    }
+    if(ptrMsg[0])lab(OX+4,404,ptrMsg,ptrMsgTone?0xc32943:0x0f7b0f,0);
+    else lab(OX+4,404,"选择 右键安装.inf / install.inf，安装全部 17 个指针角色。",DIM,0);
+}
+static void ptr_test_page(void){
+    heading("指针角色测试",1);
+    panel(OX,46,OW,334);
+    int cols=3,tw=(OW-24-2*8)/3,th=42;
+    for(int i=0;i<CF_ROLES;i++){
+        int col=i%cols,row=i/cols;
+        int x=OX+12+col*(tw+8),y=58+row*(th+6);
+        box(x,y+OY,tw,th,9,EDGE);
+        box(x+1,y+1+OY,tw-2,th-2,8,CARD);
+        lab(x+12,y+11,ptrRoleNames[i],INK,0);
+    }
+    lab(OX+4,352,"悬停任一卡片即可预览对应指针；已安装的指针包会使用全部 17 个角色。",DIM,0);
+}
+// ---- Windows cursor pack installer (.inf) --------------------------------
+static const char *const impCanon[17]={
+    "arrow","help","working","busy","cross","text","handwriting","unavailable",
+    "vert","horz","dgn1","dgn2","move","alternate","link","loc","person"
+};
+// Every role in the Windows 17-slot scheme maps to a compositor role.
+static char impInf[8192],impRaw[1024],impExp[1024];
+static char impScheme[64],impFiles[17][32],impSrc[17][128];
+static unsigned char impFound[17];
+static int impFileN;
+static int imp_find_ci(const char *h,const char *nd){
+    for(int i=0;h[i];i++){
+        int j=0;while(nd[j] && cc_low((u8)h[i+j])==cc_low((u8)nd[j]))j++;
+        if(!nd[j])return i;
+    }
+    return -1;
+}
+static int imp_get_string(const char *key,char *out,int max){
+    int s=imp_find_ci(impInf,"[strings]");if(s<0)return 0;
+    const char *p=impInf+s;
+    while(*p && *p!='\n')p++;if(*p=='\n')p++;
+    while(*p){
+        const char *e=p;while(*e && *e!='\r' && *e!='\n')e++;
+        const char *q=p;while(q<e && (*q==' '||*q=='\t'))q++;
+        if(q<e && *q=='[')break;
+        char kb[40];int kn=0;
+        while(q<e && *q!='=' && *q!=' ' && *q!='\t' && kn<39)kb[kn++]=*q++;
+        kb[kn]=0;
+        while(q<e && (*q==' '||*q=='\t'))q++;
+        if(kn && q<e && *q=='='){
+            q++;while(q<e && (*q==' '||*q=='\t'))q++;
+            if(cc_ieq(kb,key)){
+                int n=0;
+                if(q<e && *q=='"'){
+                    q++;while(q<e && *q!='"' && n<max-1)out[n++]=*q++;
+                }else{
+                    const char *z=e;while(z>q && (z[-1]==' '||z[-1]=='\t'))z--;
+                    while(q<z && n<max-1)out[n++]=*q++;
+                }
+                out[n]=0;return 1;
+            }
+        }
+        p=e;while(*p=='\r'||*p=='\n')p++;
+    }
+    return 0;
+}
+static void imp_expand(const char *in,char *out,int max){
+    int n=0,i=0;
+    while(in[i] && n<max-1){
+        if(in[i]=='%'){
+            int j=i+1;
+            while(in[j] && in[j]!='%' && in[j]!=' ' && j-i<28)j++;
+            if(in[j]=='%'){
+                char key[32];int kl=j-i-1;if(kl>30)kl=30;
+                for(int k=0;k<kl;k++)key[k]=in[i+1+k];key[kl]=0;
+                char val[96];
+                if(kl && imp_get_string(key,val,sizeof val)){
+                    for(int k=0;val[k] && n<max-1;k++)out[n++]=val[k];
+                    i=j+1;continue;
+                }
+                for(int k=i;k<=j && n<max-1;k++)out[n++]=in[k];
+                i=j+1;continue;
+            }
+        }
+        out[n++]=in[i++];
+    }
+    out[n]=0;
+}
+static int imp_basename(const char *p,char *out,int max){
+    int start=0,last=0;
+    for(int i=0;p[i];i++){
+        if(p[i]=='\\'||p[i]=='/'){start=i+1;last=start;}
+    }
+    int n=0;
+    for(int i=start;p[i] && p[i]!='"';i++){
+        if(p[i]=='\r'||p[i]=='\n')break;
+        if(n<max-1)out[n++]=p[i];
+    }
+    while(n>0 && (out[n-1]==' '||out[n-1]=='\t'))n--;
+    out[n]=0;(void)last;
+    return n;
+}
+static int imp_parse_inf(void){
+    impScheme[0]=0;impFileN=0;
+    for(int i=0;i<17;i++)impFiles[i][0]=0;
+    int s=imp_find_ci(impInf,"Control Panel\\Cursors\\Schemes");
+    if(s<0)return -1;
+    const char *p=impInf+s;
+    while(*p && *p!='"')p++;if(!*p)return -1;p++;
+    while(*p && *p!='"')p++;if(!*p)return -1;p++;
+    int n=0;while(*p && *p!='"' && n<95)impRaw[n++]=*p++;impRaw[n]=0;
+    imp_expand(impRaw,impScheme,sizeof impScheme);
+    // Past the closing quote of the scheme name.  A Cursors\Schemes AddReg
+    // line has an (often empty) type field between the name and the data:
+    //   HKCU,"Control Panel\Cursors\Schemes","%SCHEME_NAME%",,"%10%\...\"
+    // Skip that empty field, then read the quoted cursor list.
+    while(*p && *p!='"')p++;if(!*p)return -1;p++;
+    while(*p && (*p==' '||*p=='\t'||*p==','))p++;
+    n=0;
+    if(*p=='"'){
+        p++;
+        while(*p && *p!='"' && n<(int)sizeof(impRaw)-1)impRaw[n++]=*p++;
+    }else{
+        while(*p && *p!='\r' && *p!='\n' && n<(int)sizeof(impRaw)-1)impRaw[n++]=*p++;
+    }
+    impRaw[n]=0;
+    imp_expand(impRaw,impExp,sizeof impExp);
+    int start=0;
+    for(int i=0;;i++){
+        if(impExp[i]==',' || !impExp[i]){
+            int a=start,b=i;
+            while(a<b && (impExp[a]==' '||impExp[a]=='\t'))a++;
+            while(b>a && (impExp[b-1]==' '||impExp[b-1]=='\t'))b--;
+            if(impFileN<17){
+                char tok[96];int tn=0;
+                for(int k=a;k<b && tn<95;k++)tok[tn++]=impExp[k];tok[tn]=0;
+                imp_basename(tok,impFiles[impFileN],sizeof impFiles[impFileN]);
+                impFileN++;
+            }
+            if(!impExp[i])break;
+            start=i+1;
+        }
+    }
+    return impFileN>0?0:-2;
+}
+static void imp_sanitize_folder(const char *s,char *out,int max){
+    int n=0,lim=max<25?max-1:24;
+    while(*s && n<lim){
+        unsigned char c=(unsigned char)*s++;
+        if(c==' '||c=='\t'||c=='/'||c=='\\'||c==':'||c<' ')c='_';
+        if(n==0 && c=='.')c='_';
+        out[n++]=(char)c;
+    }
+    if(n>0){
+        int k=n-1,cont=0;
+        while(k>=0 && (((unsigned char)out[k])&0xc0)==0x80 && cont<3){k--;cont++;}
+        if(k>=0){
+            unsigned char c=(unsigned char)out[k];
+            int need=c>=0xf0?4:c>=0xe0?3:c>=0xc0?2:1;
+            if(k+need>n)n=k;
+        }
+    }
+    if(!n){out[0]='C';out[1]='u';out[2]='r';n=3;}
+    out[n]=0;
+}
+static void imp_dir_of(const char *file,char *out,int max){
+    int slash=-1;for(int i=0;file[i];i++)if(file[i]=='/')slash=i;
+    if(slash<0){out[0]=0;return;}
+    if(slash==0){out[0]='/';out[1]=0;return;}
+    int n=slash<max-1?slash:max-1;
+    for(int i=0;i<n;i++)out[i]=file[i];out[n]=0;
+}
+static void imp_parent_dir(const char *dir,char *out,int max){
+    int n=0;while(dir[n])n++;
+    while(n>1 && dir[n-1]=='/')n--;
+    int s=n;while(s>0 && dir[s-1]!='/')s--;
+    if(s<=1){out[0]='/';out[1]=0;return;}
+    while(s>1 && dir[s-1]=='/')s--;
+    if(s>=max)s=max-1;
+    for(int i=0;i<s;i++)out[i]=dir[i];out[s]=0;
+}
+static int imp_candidate(const char *dir,const char *name,char *out,int max){
+    if(!dir || !dir[0] || !name || !name[0])return 0;
+    int n=0;
+    while(dir[n] && n<max-40)out[n]=dir[n],n++;
+    if(n && out[n-1]!='/')out[n++]='/';
+    int k=0;while(name[k] && n<max-1)out[n++]=name[k++];
+    out[n]=0;
+    u32 ino=0,sz=0;u8 typ=0;
+    if(cc_lookup(out,&ino,&typ,&sz)>=0 && typ==FS_FILE)return 1;
+    out[0]=0;return 0;
+}
+static int imp_scan_dirs(const char *dir,const char *name,char *out,int max){
+    u32 din=0,ds=0;u8 dt=0;
+    if(cc_lookup(dir,&din,&dt,&ds)<0 || dt!=FS_DIR)return 0;
+    char subs[12][28];int sn=0;
+    cc_req.vol=0;cc_req.parent=din;cc_req.count=0;cc_req.result=0;
+    if(call(FSTABLE,(u32)&cc_req) || cc_req.result<0)return 0;
+    for(unsigned i=0;i<cc_req.count && sn<12;i++){
+        if(cc_req.entries[i].type!=FS_DIR)continue;
+        if(cc_ieq(cc_req.entries[i].name,".") || cc_ieq(cc_req.entries[i].name,".."))continue;
+        int k=0;while(cc_req.entries[i].name[k] && k<27){subs[sn][k]=cc_req.entries[i].name[k];k++;}
+        subs[sn][k]=0;sn++;
+    }
+    for(int i=0;i<sn;i++){
+        char sub[128];int n=0;
+        while(dir[n] && n<100){sub[n]=dir[n];n++;}
+        if(n && sub[n-1]!='/')sub[n++]='/';
+        int k=0;while(subs[i][k] && n<126){sub[n++]=subs[i][k++];}sub[n]=0;
+        if(imp_candidate(sub,name,out,max))return 1;
+    }
+    return 0;
+}
+static int imp_find_source(const char *infDir,const char *curLeaf,const char *name,char *out,int max){
+    if(imp_candidate(infDir,name,out,max))return 1;
+    char parent[128];imp_parent_dir(infDir,parent,sizeof parent);
+    if(imp_candidate(parent,name,out,max))return 1;
+    if(curLeaf[0]){
+        char sub[128];int n=0;
+        while(infDir[n] && n<90){sub[n]=infDir[n];n++;}
+        if(n && sub[n-1]!='/')sub[n++]='/';
+        int k=0;while(curLeaf[k] && n<125){sub[n++]=curLeaf[k++];}sub[n]=0;
+        if(imp_candidate(sub,name,out,max))return 1;
+        n=0;while(parent[n] && n<90){sub[n]=parent[n];n++;}
+        if(n && sub[n-1]!='/')sub[n++]='/';
+        k=0;while(curLeaf[k] && n<125){sub[n++]=curLeaf[k++];}sub[n]=0;
+        if(imp_candidate(sub,name,out,max))return 1;
+    }
+    if(imp_scan_dirs(infDir,name,out,max))return 1;
+    if(parent[0] && !cc_ieq(parent,"/System/Cursors") && imp_scan_dirs(parent,name,out,max))return 1;
+    return 0;
+}
+static int imp_path_within(const char *dir,const char *file){
+    int i=0;while(dir[i] && file[i] && cc_low((u8)dir[i])==cc_low((u8)file[i]))i++;
+    if(dir[i])return 0;
+    return file[i]==0 || file[i]=='/';
+}
+static int imp_clear_files(u32 din){
+    for(;;){
+        cc_req.vol=0;cc_req.parent=din;cc_req.count=0;cc_req.result=0;
+        if(call(FSTABLE,(u32)&cc_req) || cc_req.result<0)return -1;
+        u32 ino=0;int found=0;
+        for(unsigned i=0;i<cc_req.count;i++)
+            if(cc_req.entries[i].type==FS_FILE){ino=cc_req.entries[i].inode;found=1;break;}
+        if(!found)return 0;
+        cc_req.vol=0;cc_req.inode=ino;cc_req.result=0;
+        if(call(FSDELETE,(u32)&cc_req) || cc_req.result<0)return -1;
+    }
+}
+static int imp_prepare_dir(const char *base,char *outPath,int max,u32 *outIno){
+    (void)max;
+    for(int attempt=0;attempt<10;attempt++){
+        char cand[32];int n=0;
+        while(base[n] && n<23){cand[n]=base[n];n++;}
+        if(attempt){
+            cand[n++]='_';
+            cand[n++]=(char)('0'+attempt);
+        }
+        cand[n]=0;
+        int pn=0;
+        const char *root="/System/Cursors/";
+        while(root[pn]){outPath[pn]=root[pn];pn++;}
+        int k=0;while(cand[k])outPath[pn++]=cand[k++];
+        outPath[pn]=0;
+        u32 din=0,ds=0;u8 dt=0;
+        if(cc_lookup(outPath,&din,&dt,&ds)>=0){
+            if(dt!=FS_DIR)continue;
+            int conflict=0;
+            for(int i=0;i<17;i++){
+                if(impFound[i] && imp_path_within(outPath,impSrc[i])){conflict=1;break;}
+            }
+            if(conflict)continue;
+            if(imp_clear_files(din)<0)continue;
+            *outIno=din;return 0;
+        }
+        u32 pin=0,ps=0;u8 pt=0;
+        if(cc_lookup("/System/Cursors",&pin,&pt,&ps)<0 || pt!=FS_DIR)return -1;
+        cc_req.vol=0;cc_req.parent=pin;cc_req.type=FS_DIR;cc_req.result=0;
+        k=0;while(cand[k]){cc_req.name[k]=cand[k];k++;}cc_req.name[k]=0;
+        if(call(FSMKDIR,(u32)&cc_req) || cc_req.result<0)continue;
+        if(cc_lookup(outPath,&din,&dt,&ds)<0 || dt!=FS_DIR)continue;
+        *outIno=din;return 0;
+    }
+    return -1;
+}
+static int imp_copy_role(const char *srcPath,u32 dstDir,const char *dstName){
+    u32 sin=0,ssz=0;u8 styp=0;
+    if(cc_lookup(srcPath,&sin,&styp,&ssz)<0 || styp!=FS_FILE)return -1;
+    u32 old=0,osz=0;u8 otyp=0;
+    if(cc_find_child(dstDir,dstName,&old,&otyp,&osz)>=0 && otyp==FS_FILE){
+        cc_req.vol=0;cc_req.inode=old;cc_req.result=0;
+        if(call(FSDELETE,(u32)&cc_req) || cc_req.result<0)return -2;
+    }
+    cc_req.vol=0;cc_req.parent=dstDir;cc_req.type=FS_FILE;cc_req.result=0;
+    int k=0;while(dstName[k] && k<27){cc_req.name[k]=dstName[k];k++;}cc_req.name[k]=0;
+    if(call(FSMKDIR,(u32)&cc_req) || cc_req.result<0)return -3;
+    u32 din=0,dsz=0;u8 dtyp=0;
+    if(cc_find_child(dstDir,dstName,&din,&dtyp,&dsz)<0 || dtyp!=FS_FILE)return -4;
+    u32 off=0;
+    while(off<ssz){
+        u32 chunk=ssz-off;if(chunk>4096)chunk=4096;
+        int got=cc_read_at(sin,off,cc_req.data,chunk);
+        if(got<=0)return -5;
+        cc_req.vol=0;cc_req.inode=din;cc_req.offset=off;cc_req.size=(u32)got;cc_req.result=0;
+        if(call(FSWRITE,(u32)&cc_req) || cc_req.result<0)return -6;
+        off+=(u32)got;
+    }
+    return 0;
+}
+static void ptr_install_inf(const char *infPath){
+    u32 len=0;
+    if(cc_read_all(infPath,impInf,sizeof(impInf)-1,&len)<0){
+        put(ptrMsg,0,"无法读取 INF 文件。");ptrMsgTone=1;return;
+    }
+    impInf[len]=0;
+    if(imp_parse_inf()<0 || !impScheme[0]){
+        put(ptrMsg,0,"不是有效的 Windows 鼠标方案 INF（未找到 Scheme.Reg）。");ptrMsgTone=1;return;
+    }
+    char infDir[128],curLeaf[32]="";
+    imp_dir_of(infPath,infDir,sizeof infDir);
+    char cd[96];
+    if(imp_get_string("CUR_DIR",cd,sizeof cd)){
+        char ex[128];imp_expand(cd,ex,sizeof ex);
+        imp_basename(ex,curLeaf,sizeof curLeaf);
+    }
+    int found=0,declared=0;
+    for(int i=0;i<17;i++){
+        impFound[i]=0;impSrc[i][0]=0;
+        if(!impFiles[i][0])continue;
+        declared++;
+        if(imp_find_source(infDir,curLeaf,impFiles[i],impSrc[i],sizeof impSrc[i])){
+            impFound[i]=1;found++;
+        }
+    }
+    if(!found){
+        put(ptrMsg,0,"安装失败：INF 同目录下没有找到对应的 .cur/.ani 文件。");ptrMsgTone=1;return;
+    }
+    // The package already lives in a theme folder under /System/Cursors (the
+    // preloaded sample or a previous install).  Its files are already usable
+    // by role name, so apply it in place instead of making a second copy.
+    int reuse=imp_path_within("/System/Cursors",infDir);
+    if(reuse){
+        for(int i=0;i<17;i++)
+            if(impFiles[i][0] && (!impFound[i] || !imp_path_within(infDir,impSrc[i]))){reuse=0;break;}
+    }
+    if(reuse){
+        if(ptr_apply(infDir)<0)return;
+        char b[96];
+        if(found==17){int n=put(b,0,"已应用现有主题 ");n=put(b,n,impScheme);put(b,n,"：全部 17 个角色，未重复复制");}
+        else{int n=put(b,0,"已应用现有主题 ");n=put(b,n,impScheme);n=put(b,n,"：");n=putnum(b,n,(unsigned)found,"/17 个角色可用");}
+        put(ptrMsg,0,b);ptrMsgTone=0;
+        return;
+    }
+    ptrBusy=1;settings_cursor_sync();
+    char folder[32],dirPath[64];u32 din=0;
+    imp_sanitize_folder(impScheme,folder,sizeof folder);
+    if(imp_prepare_dir(folder,dirPath,sizeof dirPath,&din)<0){
+        ptrBusy=0;settings_cursor_sync();
+        put(ptrMsg,0,"安装失败：无法创建 /System/Cursors 主题目录。");ptrMsgTone=1;return;
+    }
+    int copied=0,missing=0;
+    for(int i=0;i<17;i++){
+        if(!impFiles[i][0])continue;
+        if(!impFound[i]){missing++;continue;}
+        char dst[32];int n=0;
+        const char *cn=impCanon[i];while(cn[n]){dst[n]=cn[n];n++;}
+        const char *ext=cc_ends(impFiles[i],".ani")?".ani":".cur";
+        for(int k=0;ext[k];k++)dst[n++]=ext[k];
+        dst[n]=0;
+        if(imp_copy_role(impSrc[i],din,dst)==0)copied++;else missing++;
+    }
+    ptrBusy=0;settings_cursor_sync();
+    if(!copied){
+        ptr_refresh();
+        put(ptrMsg,0,"安装失败：没有成功复制任何指针文件。");ptrMsgTone=1;return;
+    }
+    if(ptr_apply(dirPath)<0)return;
+    if(missing || (declared && copied<17)){
+        char b[96];int n=put(b,0,"已安装 ");n=putnum(b,n,(unsigned)copied,"/17 个指针角色，");n=putnum(b,n,(unsigned)missing," 项缺失");
+        b[n]=0;put(ptrMsg,0,b);ptrMsgTone=1;
+    }else{
+        char b[96];int n=put(b,0,"已安装并应用 ");n=put(b,n,impScheme);put(b,n,"：全部 17 个角色");
+        put(ptrMsg,0,b);ptrMsgTone=0;
+    }
+}
+static void ptr_choose_file(void){
+    char full[128];
+    paint();
+    call(COMMIT,(u32)surface);
+    target(surface,AW,AH);
+    int r=file_dialog(surface,PICK_ANY,0,full,sizeof full);
+    target(surface,AW,AH);
+    if(r!=0){put(ptrMsg,0,"已取消安装。");ptrMsgTone=0;return;}
+    if(cc_ends(full,".inf")){ptr_install_inf(full);return;}
+    int slash=-1;
+    for(int i=0;full[i];i++)if(full[i]=='/')slash=i;
+    if(slash<=0){put(ptrMsg,0,"请选择包里的 .inf 安装文件，或整个指针文件夹里的 .cur/.ani。");ptrMsgTone=1;return;}
+    char dir[64];int n=0;
+    for(int i=0;i<slash && n<63;i++)dir[n++]=full[i];
+    dir[n]=0;
+    // A Windows package often keeps a duplicate set in a "here" subfolder;
+    // use the folder the user picked directly so its files are found.
+    ptr_apply(dir);
+    put(ptrMsg,0,"已应用指针文件夹；安装整套建议选择包内的 .inf。");ptrMsgTone=0;
+}
+static void cursor_click(int x,int y){
+    if(ptrTest){
+        if(hit(x,y,200,16,40,34))ptrTest=0;
+        return;
+    }
+    if(hit(x,y,OX+OW-124,20,124,28)){ptrTest=1;return;}
+    int total=1+ptrThemeN,pages=(total+4)/5;if(pages<1)pages=1;
+    if(pages>1){
+        if(hit(x,y,OX+OW-162,116+OY,70,26)){
+            if(ptrPage>0)ptrPage--;
+            return;
+        }
+        if(hit(x,y,OX+OW-86,116+OY,70,26)){
+            if(ptrPage+1<pages)ptrPage++;
+            return;
+        }
+    }
+    if(hit(x,y,OX,326+OY,OW,36)){ptr_choose_file();return;}
+    {
+        const int vals[3]={32,48,64};
+        int bw=68,bx0=OX+OW-3*bw-2*5;
+        for(int k=0;k<3;k++){
+            int bx=bx0+k*(bw+5);
+            if(hit(x,y,bx,370+OY,bw,30)){
+                if(ptrSize!=vals[k]){
+                    ptrSize=vals[k];
+                    if(cc_write_config(ptrPath,ptrSize)<0){put(ptrMsg,0,"无法保存指针大小。");ptrMsgTone=1;}
+                    else{put(ptrMsg,0,"指针大小已更新。");ptrMsgTone=0;}
+                }
+                return;
+            }
+        }
+    }
+    int base=ptrPage*5,rows=total-base;if(rows>5)rows=5;if(rows<0)rows=0;
+    for(int i=0;i<rows;i++){
+        int idx=base+i,ry=140+i*36+OY;
+        if(hit(x,y,OX,ry,OW,32)){
+            if(idx==0)ptr_apply("default");
+            else{
+                char tp[64];put(tp,0,"/System/Cursors/");put(tp,slen(tp),ptrThemes[idx-1]);
+                ptr_apply(tp);
+            }
+            return;
+        }
+    }
+}
 static void sidebar(void){
-    const int ys[]={24,72,120,168,216};
-    const int ids[]={IL_SETTINGS,IL_MONITOR,IL_HDD,IL_INFO,IL_LOCK};
-    const char *items[]={"系统","显示","存储","关于","账户"};
-    for(int i=0;i<5;i++){
+    const int ys[]={24,72,120,168,216,264};
+    const int ids[]={IL_SETTINGS,IL_MONITOR,IL_HDD,IL_INFO,IL_LOCK,IL_MOUSE};
+    const char *items[]={"系统","显示","存储","关于","账户","鼠标"};
+    for(int i=0;i<6;i++){
         int on=(i==0 && nav==0) || (i>0 && nav==i);
         if(on){box(10,ys[i],162,38,10,CARD);box(10,ys[i]+9,3,20,1,BLUE);}
         lib_icon(24,ys[i]+7,ids[i],24,INK);
@@ -206,12 +785,15 @@ static void display_page(void){
     for(int j=0;j<4;j++){
         int y=106+j*74;
         int cur=st.screenW==modes[j][0] && st.screenH==modes[j][1];
+        int sup=mode_ok(j);
         panel(OX+246,y,246,62);
         if(cur){box(OX+247,y+1+OY,244,60,11,0xe7efff);box(OX+247,y+12+OY,3,36,1,BLUE);}
+        else if(!sup){box(OX+247,y+1+OY,244,60,11,0xf2f4f8);}
         char r[24];res_text(r,modes[j][0],modes[j][1]);
-        lab(OX+266,y+10,r,cur?BLUE:INK,1);
+        lab(OX+266,y+10,r,cur?BLUE:(sup?INK:0x9aa2b1),1);
         lab(OX+266,y+34,ratios[j],DIM,0);
         if(cur)lab(OX+438,y+22,"当前",BLUE,0);
+        else if(!sup)lab(OX+420,y+22,"不支持",0x9aa2b1,0);
     }
     if(!st.gpuResize)lab(OX+246,412,"当前显示驱动不支持在线切换分辨率。",0xb62640,0);
 }
@@ -434,7 +1016,7 @@ static void udlg_field(int x,int y,int w,const char *val,int pw,int focus){
 }
 static void udlg_click(int x,int y){
     if(udlg==1){
-        int W=UDW,H=UDH,mx=(SW-W)/2,my=(SH-H)/2;
+        int W=UDW,H=UDH,mx=(AW-W)/2,my=(AH-H)/2;
         if(hit(x,y,mx+24,my+84,360,34)){ufield=0;return;}
         if(hit(x,y,mx+24,my+148,360,34)){ufield=1;return;}
         for(int i=0;i<4;i++){
@@ -446,14 +1028,14 @@ static void udlg_click(int x,int y){
         if(hit(x,y,mx+W-24-96,my+274,96,34)){submit_add();return;}
         if(hit(x,y,mx+W-24-96-8-96,my+274,96,34)){udlg=0;umsg[0]=0;return;}
     }else if(udlg==2){
-        int W=372,H=180,mx=(SW-W)/2,my=(SH-H)/2;
+        int W=372,H=180,mx=(AW-W)/2,my=(AH-H)/2;
         if(hit(x,y,mx+W-24-96,my+H-50,96,34)){submit_del();return;}
         if(hit(x,y,mx+W-24-96-8-96,my+H-50,96,34)){udlg=0;return;}
     }
 }
 static void draw_udlg(void){
     if(udlg==1){
-        int W=UDW,H=UDH,mx=(SW-W)/2,my=(SH-H)/2;
+        int W=UDW,H=UDH,mx=(AW-W)/2,my=(AH-H)/2;
         box(mx-2,my-2,W+4,H+4,14,0xd6dfee);
         box(mx,my,W,H,13,CARD);
         label(mx+24,my+18,"添加账户",INK,1);
@@ -478,7 +1060,7 @@ static void draw_udlg(void){
         box(mx+W-24-96,my+274,96,34,9,BLUE);
         tw=mtext("创建",0);label(mx+W-24-96+(96-tw)/2,my+281,"创建",WHITE,0);
     }else if(udlg==2){
-        int W=372,H=180,mx=(SW-W)/2,my=(SH-H)/2;
+        int W=372,H=180,mx=(AW-W)/2,my=(AH-H)/2;
         box(mx-2,my-2,W+4,H+4,14,0xd6dfee);
         box(mx,my,W,H,13,CARD);
         label(mx+24,my+18,"删除账户",INK,1);
@@ -492,6 +1074,90 @@ static void draw_udlg(void){
         box(mx+W-24-96,my+H-50,96,34,9,0xc32943);
         tw=mtext("删除",0);label(mx+W-24-96+(96-tw)/2,my+H-43,"删除",WHITE,0);
     }
+}
+// Publish the cursor-role hit map for whatever screen Settings is showing.
+// Later zones win, so page controls are appended after the sidebar.
+static CursorZone scz[CURSOR_ZONE_MAX];
+static unsigned sczn;
+static void zadd(int x,int y,int w,int h,unsigned role){
+    if(sczn>=CURSOR_ZONE_MAX)return;
+    CursorZone *z=&scz[sczn++];
+    z->x=x;z->y=y;z->w=w;z->h=h;z->role=role;
+}
+static void settings_cursor_sync(void){
+    sczn=0;
+    unsigned ov=ptrBusy?(unsigned)(CF_BUSY+1):0u;
+    if(udlg==1){
+        int W=UDW,H=UDH,mx=(AW-W)/2,my=(AH-H)/2;
+        zadd(mx+24,my+84,360,34,CF_TEXT);
+        zadd(mx+24,my+148,360,34,CF_TEXT);
+        for(int i=0;i<4;i++)
+            zadd(mx+24+i*86,my+210,82,30,
+                 (i==2 && st.sessionRole<ROLE_SYSTEM)?CF_UNAVAIL:CF_LINK);
+        zadd(mx+24,my+248,360,24,CF_HELP);
+        zadd(mx+W-24-96-8-96,my+274,96,34,CF_LINK);
+        zadd(mx+W-24-96,my+274,96,34,CF_LINK);
+        cursor_map(scz,sczn,ov);
+        return;
+    }
+    if(udlg==2){
+        int W=372,H=180,mx=(AW-W)/2,my=(AH-H)/2;
+        zadd(mx+24,my+60,W-48,54,CF_HELP);
+        zadd(mx+W-24-96-8-96,my+H-50,96,34,CF_LINK);
+        zadd(mx+W-24-96,my+H-50,96,34,CF_LINK);
+        cursor_map(scz,sczn,ov);
+        return;
+    }
+    const int ys[]={24,72,120,168,216,264};
+    for(int i=0;i<6;i++)zadd(10,ys[i],164,38,CF_LINK);
+    if(nav==5 && ptrTest){
+        zadd(200,16,40,34,CF_LINK);
+        int cols=3,tw=(OW-24-2*8)/3,th=42;
+        for(int i=0;i<CF_ROLES;i++){
+            int col=i%cols,row=i/cols;
+            zadd(OX+12+col*(tw+8),58+row*(th+6)+OY,tw,th,(unsigned)i);
+        }
+        zadd(OX,348,OW,26,CF_HELP);
+    }else if(nav==5){
+        zadd(OX+OW-124,20,124,28,CF_LINK);
+        int total=1+ptrThemeN,pages=(total+4)/5;if(pages<1)pages=1;
+        if(pages>1){
+            zadd(OX+OW-162,116+OY,70,26,ptrPage>0?CF_LINK:CF_UNAVAIL);
+            zadd(OX+OW-86,116+OY,70,26,ptrPage+1<pages?CF_LINK:CF_UNAVAIL);
+        }
+        int base=ptrPage*5,rows=total-base;if(rows>5)rows=5;if(rows<0)rows=0;
+        for(int i=0;i<rows;i++)zadd(OX,140+i*36+OY,OW,32,CF_LINK);
+        zadd(OX,326+OY,OW,36,CF_LINK);
+        const int bw=68,bx0=OX+OW-3*bw-2*5;
+        for(int k=0;k<3;k++)zadd(bx0+k*(bw+5),370+OY,bw,30,CF_LINK);
+        zadd(OX,400,OW,24,CF_HELP);
+    }else if(nav==0 && page==0){
+        for(int k=0;k<5;k++)zadd(OX,46+k*72+OY,OW,62,CF_LINK);
+    }else if(nav==2 || nav==3){
+        // 存储 / 关于是只读信息页：内容区没有可交互控件，保持箭头指针。
+    }else{
+        // 子页面的返回箭头（存储、关于的侧栏入口当前不响应内容区点击）。
+        zadd(200,16,40,34,CF_LINK);
+        if(nav==4){
+            call(USERS,(u32)&ulist);
+            int k=0;
+            for(int i=0;i<MAXACCT;i++){
+                AccountInfo *a=&ulist.item[i];
+                if(!a->name[0])continue;
+                int ry=78+k*38+OY;
+                if(user_deletable(a))zadd(OX+OW-72,ry+2,72,30,CF_LINK);
+                else zadd(OX+OW-72,ry+2,72,30,CF_UNAVAIL);
+                k++;
+            }
+            int can=st.sessionRole>=ROLE_ADMIN;
+            zadd(OX,378+OY,OW,30,can?CF_LINK:CF_UNAVAIL);
+            zadd(OX,410,OW,24,CF_HELP);
+        }else if(page==1 || nav==1){
+            for(int k=0;k<4;k++)
+                zadd(OX+246,106+OY+k*74,246,62,(st.gpuResize&&mode_ok(k))?CF_LINK:CF_UNAVAIL);
+        }
+    }
+    cursor_map(scz,sczn,ov);
 }
 // Page transitions: the content sheet fades in and slides a few pixels from
 // the right, while chrome and sidebar stay put.
@@ -507,14 +1173,14 @@ static void animate(void){
     unsigned t=st.uptime-animStart;
     unsigned e=t>=ANIM_T?256:ease_out(t*256/ANIM_T);
     int dx=(int)((256-e)*22/256);
-    for(int y=0;y<SH;y++){
-        u32 *row=surface+y*SW;
+    for(int y=0;y<AH;y++){
+        u32 *row=surface+y*AW;
         if(dx){
-            for(int x=SW-1;x>=182+dx;x--)row[x]=row[x-dx];
+            for(int x=AW-1;x>=182+dx;x--)row[x]=row[x-dx];
             for(int x=182;x<182+dx;x++)row[x]=BG;
         }
         if(e<256){
-            for(int x=182;x<SW;x++)row[x]=mix(BG,row[x],e);
+            for(int x=182;x<AW;x++)row[x]=mix(BG,row[x],e);
         }
     }
     if(e>=256)switchAt=0;
@@ -522,14 +1188,15 @@ static void animate(void){
 static void paint(void){
     // Fused chrome: the sidebar colour continues into the title bar drawn by
     // Prism, and the content panel is one rounded sheet below it.
-    box(0,0,SW,SH,0,CHROME);
-    box(182,0,SW-182,SH,14,BG);
+    box(0,0,AW,AH,0,CHROME);
+    box(182,0,AW-182,AH,14,BG);
     sidebar();
     if(nav==0 && page==0)system_page();
     else if(nav==1 || page==1)display_page();
     else if(nav==2 || page==4)storage_page();
     else if(nav==3 || page==5)about_page();
     else if(nav==4 || page==6)accounts_page();
+    else if(nav==5){if(ptrTest)ptr_test_page();else cursor_page();}
     else if(page==2)gpu_page();
     else multitask_page();
     animate();
@@ -542,13 +1209,17 @@ static void go(int n,int p){
 }
     static WinStyle style={STYLE_FUSED,CHROME,0};
 void app(void){
-    target(surface,SW,SH);
+    OW=AW-228;
+    target(surface,AW,AH);
     call(STYLE,(u32)&style);
-    nav=0;page=0;
+    nav=0;page=0;ptr_refresh();
+    settings_cursor_sync();
     for(;;){
+        if(client_sync(&AW,&AH)){OW=AW-228;target(surface,AW,AH);}
         call(QUERY,(u32)&st);
         unsigned e;
         while((e=call(EVENT,0))){
+            if(e&RESIZED){if(client_sync(&AW,&AH)){OW=AW-228;target(surface,AW,AH);}continue;}
             if(udlg){
                 if(e&CLICK)udlg_click(e&4095,(e>>12)&4095);
                 else{unsigned k=e&0xff;if(k)udlg_key(k);}
@@ -562,14 +1233,16 @@ void app(void){
                 else if(hit(x,y,10,120,164,38))go(2,0);
                 else if(hit(x,y,10,168,164,38))go(3,0);
                 else if(hit(x,y,10,216,164,38))go(4,0);
+                else if(hit(x,y,10,264,164,38))go(5,0);
                 continue;
             }
-            if(nav>0 && nav!=1 && nav!=4)continue;
+            if(nav>0 && nav!=1 && nav!=4 && nav!=5)continue;
+            if(nav==5){cursor_click(x,y);continue;}
             if(page>0 || nav==1 || nav==4){
                 if(hit(x,y,200,16,40,34))go(0,0);
                 else if(nav==4)accounts_click(x,y);
                 else if((page==1 || nav==1) && st.gpuResize){
-                    for(int k=0;k<4;k++) if(hit(x,y,OX+246,106+OY+k*74,246,62)){
+                    for(int k=0;k<4;k++) if(hit(x,y,OX+246,106+OY+k*74,246,62) && mode_ok(k)){
                         unsigned w=modes[k][0],h=modes[k][1];
                         if(st.screenW!=w || st.screenH!=h){call(SETMODE,w|(h<<16));call(QUERY,(u32)&st);}
                     }
@@ -584,6 +1257,7 @@ void app(void){
         }
         paint();
         call(COMMIT,(u32)surface);
+        settings_cursor_sync();
         if(!switchAt)call(WAIT,0);
     }
 }

@@ -4,20 +4,49 @@
 // The desktop shell only paints the wallpaper and taskbar into BACK.
 #include "ui.h"
 #include "recovery.h"
+#include "pinyin_data.h"
+#include "ime_dict.h"
+#include "cursorfmt.h"
 typedef struct { int x,y,w,h,visible; unsigned seen; int max; } Window;
 typedef struct { char text[64]; } Notif;
 static Window win[PKG_SLOTS];
+// Last surface size an application actually committed. During a resize drag
+// the window geometry changes live, but the old surface is only shown cropped
+// (never reinterpreted with a new stride) until the app commits at the final
+// size requested on mouse release.
+static int surf_size(int i,int *w,int *h){
+    unsigned s=call(SURFSIZE_GET,(u32)i);
+    *w=(int)(s&4095);*h=(int)((s>>12)&4095);
+    return *w>0 && *h>0;
+}
+static int surface_ready(int i){
+    int sw0,sh0;
+    if(!surf_size(i,&sw0,&sh0))return 0;
+    return sw0==win[i].w && sh0==win[i].h;
+}
 static int rclick;
 static Stats st;
 static int askReady;
 static int focus,theme,drag,dx,dy,hover,refresh;
+// Free window resizing: the application re-lays out its own surface to the
+// new logical client size (w,h); the compositor never stretches a raster.
+#define RZ_L 1
+#define RZ_R 2
+#define RZ_T 4
+#define RZ_B 8
+#define RZ_MIN_W 280
+#define RZ_MIN_H 180
+static int resizing,resizeEdge,rsMx,rsMy,rsX,rsY,rsW,rsH;
 static int sw=WIDTH,sh=HEIGHT;
 static u32 *const canvas=(void*)CANVAS;
 static u32 *const back=(void*)BACK;
 static WmState wm;
 static unsigned wmSeen;
-static u32 saved[24*28];
+#define CUR_MAX 72
+static u32 saved[CUR_MAX*CUR_MAX];
 static int mx,my;
+static int curOn,curDrawW=24,curDrawH=28,curHotX,curHotY;
+static int curSavedX,curSavedY,curSavedW,curSavedH;
 // Damage rectangle for the next frame. damOn=0 means full-screen present.
 // Window drags and open/minimise animations only repaint this rectangle.
 static int damOn,damX0,damY0,damX1,damY1;
@@ -41,7 +70,8 @@ enum { ANIM_NONE=0, ANIM_OPEN, ANIM_MIN, ANIM_CLOSE, ANIM_MAX, ANIM_RESTORE };
 static const unsigned animDur[]={0,22,20,16,16,16};
 static unsigned animKind[PKG_SLOTS],anim[PKG_SLOTS];
 static int animX[PKG_SLOTS],animY[PKG_SLOTS],animW[PKG_SLOTS],animH[PKG_SLOTS];
-static u32 frame[TW*(APP_MAX_H+46)];
+// 4 MiB scratch mapped by the kernel at FRAMEBUF (outside Prism's module BSS).
+static u32 *const frame=(void*)FRAMEBUF;
 // Which window currently owns the shared frame buffer and its content hash.
 static int frameOwner=-1;
 static unsigned frameSig[PKG_SLOTS];
@@ -57,7 +87,7 @@ static int lockWas,desktopShown;static unsigned desktopMask;
 static unsigned lastTitleClick;static int lastTitleWin;
 static int ease_out(int,int);
 static void scaled_window(int,int,int,int,int,int,int);
-static int panel,powerMenu,locked,viewer,viewerSlot,askFor,startOpen,startHov=-1,startClose,startPw;
+static int panel,powerMenu,panelClose,locked,viewer,viewerSlot,askFor,startOpen,startHov=-1,startClose,startPw;
 static MessageEvent message;
 static int msgOpen,dialogX,dialogY,dialogDrag,grabX,grabY;
 static unsigned startAt;
@@ -123,8 +153,10 @@ static void show(int x,int y,int w,int h){
     if(r.w>0 && r.h>0)call(PRESENT,(u32)&r);
 }
 static void show_cursor(int x,int y){
-    Rect r={x,y,clamp(sw-x,0,24),clamp(sh-y,0,28)};
-    if(r.w && r.h)call(PRESENT_CURSOR,(u32)&r);
+    int w=curDrawW>0?curDrawW:24,h=curDrawH>0?curDrawH:28;
+    int x0=x-curHotX,y0=y-curHotY,x1=x0+w,y1=y0+h;
+    if(x0<0)x0=0;if(y0<0)y0=0;if(x1>sw)x1=sw;if(y1>sh)y1=sh;
+    if(x1>x0 && y1>y0){Rect r={x0,y0,x1-x0,y1-y0};call(PRESENT_CURSOR,(u32)&r);}
 }
 static int text_w(const char *s,int zh,int asc){
     int w=0;
@@ -202,7 +234,7 @@ static void dock_center(int id,int *cx,int *cy){
 }
 // Windows 11 style bottom-right tray: network line icon, then the clock. The
 // control centre and power menu moved to the taskbar right-click menu.
-static int statusHot,netHot;
+static int statusHot,netHot,imeHot;
 // Taskbar right-click menu (control centre / power). Opened by right-clicking
 // the taskbar or the dock; items are laid out vertically at the cursor.
 static int topmenu,menuX,menuY;
@@ -225,6 +257,277 @@ static void status_net_rect(int *x,int *w){
     *x=sw-20-36-4-*w;
 }
 static int status_net_rect_x(void){int x,w;status_net_rect(&x,&w);return x;}
+// ---- Global input method (Chinese / English) ------------------------------
+// The compositor owns the IME state so every application shares one mode.
+// Ctrl+Space toggles it (drivers/input.c emits 0x220); the tray chip also
+// toggles it on click. While composing, printable letters feed a pinyin
+// buffer and the candidate bar floats above the taskbar; a commit posts the
+// UTF-8 bytes to whichever application currently owns keyboard focus.
+static int imeOn,imeLen,imePage;
+static char imeBuf[16];
+#define IME_PAGE 6
+#define IME_MAX 96
+typedef struct { unsigned short cp[4]; unsigned char n,consume; } ImeCand;
+static ImeCand imeCand[IME_MAX];
+static int imeCandN;
+static void ime_rect(int *x,int *y,int *w,int *h){
+    int nx,nw;status_net_rect(&nx,&nw);
+    *w=38;*h=28;*x=nx-8-*w;*y=sh-40;
+}
+static void ime_reset(void){imeLen=0;imeCandN=0;imePage=0;imeBuf[0]=0;}
+static const unsigned char *ime_entry(const char *s,int len){
+    if(len<1||len>6)return 0;
+    int n=ime_data[0]|(ime_data[1]<<8);
+    const unsigned char *p=ime_data+2;
+    for(int i=0;i<n;i++){
+        int pl=*p++;
+        if(pl==len){
+            int eq=1;
+            for(int k=0;k<len;k++)if((char)p[k]!=s[k]){eq=0;break;}
+            if(eq)return p+pl;
+        }
+        p+=pl;
+        int nc=p[0]|(p[1]<<8);
+        p+=2+nc*2;
+    }
+    return 0;
+}
+static int ime_count(const unsigned char *e){return e?(e[0]|(e[1]<<8)):0;}
+static unsigned short ime_cp(const unsigned char *e,int i){
+    const unsigned char *p=e+2+i*2;return (unsigned short)(p[0]|(p[1]<<8));
+}
+static int ime_syl(const char *s,int len){
+    int mx=len<6?len:6;
+    for(int l=mx;l>=1;l--)if(ime_entry(s,l))return l;
+    return 0;
+}
+static void ime_add(const unsigned short *cps,int n,int consume){
+    if(n<1||n>4||imeCandN>=IME_MAX)return;
+    for(int i=0;i<imeCandN;i++){
+        if(imeCand[i].n==n && imeCand[i].consume==consume){
+            int eq=1;for(int k=0;k<n;k++)if(imeCand[i].cp[k]!=cps[k]){eq=0;break;}
+            if(eq)return;
+        }
+    }
+    ImeCand *c=&imeCand[imeCandN++];
+    c->n=(unsigned char)n;c->consume=(unsigned char)consume;
+    for(int k=0;k<n;k++)c->cp[k]=cps[k];
+}
+static int ime_scmp(const char *a,const char *b){
+    while(*a && *a==*b){a++;b++;}
+    return (unsigned char)*a-(unsigned char)*b;
+}
+static int ime_phrase_lower(const char *key){
+    int lo=0,hi=IME_PHRASE_N;
+    while(lo<hi){int mid=(lo+hi)/2;if(ime_scmp(ime_phrases[mid].key,key)<0)lo=mid+1;else hi=mid;}
+    return lo;
+}
+static int ime_phrase_add(const char *s,int len,int consume,int limit){
+    if(len<1 || len>15 || limit<1)return 0;
+    char key[16];int i;
+    for(i=0;i<len;i++)key[i]=s[i];
+    key[len]=0;
+    int p=ime_phrase_lower(key),added=0;
+    while(p<IME_PHRASE_N && ime_scmp(ime_phrases[p].key,key)==0 && added<limit){
+        const ImePhrase *ph=&ime_phrases[p++];
+        unsigned short cps[4];int n=0;
+        while(n<4 && ph->cp[n]){cps[n]=ph->cp[n];n++;}
+        if(n<2)continue;
+        int before=imeCandN;ime_add(cps,n,consume);
+        if(imeCandN>before)added++;
+    }
+    return added;
+}
+typedef struct { int n; int lens[4]; } ImeSeg;
+static ImeSeg imeSegs[4];
+static int imeSegN;
+static void ime_seg_dfs(const char *s,int len,int pos,int depth,int lens[4]){
+    if(imeSegN>=4)return;
+    if(pos==len){
+        if(depth>=2){
+            ImeSeg *g=&imeSegs[imeSegN++];g->n=depth;
+            for(int i=0;i<depth;i++)g->lens[i]=lens[i];
+        }
+        return;
+    }
+    if(depth>=4)return;
+    for(int l=6;l>=1;l--){
+        if(pos+l>len)continue;
+        if(!ime_entry(s+pos,l))continue;
+        lens[depth]=l;
+        ime_seg_dfs(s,len,pos+l,depth+1,lens);
+    }
+}
+static void ime_gen_seg(const char *s,int len,ImeSeg *sg){
+    const unsigned char *e[4];int off=0;
+    for(int i=0;i<sg->n;i++){
+        e[i]=ime_entry(s+off,sg->lens[i]);off+=sg->lens[i];
+        if(!e[i])return;
+    }
+    unsigned short cps[4];
+    for(int i=0;i<sg->n;i++)cps[i]=ime_cp(e[i],0);
+    ime_add(cps,sg->n,len);
+    for(int i=0;i<sg->n;i++){
+        if(ime_count(e[i])<2)continue;
+        for(int k=0;k<sg->n;k++)cps[k]=ime_cp(e[k],k==i?1:0);
+        ime_add(cps,sg->n,len);
+    }
+    if(sg->n==2){
+        int c0=ime_count(e[0]),c1=ime_count(e[1]);if(c0>2)c0=2;if(c1>2)c1=2;
+        for(int a=0;a<c0;a++)for(int b=0;b<c1;b++){
+            if(!a && !b)continue;
+            cps[0]=ime_cp(e[0],a);cps[1]=ime_cp(e[1],b);ime_add(cps,2,len);
+        }
+    }
+}
+static void ime_gen(const char *s,int len){
+    if(len<=0)return;
+    int full=ime_syl(s,len);
+    if(full==len){
+        const unsigned char *e=ime_entry(s,len);
+        int cnt=ime_count(e);if(cnt>28)cnt=28;
+        for(int i=0;i<cnt;i++){unsigned short c=ime_cp(e,i);ime_add(&c,1,len);}
+        // A raw spelling such as "xian" can also be a multi-syllable phrase (西安).
+        ime_phrase_add(s,len,len,8);
+        return;
+    }
+    // Complete phrase match first, then a phrase prefix if the word is still being typed.
+    ime_phrase_add(s,len,len,10);
+    if(imeCandN==0){
+        for(int plen=len-1;plen>=2;plen--){
+            if(ime_phrase_add(s,plen,plen,4)>0)break;
+        }
+    }
+    // Enumerate all syllable segmentations (e.g. fang'an and fan'gan), then combine.
+    imeSegN=0;int lens[4];
+    ime_seg_dfs(s,len,0,0,lens);
+    for(int i=0;i<imeSegN && imeCandN<IME_MAX-24;i++)ime_gen_seg(s,len,&imeSegs[i]);
+    // Single characters for the first syllable, leaving the rest in the buffer.
+    if(full>0 && full<len){
+        const unsigned char *e=ime_entry(s,full);
+        int cnt=ime_count(e);if(cnt>20)cnt=20;
+        for(int i=0;i<cnt;i++){unsigned short c=ime_cp(e,i);ime_add(&c,1,full);}
+    }
+}
+static void ime_update(void){
+    imeCandN=0;imePage=0;
+    if(imeLen<=0)return;
+    ime_gen(imeBuf,imeLen);
+}
+static void ime_send_cp(unsigned cp){
+    unsigned char u[4];int n=0;
+    if(cp<0x80)u[n++]=(unsigned char)cp;
+    else if(cp<0x800){u[n++]=(unsigned char)(0xC0|(cp>>6));u[n++]=(unsigned char)(0x80|(cp&63));}
+    else{u[n++]=(unsigned char)(0xE0|(cp>>12));u[n++]=(unsigned char)(0x80|((cp>>6)&63));u[n++]=(unsigned char)(0x80|(cp&63));}
+    if(!focus)return;
+    for(int i=0;i<n;i++)post_event(focus,u[i]);
+}
+static void ime_commit_cand(int idx){
+    if(idx<0||idx>=imeCandN)return;
+    ImeCand c=imeCand[idx];
+    for(int i=0;i<c.n;i++)ime_send_cp(c.cp[i]);
+    int used=c.consume;if(used<1)used=1;if(used>imeLen)used=imeLen;
+    for(int i=used;i<imeLen;i++)imeBuf[i-used]=imeBuf[i];
+    imeLen-=used;imeBuf[imeLen]=0;
+    if(imeLen>0)ime_update();else ime_reset();
+}
+static void ime_commit(int local){
+    ime_commit_cand(imePage*IME_PAGE+local);
+}
+static void ime_send_raw(void){
+    if(!focus)return;
+    for(int i=0;i<imeLen;i++)post_event(focus,(unsigned char)imeBuf[i]);
+    ime_reset();
+}
+// Returns 1 when the key was consumed by the IME.
+static int ime_key(unsigned key){
+    if(key==0x220){imeOn=!imeOn;ime_reset();refresh=1;return 1;}
+    if(!imeOn || !focus)return 0;
+    if(key>=0x200)return 0;
+    if(imeLen==0){
+        if(key>='a' && key<='z'){imeBuf[imeLen++]=(char)key;imeBuf[imeLen]=0;ime_update();refresh=1;return 1;}
+        if(key>='A' && key<='Z'){imeBuf[imeLen++]=(char)(key+32);imeBuf[imeLen]=0;ime_update();refresh=1;return 1;}
+        return 0;
+    }
+    int pages=(imeCandN+IME_PAGE-1)/IME_PAGE;if(pages<1)pages=1;
+    if(key==27){ime_reset();refresh=1;return 1;}
+    if(key==8 || key==127){
+        if(imeLen>0)imeBuf[--imeLen]=0;
+        ime_update();refresh=1;return 1;
+    }
+    if(key==0x300 || key=='-' || key=='[' || key==',' || key=='7'){
+        if(imePage>0)imePage--;refresh=1;return 1;
+    }
+    if(key==0x301 || key=='=' || key==']' || key=='.' || key=='8'){
+        if(imePage+1<pages)imePage++;refresh=1;return 1;
+    }
+    if(key>='1' && key<='6'){
+        int idx=(int)(key-'1');int gi=imePage*IME_PAGE+idx;
+        if(gi<imeCandN)ime_commit_cand(gi);
+        refresh=1;return 1;
+    }
+    if(key==' ' || key==10 || key==13){
+        if(imeCandN>0)ime_commit(0);else ime_send_raw();
+        refresh=1;return 1;
+    }
+    if(key>='a' && key<='z'){
+        if(imeLen<15){imeBuf[imeLen++]=(char)key;imeBuf[imeLen]=0;ime_update();refresh=1;}
+        return 1;
+    }
+    if(key>='A' && key<='Z'){
+        if(imeLen<15){imeBuf[imeLen++]=(char)(key+32);imeBuf[imeLen]=0;ime_update();refresh=1;}
+        return 1;
+    }
+    if(imeCandN>0)ime_commit(0);else ime_send_raw();
+    refresh=1;
+    return 0;
+}
+static void draw_ime_overlay(void){
+    int cx,cy,cw,ch;ime_rect(&cx,&cy,&cw,&ch);
+    box(cx-1,cy-1,cw+2,ch+2,15,imeHot?0x8FB8E8:0xD7DEE8);
+    box(cx,cy,cw,ch,14,imeOn?BLUE:0xF3F6FA);
+    const char *mode=imeOn?"中":"英";
+    label(cx+(cw-label_w(mode,0))/2,cy+6,mode,imeOn?WHITE:INK,0);
+    if(!imeOn || imeLen<=0)return;
+    int bw=620,by=sh-54-80,bx=(sw-bw)/2;
+    if(bx<8)bx=8;
+    box(bx+2,by+4,bw,64,14,0xDDE5F0);
+    box(bx-1,by-1,bw+2,66,15,0xCFDAEA);
+    box(bx,by,bw,64,14,0xFFFFFF);
+    label(bx+14,by+7,imeBuf,BLUE,1);
+    int pw=label_w(imeBuf,1);
+    if(pw>0)box(bx+14,by+25,pw,2,0,BLUE);
+    int pages=(imeCandN+IME_PAGE-1)/IME_PAGE;if(pages<1)pages=1;
+    char pg[48];int k=0;
+    int cur=imePage+1;
+    if(cur>=10){pg[k++]=(char)('0'+cur/10);cur%=10;}
+    pg[k++]=(char)('0'+cur);pg[k++]='/';
+    if(pages>=10){pg[k++]=(char)('0'+pages/10);pages%=10;}
+    pg[k++]=(char)('0'+pages);pg[k]='\0';
+    label(bx+bw-150,by+8,pg,0x5C6C80,0);
+    label(bx+bw-110,by+8,"- = 翻页",0x7C8A9C,0);
+    box(bx+12,by+30,bw-24,1,0,0xE4EBF4);
+    if(imeCandN<=0){
+        label(bx+16,by+37,"继续输入拼音...",0x8A97A8,0);
+        return;
+    }
+    int start=imePage*IME_PAGE;
+    for(int i=0;i<IME_PAGE && start+i<imeCandN;i++){
+        int sx=bx+12+i*99,sy=by+34;
+        if(i==0){box(sx,sy,94,26,6,0xE9F2FE);box(sx+1,sy+1,92,24,5,0xF3F8FF);}
+        char ib[2];ib[0]=(char)('1'+i);ib[1]=0;
+        label(sx+6,sy+7,ib,i==0?BLUE:0x7C8A9C,0);
+        char chb[24];int n=0;
+        ImeCand *c=&imeCand[start+i];
+        for(int j=0;j<c->n;j++){
+            unsigned cp=c->cp[j];
+            if(cp<0x800){chb[n++]=(char)(0xC0|(cp>>6));chb[n++]=(char)(0x80|(cp&63));}
+            else{chb[n++]=(char)(0xE0|(cp>>12));chb[n++]=(char)(0x80|((cp>>6)&63));chb[n++]=(char)(0x80|(cp&63));}
+        }
+        chb[n]=0;
+        label(sx+20,sy+4,chb,i==0?0x004C9A:INK,1);
+    }
+}
 // Network flyout opened by clicking the network icon in the tray.
 static int netmenu;
 static unsigned netmenuAt;
@@ -273,12 +576,215 @@ static void render_status(void){
     if(h)box(tx,sh-10,tw,2,1,BLUE);
     int nh=netHot=hit(mx,my,nx,sh-39,nw,26);
     if(nh)box(nx+10,sh-10,24,2,1,BLUE);
+    int ix,iy,iw,ih;ime_rect(&ix,&iy,&iw,&ih);
+    imeHot=hit(mx,my,ix,iy,iw,ih);
+}
+static int win_x(Window *p);static int win_y(Window *p);static int win_w(Window *p);static int win_h(Window *p);static int chrome_h(Window *p);
+static int disp_w(Window *p);static int disp_h(Window *p);
+static int resize_zone(Window *p,int x,int y);static int resize_role(int e);
+static int resizable_slot(int i);
+static int dock_hover(int x,int y);static int start_hover(int x,int y);
+static void start_metrics(int *x,int *y,int *w,int *h);
+static int start_cell_at(int px,int py,int n);static int start_filter(int *out);
+static int title_control(Window *p,int x,int y);
+static int browser_win(Window *p);
+static int start_pw_item(int px,int py);
+static void menu_metrics(int *x,int *y,int *w,int *h);
+static void netmenu_metrics(int *x,int *y,int *w,int *h);
+static int cc_pw(void),cc_ph(void),cc_px(void),cc_py(void);
+static void status_net_rect(int *x,int *w);static void ime_rect(int *x,int *y,int *w,int *h);
+static int app_cursor_role(int slot,int x,int y){
+    CursorQuery q;
+    q.slot=(unsigned)slot;
+    q.x=(unsigned)(x<0?0:x);q.y=(unsigned)(y<0?0:y);q.role=-1;
+    if(call(CURSORQUERY,(u32)&q))return -1;
+    return (q.role>=0 && q.role<CF_ROLES)?q.role:-1;
+}
+static int cursor_role_at(int x,int y){
+    if(resizing>0)return resize_role(resizeEdge);
+    if(drag>0)return CF_MOVE;
+    for(int i=1;i<PKG_SLOTS;i++){
+        if(i==4 || i==8 || i==9)continue;
+        if(win[i].visible && animKind[i]==ANIM_OPEN)return CF_WORKING;
+    }
+    if(locked)return CF_ARROW;
+    // ---- system overlays (drawn above normal windows) ----------------------
+    if(powerMenu){
+        int w=430,h=286,px=(sw-w)/2,py=(sh-h)/2;
+        int bw=(w-64-12)/2,bh=48;
+        for(int k=0;k<4;k++){
+            int bx=px+32+(k%2)*(bw+12),by=py+102+(k/2)*(bh+12);
+            if(hit(x,y,bx,by,bw,bh))return CF_LINK;
+        }
+        return CF_ARROW;
+    }
+    if(viewer){
+        if(viewerSlot<0 || !shotCount)return CF_ARROW;
+        int bx=(sw-376)/2,by=sh-66;
+        for(int k=0;k<4;k++)
+            if(hit(x,y,bx+10+k*90,by,88,46)){
+                if((k==0 || k==1) && shotCount<2)return CF_UNAVAIL;
+                if(k==2 && shotCount<1)return CF_UNAVAIL;
+                return CF_LINK;
+            }
+        return CF_CROSS;
+    }
+    if((askFor || msgOpen) && askReady && !locked){
+        int dx=dialogX,dy=dialogY;
+        if(hit(x,y,dx+REC_W-120,dy+REC_H-50,96,34))return CF_LINK;
+        if(askFor){
+            if(hit(x,y,dx+REC_W-46,dy,46,44))return CF_LINK;
+            if(hit(x,y,dx+REC_W-226,dy+REC_H-50,96,34))return CF_LINK;
+        }else if(hit(x,y,dx+REC_W-46,dy,46,44))return CF_LINK;
+        if(hit(x,y,dx,dy,REC_W-46,44))return CF_MOVE;
+        return CF_ARROW;
+    }
+    if(topmenu){
+        int mx0,my0,mw,mh;menu_metrics(&mx0,&my0,&mw,&mh);
+        if(hit(x,y,mx0,my0,mw,mh))return CF_LINK;
+    }
+    if(netmenu){
+        int mx0,my0,mw,mh;netmenu_metrics(&mx0,&my0,&mw,&mh);
+        if(hit(x,y,mx0,my0,mw,mh))return CF_ARROW;
+    }
+    if(panel && !panelClose){
+        int px=cc_px(),py=cc_py(),pw=cc_pw(),ph=cc_ph();
+        if(hit(x,y,px,py,pw,ph)){
+            int tw=(pw-48-12)/2,th=64;
+            for(int k=0;k<6;k++){
+                int tx=px+24+(k%2)*(tw+12),ty=py+52+(k/2)*(th+10);
+                if(hit(x,y,tx,ty,tw,th))return CF_LINK;
+            }
+            return CF_ARROW;
+        }
+    }
+    if(startOpen && !startClose){
+        int sx,sy,sww,shh;start_metrics(&sx,&sy,&sww,&shh);
+        if(hit(x,y,sx,sy,sww,shh)){
+            int qx=x-sx,qy=y-sy;
+            if(qx>=68 && qx<sww-20 && qy>=16 && qy<56)return CF_TEXT;
+            if(qx>=sww-64 && qx<sww-20 && qy>=shh-60 && qy<shh-26)return CF_LINK;
+            if(startPw){
+                if(start_pw_item(x,y)>=0)return CF_LINK;
+                if(qx<sww-64 || qy<shh-60)return CF_ARROW;
+            }
+            int ids[32];int n=start_filter(ids);
+            if(start_cell_at(x,y,n)>=0)return CF_LINK;
+            return CF_ARROW;
+        }
+    }
+    // ---- pointer over a normal window: title controls, client text areas ---
+    int top=-1;
+    for(int n=ORDER_N-1;n>=0;n--){
+        int i=order[n];Window *p=win+i;
+        if(!p->visible || animKind[i]!=ANIM_NONE)continue;
+        if(hit(x,y,win_x(p),win_y(p),win_w(p),win_h(p))){top=i;break;}
+    }
+    if(top>=0){
+        Window *p=win+top;
+        int rz=resizable_slot(top)?resize_zone(p,x,y):0;
+        if(rz)return resize_role(rz);
+        if(title_control(p,x,y))return CF_LINK;
+        int ch=chrome_h(p);
+        int in_client=y-p->y>=ch;
+        int lx=(x-win_x(p))*p->w/win_w(p);
+        int ly=(y-win_y(p))*(p->h+ch)/win_h(p)-ch;
+        if(in_client){
+            // Terminal / browser draw their own top strip instead of a DWM
+            // caption.  Their right end keeps the window controls and the
+            // empty strip drags the window; everything else is app-defined.
+            if(top==10 && ly<38){
+                if(lx>=p->w-50 || lx>=p->w-92)return CF_LINK;
+                return CF_MOVE;
+            }
+            if(browser_win(p) && ly<36){
+                if(lx>=p->w-50 || lx>=p->w-92)return CF_LINK;
+                if(lx>=676)return CF_MOVE;
+            }
+            int ar=app_cursor_role(top,lx,ly);
+            if(ar>=0)return ar;
+        }
+        if(ch>0 && !in_client)return CF_MOVE;
+        return CF_ARROW;
+    }
+    // ---- shell: dock / taskbar / tray --------------------------------------
+    if(dock_hover(x,y)>=0 || start_hover(x,y))return CF_LINK;
+    if(my>=sh-52 || y>=sh-52){
+        char tb[16];clock_text(tb,0);int tw=text_w(tb,14,8)-4;
+        int tx=sw-20-tw,nx,nw;status_net_rect(&nx,&nw);
+        if(hit(x,y,tx-4,sh-39,tw+12,26))return CF_LINK;
+        if(hit(x,y,nx,sh-39,nw,26))return CF_LINK;
+        int ix,iy,iw,ih;ime_rect(&ix,&iy,&iw,&ih);
+        if(hit(x,y,ix,iy,iw,ih))return CF_LINK;
+    }
+    return CF_ARROW;
+}
+static u32 cursor_src(int x,int y,int w,int h){
+    if(x<0)x=0;if(y<0)y=0;if(x>=w)x=w-1;if(y>=h)y=h-1;
+    return cf_pix[y*w+x];
 }
 static void cursor(int draw){
+    if(!draw){
+        if(!curOn)return;
+        for(int j=0;j<curSavedH;j++)for(int i=0;i<curSavedW;i++)
+            canvas[(curSavedY+j)*sw+curSavedX+i]=saved[j*CUR_MAX+i];
+        curOn=0;
+        return;
+    }
+    int role=cursor_role_at(mx,my);
+    if(cf_prepare(role,st.uptime)){
+        curDrawW=cf_size;if(curDrawW>CUR_MAX)curDrawW=CUR_MAX;
+        curDrawH=cf_cur.h*curDrawW/cf_cur.w;
+        if(curDrawH<1)curDrawH=1;if(curDrawH>CUR_MAX)curDrawH=CUR_MAX;
+        curHotX=cf_cur.hotX*curDrawW/cf_cur.w;
+        curHotY=cf_cur.hotY*curDrawH/cf_cur.h;
+        if(curHotX<0)curHotX=0;if(curHotX>=curDrawW)curHotX=curDrawW-1;
+        if(curHotY<0)curHotY=0;if(curHotY>=curDrawH)curHotY=curDrawH-1;
+        int ox=mx-curHotX,oy=my-curHotY;
+        int x0=clamp(ox,0,sw),y0=clamp(oy,0,sh);
+        int x1=clamp(ox+curDrawW,0,sw),y1=clamp(oy+curDrawH,0,sh);
+        curSavedX=x0;curSavedY=y0;curSavedW=x1-x0;curSavedH=y1-y0;
+        for(int j=0;j<curSavedH;j++)for(int i=0;i<curSavedW;i++)
+            saved[j*CUR_MAX+i]=canvas[(y0+j)*sw+x0+i];
+        int srcW=cf_cur.w,srcH=cf_cur.h;
+        for(int j=0;j<curDrawH;j++){
+            int py=oy+j;if(py<0||py>=sh)continue;
+            int fy=((2*j+1)*srcH*256)/(2*curDrawH)-128;
+            if(fy<0)fy=0;if(fy>(srcH-1)*256)fy=(srcH-1)*256;
+            int sy=fy>>8,ty=fy&255;
+            for(int i=0;i<curDrawW;i++){
+                int px=ox+i;if(px<0||px>=sw)continue;
+                int fx=((2*i+1)*srcW*256)/(2*curDrawW)-128;
+                if(fx<0)fx=0;if(fx>(srcW-1)*256)fx=(srcW-1)*256;
+                int sx=fx>>8,tx=fx&255;
+                u32 c00=cursor_src(sx,sy,srcW,srcH),c10=cursor_src(sx+1,sy,srcW,srcH);
+                u32 c01=cursor_src(sx,sy+1,srcW,srcH),c11=cursor_src(sx+1,sy+1,srcW,srcH);
+                u32 w00=(u32)(256-tx)*(u32)(256-ty),w10=(u32)tx*(u32)(256-ty);
+                u32 w01=(u32)(256-tx)*(u32)ty,w11=(u32)tx*(u32)ty;
+                u32 a=(u32)((c00>>24&255)*w00+(c10>>24&255)*w10+(c01>>24&255)*w01+(c11>>24&255)*w11)>>16;
+                if(!a)continue;
+                u32 r=(u32)((c00>>16&255)*w00+(c10>>16&255)*w10+(c01>>16&255)*w01+(c11>>16&255)*w11)>>16;
+                u32 g=(u32)((c00>>8&255)*w00+(c10>>8&255)*w10+(c01>>8&255)*w01+(c11>>8&255)*w11)>>16;
+                u32 b=(u32)((c00&255)*w00+(c10&255)*w10+(c01&255)*w01+(c11&255)*w11)>>16;
+                u32 *p=canvas+py*sw+px;u32 d=*p;u32 ia=255-a;
+                u32 dr=((d>>16&255)*ia+127)/255, dg=((d>>8&255)*ia+127)/255, db=((d&255)*ia+127)/255;
+                u32 nr=r+dr,ng=g+dg,nb=b+db;
+                if(nr>255)nr=255;if(ng>255)ng=255;if(nb>255)nb=255;
+                *p=(nr<<16)|(ng<<8)|nb;
+            }
+        }
+        curOn=1;
+        return;
+    }
+    // Built-in fallback arrow (24x28), used for the default theme and for
+    // roles that the selected Windows cursor set does not provide.
+    curDrawW=24;curDrawH=28;curHotX=0;curHotY=0;
+    int x0=clamp(mx,0,sw),y0=clamp(my,0,sh);
+    int x1=clamp(mx+24,0,sw),y1=clamp(my+28,0,sh);
+    curSavedX=x0;curSavedY=y0;curSavedW=x1-x0;curSavedH=y1-y0;
     for(int j=0;j<28 && my+j<sh;j++)for(int i=0;i<24 && mx+i<sw;i++){
         u32 *p=canvas+(my+j)*sw+mx+i;
-        if(!draw){*p=saved[j*24+i];continue;}
-        saved[j*24+i]=*p;
+        saved[j*CUR_MAX+i]=*p;
         int edge=0,fill=0;
         for(int a=0;a<3;a++)for(int b=0;b<3;b++){
             int x=i*3+a-3,y=j*3+b-3;
@@ -292,6 +798,7 @@ static void cursor(int draw){
         if(edge)*p=mix(*p,WHITE,edge*28);
         if(fill)*p=mix(*p,0x111a2a,fill*28);
     }
+    curOn=1;
 }
 static int ease_out(int t,int d){
     t=clamp(t,0,d);int v=256-t*256/d;
@@ -352,18 +859,51 @@ static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin)
 // Client surfaces and POST events stay in logical pixels. The compositor
 // owns the screen-space rectangle, including the 46px title bar.
 static int windowScale=1024;
-static int scale_for(int w,int h){
-    // Applications render at their native logical size (one screen pixel per
-    // logical pixel). The compositor never magnifies a surface, so window
-    // text stays crisp at every resolution; a bigger desktop simply shows
-    // the same sharp windows with more wallpaper around them.
-    (void)w;(void)h;
-    return 1024;
-}
+static int scale_for(int w,int h){(void)w;(void)h;return 1024;}
 static int scaled(int n){return (n*windowScale+512)/1024;}
+static int disp_w(Window *p){return p->w;}
+static int disp_h(Window *p){return p->h;}
 static int win_x(Window *p){return p->max?0:p->x;}
 static int win_y(Window *p){return p->max?0:p->y;}
 static int win_w(Window *p){return p->max?sw:scaled(p->w);}
+static int resizable_slot(int i){
+    return i==1 || i==2 || i==3 || i==5 || i==6 || i==7 || i==10 || i==11 || i==BROWSER_SLOT;
+}
+static int resize_role(int e){
+    switch(e&15){
+    case RZ_L:case RZ_R:return CF_HORZ;
+    case RZ_T:case RZ_B:return CF_VERT;
+    case RZ_L|RZ_T:case RZ_R|RZ_B:return CF_DGN1;
+    case RZ_R|RZ_T:case RZ_L|RZ_B:return CF_DGN2;
+    default:return CF_ARROW;
+    }
+}
+static void min_dims(int i,int *mw,int *mh){
+    switch(i){
+    case 1:*mw=780;*mh=420;break;
+    case 2:*mw=320;*mh=240;break;
+    case 3:*mw=760;*mh=420;break;
+    case 5:*mw=620;*mh=440;break;
+    case 6:*mw=620;*mh=456;break;
+    case 7:*mw=420;*mh=260;break;
+    case 10:*mw=480;*mh=260;break;
+    case 11:*mw=600;*mh=400;break;
+    default:*mw=640;*mh=420;break;
+    }
+}
+static int resize_zone(Window *p,int x,int y){
+    int i=(int)(p-win);
+    if(!resizable_slot(i) || !p->visible || animKind[i]!=ANIM_NONE || p->max)return 0;
+    if(locked || viewer || askFor || msgOpen || powerMenu || topmenu || netmenu || startOpen || panel)return 0;
+    int w=win_w(p),h=win_h(p),px=win_x(p),py=win_y(p);
+    if(!hit(x,y,px,py,w,h))return 0;
+    int e=0,b=5;
+    if(x-px<b)e|=RZ_L;
+    if(px+w-x<=b)e|=RZ_R;
+    if(y-py<b)e|=RZ_T;
+    if(py+h-y<=b)e|=RZ_B;
+    return e;
+}
 // The Terminal (slot 10) and the WebDeck browser have no system title bar:
 // their own tab strip is the top row of the window and holds the controls.
 static int browser_win(Window *p){
@@ -371,7 +911,7 @@ static int browser_win(Window *p){
     return i>=APP_FIRST && i<TASK_SLOTS && (i==BROWSER_SLOT || apps.slot[i].window.icon==21);
 }
 static int chrome_h(Window *p){return ((p-win)==10 || browser_win(p))?0:46;}
-static int win_h(Window *p){return p->max?(sh-52):scaled(p->h+chrome_h(p));}
+static int win_h(Window *p){return p->max?(sh-52):scaled(disp_h(p)+chrome_h(p));}
 static void toggle_max(int i){
     Window *p=win+i;
     if(!p->visible || animKind[i])return;
@@ -379,7 +919,7 @@ static void toggle_max(int i){
     int was=p->max;
     p->max=!p->max;
     animKind[i]=was?ANIM_RESTORE:ANIM_MAX;anim[i]=st.uptime;
-    frameOwner=-1;drag=0;refresh=1;
+    frameOwner=-1;drag=0;resizing=0;refresh=1;
 }
 static int title_control(Window *p,int x,int y){
     int w=win_w(p),h=win_h(p);
@@ -390,12 +930,13 @@ static int title_control(Window *p,int x,int y){
     if(y>=ch || x<p->w-92)return 0;
     return x>=p->w-50?2:1;
 }
+// The frame buffer always matches the application's logical size, so rows are
+// copied one-to-one at native pixel resolution (no stretching or blurring).
 // Centre-aligned bilinear sampling; keep the original blit at 100%.
 static u32 scanline[2048];
 static int sampleX[2048];
 static int sample_at(int i,int src,int dst){
     int pos=clamp((2*i+1)*src*128/dst-128,0,(src-1)*256);
-    // Narrow interpolation at fractional scales to preserve thin type.
     int t=pos&255;
     return (pos&~255)+clamp((t-128)*3/2+128,0,255);
 }
@@ -486,6 +1027,9 @@ static void draw_window(int i,Window *cover){
     // the cached frame instead of copying the whole surface every move.
     unsigned fsig=(unsigned)light | ((unsigned)control<<1) | ((unsigned)(st.styleFlags[i]&7)<<3) | (fused<<8);
     fsig=fsig*31u+st.proc[i].updates;
+    fsig=fsig*31u+(unsigned)(w*4096+h);
+    int rw=0,rh=0;
+    int ready=surf_size(i,&rw,&rh) && rw==p->w && rh==p->h;
     if(frameOwner!=i || frameSig[i]!=fsig){
         frameOwner=i;frameSig[i]=fsig;
         target(frame,w,h);
@@ -494,9 +1038,21 @@ static void draw_window(int i,Window *cover){
         if(i==10 || browser_win(p)){
             // Terminal / WebDeck browser draw their own tab strip and window
             // controls in the top row: the whole surface is the window.
-            blit(frame,src,p->w*p->h);
+            if(ready)blit(frame,src,p->w*p->h);
+            else{
+                // Mid-resize: keep the old committed pixels at 1:1, cropped to
+                // the new bounds; newly exposed area stays flat until commit.
+                box(0,0,w,h,0,i==10?0x0B1220:0xF8FAFD);
+                int cw=rw<w?rw:w,chh=rh<h?rh:h;
+                for(int yy=0;yy<chh;yy++)blit(frame+yy*w,src+yy*rw,cw);
+            }
         }else{
-        blit(frame+46*w,src,p->w*p->h);
+        if(ready)blit(frame+46*w,src,p->w*p->h);
+        else{
+            box(0,46,w,h-46,0,0xF8FAFD);
+            int cw=rw<w?rw:w,chh=rh<p->h?rh:p->h;
+            for(int yy=0;yy<chh;yy++)blit(frame+46*w+yy*w,src+yy*rw,cw);
+        }
         if(fused && i!=5)box(0,0,w,46,0,fused);
         else mica_frame(p,i,light,fused);
         u32 ink=INK;
@@ -770,7 +1326,6 @@ static void draw_cc(void){
     }
 }
 static unsigned panelAt;
-static int panelClose;
 static void close_cc(void){
     if(panel && !panelClose){panelClose=1;panelAt=st.uptime;}
 }
@@ -1148,6 +1703,7 @@ static void render(void){
     if(swActive)render_switcher();
     if(askFor)render_ask();
     else if(msgOpen)render_message();
+    draw_ime_overlay();
     if(damOn)set_clip(canvas,0,0,0,0,0);
 }
 static void finish_focus(int except){
@@ -1185,6 +1741,7 @@ static void sync_apps(void){
                 shown[i]=p->instance;
                 Window *w=win+i;
                 w->w=a->window.w;w->h=a->window.h;
+                w->w=a->window.w;w->h=a->window.h;
                 w->max=0;
                 w->x=clamp((sw-win_w(w))/2+20*((i-APP_FIRST)%6),0,sw-win_w(w));
                 w->y=clamp((sh-54-win_h(w))/2+20*((i-APP_FIRST)%6),0,sh-54-win_h(w));
@@ -1209,6 +1766,7 @@ static void minimize_window(int i){
     if(!p->visible || animKind[i]==ANIM_MIN || animKind[i]==ANIM_CLOSE)return;
     animKind[i]=ANIM_MIN;anim[i]=st.uptime;p->visible=0;
     if(drag==i)drag=0;
+    if(resizing==i)resizing=0;
     finish_focus(i);refresh=1;
 }
 static void close_window(int i){
@@ -1219,6 +1777,7 @@ static void close_window(int i){
     if(i>=PKG_SLOT0 && i!=BROWSER_SLOT && st.proc[i].alive)call(CONTROL,ACTION(i,STOP)|(st.proc[i].instance<<16));
     animKind[i]=ANIM_CLOSE;anim[i]=st.uptime;p->visible=0;
     if(drag==i)drag=0;
+    if(resizing==i)resizing=0;
     finish_focus(i);refresh=1;
 }
 static void cycle_focus(int dir){
@@ -1266,6 +1825,15 @@ static void click(void){
         Window *p=win+i;
         int x=mx-win_x(p),y=my-win_y(p);
         if(!p->visible || animKind[i]!=ANIM_NONE || !hit(x,y,0,0,win_w(p),win_h(p)))continue;
+        int rz=(!rclick && resizable_slot(i))?resize_zone(p,mx,my):0;
+        if(rz){
+            open_window(i);
+            drag=0;
+            resizing=i;resizeEdge=rz;
+            rsMx=mx;rsMy=my;rsX=p->x;rsY=p->y;
+            rsW=p->w;rsH=p->h;
+            return;
+        }
         int ch=chrome_h(p);
         x=x*p->w/win_w(p);y=y*(p->h+ch)/win_h(p);
         open_window(i);
@@ -1315,13 +1883,26 @@ static void layout_windows(int oldW,int oldH,int oldScale){
     for(int i=1;i<PKG_SLOTS;i++){
         if(i==4 || i==8 || i==9)continue;
         Window *p=win+i;
-        int prevW=(p->w*oldScale+512)/1024;
-        int prevH=((p->h+chrome_h(p))*oldScale+512)/1024;
+        int maxW=sw,maxH=(sh-54)-chrome_h(p);
+        if(maxW>(int)WIN_MAX_PIXELS/180)maxW=(int)WIN_MAX_PIXELS/180;
+        if(maxW<280)maxW=280;
+        if(p->w>maxW || p->w*p->h>(int)WIN_MAX_PIXELS){
+            if(p->w>maxW)p->w=maxW;
+            if(p->w*p->h>(int)WIN_MAX_PIXELS)p->h=(int)WIN_MAX_PIXELS/p->w;
+            if(p->h<180)p->h=180;
+            winsize_set(i,p->w,p->h);post_event(i,RESIZED);
+        }
+        if(p->h>maxH){
+            p->h=maxH>180?maxH:180;
+            winsize_set(i,p->w,p->h);post_event(i,RESIZED);
+        }
+        int prevW=(disp_w(p)*oldScale+512)/1024;
+        int prevH=((disp_h(p)+chrome_h(p))*oldScale+512)/1024;
         // p->x/p->y always hold the restored (non-maximised) position.
-        p->x=remap_axis(p->x,oldW-prevW,sw-scaled(p->w));
-        p->y=remap_axis(p->y,oldH-54-prevH,sh-54-scaled(p->h+chrome_h(p)));
+        p->x=remap_axis(p->x,oldW-prevW,sw-scaled(disp_w(p)));
+        p->y=remap_axis(p->y,oldH-54-prevH,sh-54-scaled(disp_h(p)+chrome_h(p)));
     }
-    drag=0;
+    drag=0;resizing=0;
 }
 static int next_focus(int f){
     int cyc[TASK_SLOTS]={3,2,1,5,6,10,11},n=7;
@@ -1454,6 +2035,12 @@ void app(void){
     refresh=1;
     for(;;){
         call(QUERY,(u32)&st);
+        {
+            int cfgChanged=cf_poll(st.uptime);
+            if(!refresh && curOn && (cfgChanged || cf_anim_due(st.uptime))){
+                cursor(0);cursor(1);show_cursor(mx,my);
+            }
+        }
         sync_apps();
         save_wm();
         if(locked && !lockWas){lockWas=1;lockAt=st.uptime;refresh=1;}
@@ -1556,7 +2143,7 @@ void app(void){
                 else{call(MSGACK,message.seq);msgOpen=askReady=0;refresh=1;}
                 dialogDrag=0;old=m;continue;
             }
-            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;askReady=1;}
+            if(refresh){cursor(0);dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;askReady=1;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);continue;
         }
@@ -1597,6 +2184,7 @@ void app(void){
                 }
                 continue;
             }
+            if(ime_key(key))continue;
             if(key==9)open_window(next_focus(focus));
             else if(key==27 && focus)minimize_window(focus);
             else if(focus==1 || focus==2 || focus==3 || focus==5 || focus==6 || focus==7 || focus==10 || focus==11 || focus>=PKG_SLOT0){
@@ -1606,14 +2194,14 @@ void app(void){
         }
         if(locked){
             if(clicked){locked=0;refresh=1;}
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){cursor(0);render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
         if(viewer){
             if(clicked)viewer_action(mx,my);
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){cursor(0);render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1622,14 +2210,14 @@ void app(void){
             if(clicked){menu_click(mx,my);}
             else if(rclicked){topmenu=0;refresh=1;}
             if(topmenu && st.uptime-topmenuAt<11)refresh=1;
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){cursor(0);render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
         }
         if(powerMenu){
             if(clicked)handle_power_click(mx,my);
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){cursor(0);render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1643,7 +2231,7 @@ void app(void){
             }
             else if(rclicked){netmenu=0;refresh=1;}
             if(netmenu && st.uptime-netmenuAt<13)refresh=1;
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){cursor(0);render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1660,7 +2248,7 @@ void app(void){
             }
             if(panel&&!panelClose && st.uptime-panelAt<16)refresh=1;
             if(panel&&panelClose && st.uptime-panelAt<18)refresh=1;
-            if(refresh){render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            if(refresh){cursor(0);render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
             continue;
@@ -1672,6 +2260,8 @@ void app(void){
             char tb[16];clock_text(tb,0);int tw=text_w(tb,14,8)-4;
             int tx=sw-20-tw,nx,nw;status_net_rect(&nx,&nw);
             if(statusHot!=hit(mx,my,tx-4,sh-39,tw+12,26) || netHot!=hit(mx,my,nx,sh-39,nw,26))refresh=1;
+            int ix,iy,iw,ih;ime_rect(&ix,&iy,&iw,&ih);
+            if(imeHot!=hit(mx,my,ix,iy,iw,ih))refresh=1;
         }
         for(int i=0;i<dockCount;i++){
             int diff=(i==hover?7:0)-lift[i];
@@ -1702,10 +2292,18 @@ void app(void){
             }else if(start_hover(mx,my)){
                 open_start();refresh=1;rclick=0;
             }else if(my>=sh-52 && netHot){netmenu=!netmenu;if(netmenu)netmenuAt=st.uptime;refresh=1;}
+            else if(my>=sh-52 && imeHot){imeOn=!imeOn;ime_reset();refresh=1;}
             else click();
             rclick=0;
         }
-        if(!(m&0x1000000) && drag){
+        if(!(m&0x1000000) && (drag || resizing)){
+            if(resizing && win[resizing].visible){
+                Window *rp=win+resizing;
+                int rw=0,rh=0;
+                if(!surf_size(resizing,&rw,&rh) || rw!=rp->w || rh!=rp->h){
+                    winsize_set(resizing,rp->w,rp->h);post_event(resizing,RESIZED);
+                }
+            }
             frameOwner=-1;cachedTop=0;refresh=1;
         }
         if(drag && win[drag].max)drag=0;
@@ -1720,24 +2318,72 @@ void app(void){
                     int ww=win_w(p)+20,hh=win_h(p)+26;
                     dam_add(p->x-20,p->y-14,p->x+ww,p->y+hh);
                     dam_add(nx-20,ny-14,nx+ww,ny+hh);
-                    dam_add(px-4,py-4,px+32,py+36);
-                    dam_add(mx-4,my-4,mx+32,my+36);
+                    dam_add(px-72,py-72,px+80,py+84);
+                    dam_add(mx-72,my-72,mx+80,my+84);
                     refresh=1;
                 }else dam_clear();
                 p->x=nx;p->y=ny;
             }
         }
-        if(!(m&0x1000000))drag=0;
+        if(resizing && old!=m && win[resizing].visible){
+            Window *p=win+resizing;
+            int ddx=mx-rsMx,ddy=my-rsMy;
+            int ch=chrome_h(p);
+            int minW,minH;min_dims(resizing,&minW,&minH);
+            int nw=rsW,nh=rsH,nx=rsX,ny=rsY;
+            if(resizeEdge & RZ_L){
+                nx=rsX+ddx;if(nx<0)nx=0;
+                if(nx>rsX+rsW-minW)nx=rsX+rsW-minW;
+                nw=rsX+rsW-nx;
+            }else if(resizeEdge & RZ_R){
+                nw=rsW+ddx;
+                int maxw=sw-rsX;
+                if(nw>maxw)nw=maxw;
+            }
+            if(resizeEdge & RZ_T){
+                ny=rsY+ddy;if(ny<0)ny=0;
+                if(ny>rsY+rsH-minH)ny=rsY+rsH-minH;
+                nh=rsY+rsH-ny;
+            }else if(resizeEdge & RZ_B){
+                nh=rsH+ddy;
+                int maxh=(sh-54)-ch-rsY;
+                if(nh>maxh)nh=maxh;
+            }
+            int maxW=(int)WIN_MAX_PIXELS/minH;
+            if(nw>maxW){if(resizeEdge&RZ_L){nx+=nw-maxW;}nw=maxW;}
+            if(nw<minW){if(resizeEdge&RZ_L)nx=rsX+rsW-minW;nw=minW;}
+            int maxH=(int)WIN_MAX_PIXELS/nw;
+            int screenH=(sh-54)-ch-ny;
+            if(screenH<maxH)maxH=screenH;
+            if(nh>maxH)nh=maxH;
+            if(nh<minH)nh=minH;
+            if(nh>(int)WIN_MAX_PIXELS/nw)nh=(int)WIN_MAX_PIXELS/nw;
+            if(resizeEdge & RZ_T)ny=rsY+rsH-nh;
+            if(nx!=p->x || ny!=p->y || nw!=p->w || nh!=p->h){
+                if(!refresh){
+                    int ow=win_w(p),oh=win_h(p);
+                    dam_add(p->x-20,p->y-14,p->x+ow+20,p->y+oh+26);
+                    dam_add(nx-20,ny-14,nx+nw+20,ny+nh+ch+26);
+                    dam_add(px-72,py-72,px+80,py+84);
+                    dam_add(mx-72,my-72,mx+80,my+84);
+                    refresh=1;
+                }else dam_clear();
+                p->x=nx;p->y=ny;p->w=nw;p->h=nh;
+                cachedTop=0;
+            }
+        }
+        if(!(m&0x1000000)){drag=0;resizing=0;resizeEdge=0;}
         // The focused client is opaque and already on top. Preserve its rounded
         // bottom corners and the cursor, and avoid recompositing the desktop.
         if(clientUpdate && chrome_h(win+clientUpdate)==0)refresh=1;
-        if(clientUpdate && !refresh && m==old && !drag && !startOpen && !panel &&
+        if(clientUpdate && !refresh && m==old && !drag && !resizing && !startOpen && !panel &&
            !powerMenu && !topmenu && !netmenu && !askFor && !msgOpen && !viewer &&
-           !locked && !notifCount && windowScale==1024 && hover<0 &&
+           !locked && !notifCount && windowScale==1024 && hover<0 && !imeOn && imeLen<=0 && surface_ready(clientUpdate) &&
            !win[clientUpdate].max && !toast_on() && !swActive){
             Window *p=win+clientUpdate;
             int x=p->x,y=p->y+chrome_h(p),w=p->w,h=p->h;
-            if(x>=0 && y>=0 && x+w<=sw && y+h<=sh && h>9){
+            if(disp_w(p)==p->w && disp_h(p)==p->h &&
+               x>=0 && y>=0 && x+w<=sw && y+h<=sh && h>9){
                 cursor(0);
                 const u32 *src=(const u32*)APPBUF(clientUpdate);
                 for(int j=0;j<h;j++){
@@ -1764,14 +2410,14 @@ void app(void){
             if(active){
                 if(oldAnim==active && cachedTop==active){
                     dam_add(ax,ay,bx,by);
-                    dam_add(px-4,py-4,px+32,py+36);
-                    dam_add(mx-4,my-4,mx+32,my+36);
+                    dam_add(px-72,py-72,px+80,py+84);
+                    dam_add(mx-72,my-72,mx+80,my+84);
                 }
                 anim_rect(active,st.uptime-anim[active],&ax,&ay,&bx,&by);
                 if(damOn)dam_add(ax,ay,bx,by);
             }
             oldAnim=active;
-            render();cursor(1);
+            cursor(0);render();cursor(1);
             show(0,0,sw,sh);
             dam_clear();refresh=0;
         }

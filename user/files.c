@@ -1,9 +1,12 @@
 static int text_w(const char *,int,int);
 #include "ui.h"
-// Atlas 0.5: file manager over the exFAT volumes (real MBR partitions).
-enum { HOME=0,ROWS=7,LIST_Y=140,ROW_H=39 };
+// Atlas 0.5: file manager over the StatFS volumes (real MBR partitions).
+enum { HOME=0,LIST_Y=140,ROW_H=39 };
+static int AW=FW,AH=FH;
+static int list_rows(void){int r=(AH-46-LIST_Y)/ROW_H;return r<2?2:r;}
+#define ROWS list_rows()
 static FsReq req;
-static u32 surface[FW*FH];
+static u32 surface[WIN_MAX_PIXELS];
 static Volume vols[IDE_SLOTS];
 static DiskList disks;
 static int diskPage;
@@ -407,22 +410,22 @@ static int number_text(int x,int y,unsigned v,const char *unit,u32 c){
 }
 static void editor(void){
     box(24,18,92,36,10,0xeff3fa);label(52,25,"取消",INK,0);
-    box(704,18,112,36,10,BLUE);label(742,25,"保存",WHITE,0);
+    box(AW-138,18,112,36,10,BLUE);label(AW-100,25,"保存",WHITE,0);
     label(29,61,newKind==2?"文件夹名称":"文件名",DIM,0);
-    box(28,88,786,46,10,field?0xf3f6fb:0xeff4ff);
+    box(28,88,AW-56,46,10,field?0xf3f6fb:0xeff4ff);
     int end=label(43,99,editName,INK,1);
     if(!field)box(end,102,2,19,0,BLUE);
     if(newKind!=2 && !renameOnly){
-        box(28,158,786,240,12,field?0xf1f6ff:0xf5f7fa);
+        box(28,158,AW-56,AH-222,12,field?0xf1f6ff:0xf5f7fa);
         int x=45,y=171;
         for(int j=0;j<editSize && editText[j];j++){
-            if(x>775){x=45;y+=25;}
-            if(y>380)break;
+            if(x>AW-67){x=45;y+=25;}
+            if(y>AH-82)break;
             char s[]={editText[j],0};x=label(x,y,s,INK,1);
         }
         if(field)box(x,y+3,2,19,0,BLUE);
     }
-    label(30,416,error?errors[error]:renameOnly?"输入新名称，按回车即可重命名。":"保存后写入磁盘，重启仍可查看。",error?0xc32943:DIM,0);
+    label(30,AH-46,error?errors[error]:renameOnly?"输入新名称，按回车即可重命名。":"保存后写入磁盘，重启仍可查看。",error?0xc32943:DIM,0);
 }
 static void seg_add(const char *p,int x0,int x1){
     if(segN>=MAXSEG)return;
@@ -431,7 +434,8 @@ static void seg_add(const char *p,int x0,int x1){
     segN++;
 }
 static void toolbar(void){
-    box(0,0,FW,52,0,0xeef3fa);
+    int sx=AW-238,pw=sx-188;
+    box(0,0,AW,52,0,0xeef3fa);
     {
         static const int navIds[]={IL_ARROW_LEFT,IL_ARROW_RIGHT,IL_ARROW_UP,IL_REFRESH};
         for(int i=0;i<4;i++){
@@ -439,14 +443,14 @@ static void toolbar(void){
             lib_icon(21+i*40,14,navIds[i],24,c);
         }
     }
-    box(176,8,416,36,5,WHITE);
+    box(176,8,pw,36,5,WHITE);
     segN=0;
     int x;
     if(pathEdit){
         x=label(190,15,pathText,INK,0);
-        if(x>576)x=576;
+        if(x>sx-28)x=sx-28;
         box(x,17,2,18,0,BLUE);
-        box(190,42,388,2,1,BLUE);
+        box(190,42,pw-28,2,1,BLUE);
     }else{
         x=label(190,15,"此电脑",INK,0);
         if(!atHome){
@@ -465,16 +469,15 @@ static void toolbar(void){
                 acc[an++]='/';for(int i=0;i<m && an<63;i++)acc[an++]=seg[i];acc[an]=0;
                 lib_icon(x+10,16,IL_ANGLE_RIGHT,20,DIM);
                 int tx2=x+10+20+4;
-                x=label(tx2,15,seg,INK,0);
-                seg_add(acc,tx2,x);
+                if(tx2<sx-20){x=label(tx2,15,seg,INK,0);seg_add(acc,tx2,x);}else break;
             }
         }
     }
-    box(604,8,222,36,5,WHITE);
-    lib_icon(614,14,IL_SEARCH,24,searching?BLUE:DIM);
-    x=label(642,15,filter[0]||searching?filter:"搜索当前目录",DIM,0);
-    if(searching){box(x,17,2,18,0,BLUE);box(606,42,218,2,1,BLUE);}
-    box(0,52,FW,1,0,LINE);
+    box(sx,8,222,36,5,WHITE);
+    lib_icon(sx+10,14,IL_SEARCH,24,searching?BLUE:DIM);
+    x=label(sx+38,15,filter[0]||searching?filter:"搜索当前目录",DIM,0);
+    if(searching){box(x,17,2,18,0,BLUE);box(sx+2,42,218,2,1,BLUE);}
+    box(0,52,AW,1,0,LINE);
     const char *buttons[]={"+ 新建文档","+ 新建文件夹","重命名","删除"};
     int xy[]={20,116,229,305};
     for(int j=0;j<4;j++){
@@ -482,9 +485,9 @@ static void toolbar(void){
         if(j==2)box(217,64,1,21,0,LINE);
         label(xy[j],64,j==3&&confirm?"确认删除":buttons[j],enable?(j==3?0xca354b:INK):0xa6b1c1,0);
     }
-    label(741,64,sort==2?"大小排序":sort?"名称  ↓":"名称  ↑",BLUE,0);
-    box(0,97,FW,1,0,LINE);
-    box(177,106,1,FH-124,0,LINE);
+    label(AW-101,64,sort==2?"大小排序":sort?"名称  ↓":"名称  ↑",BLUE,0);
+    box(0,97,AW,1,0,LINE);
+    box(177,106,1,AH-124,0,LINE);
     const int ys[]={111,158,201,291,334};
     const int icons[]={12,7,7,3,6};
     const char *titles[]={"此电脑","系统 /","个人 /home","应用","驱动"};
@@ -502,36 +505,38 @@ static void toolbar(void){
     lib_icon(23,by+6,IL_TRASH,24,INK);label(54,by+8,"回收站",INK,0);
 }
 static void home(void){
-    label(205,122,"设备和驱动器",0x165d95,1);box(330,135,disks.count>4?365:480,1,0,LINE);
-    if(disks.count>4)label(710,122,"切换磁盘",BLUE,0);
+    int dw=(AW-238)/2;
+    label(205,122,"设备和驱动器",0x165d95,1);box(330,135,disks.count>4?AW-398:AW-360,1,0,LINE);
+    if(disks.count>4)label(AW-18-text_w("切换磁盘",16,8),122,"切换磁盘",BLUE,0);
     for(int j=0;j<4 && diskPage+j<(int)disks.count;j++){
         DiskEntry *d=&disks.entries[diskPage+j];
-        int x=201+310*(j%2),y=154+74*(j/2);
+        int x=201+(dw+8)*(j%2),y=154+74*(j/2);
         icon(x+6,y+9,7,36);
         char size[24],name[48];disk_capacity(size,d->mib);
         char *q=putnum(putstr(name,"磁盘 "),diskPage+j);*q=0;
         label(x+52,y,d->mounted?volume_title(d->slot):name,INK,1);
-        label(x+212,y+2,size,INK,0);
+        label(x+dw-16-text_w(size,16,8),y+2,size,INK,0);
         if(d->mounted){
             Volume *v=&vols[d->slot];unsigned total=v->dataSectors;
-            box(x+52,y+27,230,5,2,LINE);
-            int used=total?(total-v->freeSectors)*230/total:0;
+            box(x+52,y+27,dw-72,5,2,LINE);
+            int used=total?(total-v->freeSectors)*(dw-72)/total:0;
             if(used>0)box(x+52,y+27,used,5,2,BLUE);
             q=sizetext(name,v->freeSectors/2);q=putstr(q," 可用");*q=0;
             label(x+52,y+36,name,DIM,0);
         }else{
             char model[19];copyb(model,d->model,18);model[18]=0;
             label(x+52,y+30,model,DIM,0);
-            label(x+212,y+30,d->slot>=128?"仅识别":"未挂载",DIM,0);
+            label(x+dw-72,y+30,d->slot>=128?"仅识别":"未挂载",DIM,0);
         }
     }
-    label(205,302,"常用位置",0x165d95,1);box(287,315,523,1,0,LINE);
+    label(205,302,"常用位置",0x165d95,1);box(287,315,AW-319,1,0,LINE);
     const char *quick[]={"应用","驱动","个人文件"};
+    int slot=(AW-222)/3;
     for(int j=0;j<3;j++){
-        int x=202+j*204;
+        int x=202+j*slot;
         icon(x+8,339,3,48);label(x+66,352,quick[j],INK,0);
     }
-    number_text(205,424,disks.count," 个驱动器",DIM);
+    number_text(205,AH-38,disks.count," 个驱动器",DIM);
 }
 static int text_w(const char *s,int zh,int asc){
     int w=0;
@@ -664,7 +669,7 @@ static void value_row(int x,int y,const char *s,int maxw,u32 color){
     label(x-w,y,s,color,0);
 }
 static void draw_props(void){
-    int x=(FW-PROP_W)/2,y=(FH-PROP_H)/2;
+    int x=(AW-PROP_W)/2,y=(AH-PROP_H)/2;
     int rx=x+PROP_W-24;
     box(x-2,y-2,PROP_W+4,PROP_H+4,14,0xd6dfee);
     box(x,y,PROP_W,PROP_H,13,WHITE);
@@ -738,7 +743,7 @@ static void draw_props(void){
     int tw=text_w("关闭",16,8);label(x+PROP_W-24-96+(96-tw)/2,y+374,"关闭",INK,1);
 }
 static int prop_hit(int x,int y){
-    int px=(FW-PROP_W)/2,py=(FH-PROP_H)/2;
+    int px=(AW-PROP_W)/2,py=(AH-PROP_H)/2;
     if(hit(x,y,px+PROP_W-54,py+6,48,48)||hit(x,y,px+PROP_W-24-96,py+366,96,36)){propOpen=0;return 1;}
     if(hit(x,y,px+24,py+366,172,36)){if(prop_can_take())prop_takeown();return 1;}
     if(prop_can_chmod()){
@@ -751,8 +756,8 @@ static int prop_hit(int x,int y){
     return 1;
 }
 static void draw_menu(void){
-    if(menuX>FW-MENU_W-2)menuX=FW-MENU_W-2;
-    if(menuY>FH-MENU_H-2)menuY=FH-MENU_H-2;
+    if(menuX>AW-MENU_W-2)menuX=AW-MENU_W-2;
+    if(menuY>AH-MENU_H-2)menuY=AH-MENU_H-2;
     if(menuX<2)menuX=2;
     if(menuY<2)menuY=2;
     box(menuX-1,menuY-1,MENU_W+2,MENU_H+2,13,0xd6dfee);
@@ -769,7 +774,7 @@ static void draw_menu(void){
 static void draw_openwith(void){
     if(owFor<0 || owFor>=count)return;
     int w=380,rows=1+assocCount,h=188+rows*40;
-    int x=(FW-w)/2,y=(FH-h)/2;
+    int x=(AW-w)/2,y=(AH-h)/2;
     box(x-2,y-2,w+4,h+4,20,0xd6dfee);
     box(x,y,w,h,18,WHITE);
     label(x+24,y+18,"打开方式",INK,2);
@@ -806,7 +811,7 @@ static void draw_openwith(void){
 // remaining items and time.
 static void draw_dl(void){
     int w=470,h=262;
-    int x=(FW-w)/2,y=(FH-h)/2;
+    int x=(AW-w)/2,y=(AH-h)/2;
     box(x-2,y-2,w+4,h+4,18,0xd6dfee);
     box(x,y,w,h,16,WHITE);
     int perc=dlN?dlDone*100/dlN:100;
@@ -849,53 +854,56 @@ static void draw_dl(void){
     label(x+22,y+h-32,dlMove?"可从回收站还原":"回收站中的项目被永久删除，无法还原",DIM,0);
 }
 static void paint(void){
-    box(0,0,FW,FH,0,WHITE);
+    box(0,0,AW,AH,0,WHITE);
     if(editing){editor();return;}
     toolbar();
     if(atHome){home();if(dlgActive)dialog_bar();return;}
-    box(199,137,626,1,0,LINE);
-    label(211,108,"名称",DIM,0);label(475,108,"类型",DIM,0);label(618,108,"大小",DIM,0);
+    int lw=AW-216,colType=AW-367,colSize=AW-224,colLock=AW-128,colAct=AW-88,colArrow=AW-54,rows=ROWS;
+    box(199,137,lw,1,0,LINE);
+    label(211,108,"名称",DIM,0);label(colType,108,"类型",DIM,0);label(colSize,108,"大小",DIM,0);
 
-    for(int k=0;k<ROWS && k+scroll<count;k++){
+    for(int k=0;k<rows && k+scroll<count;k++){
         int i=k+scroll,y=LIST_Y+k*ROW_H;
         FsEntry *e=&list[i];
-        if(i==selected){box(199,y,626,39,3,ACTIVE);box(199,y+10,3,19,1,BLUE);}
+        if(i==selected){box(199,y,lw,39,3,ACTIVE);box(199,y+10,3,19,1,BLUE);}
         int id=e->type==FS_DIR?3:app_icon(e->name);
         icon(211,y+7,id,24);
         label(245,y+8,e->name,INK,0);
-        if(e->flags&IF_PROTECTED)lib_icon(714,y+10,IL_LOCK,20,0x9a6700);
+        if(e->flags&IF_PROTECTED)lib_icon(colLock,y+10,IL_LOCK,20,0x9a6700);
         const char *type=e->type==FS_DIR?"文件夹":(ends(e->name,".html")||ends(e->name,".htm"))?"HTML 文档":"文本文档";
         if(vol==0 && !compare(path,"/System/Drivers"))type="设备驱动";
         else if(ends(e->name,".elf"))type="Linux ELF";
         else if(ends(e->name,".stx"))type="应用程序";
-        label(475,y+8,type,DIM,0);
+        label(colType,y+8,type,DIM,0);
         if(e->type!=FS_DIR){
-            if(e->size<1024)number_text(618,y+8,e->size," B",DIM);
-            else number_text(618,y+8,(e->size+1023)/1024," KiB",DIM);
+            if(e->size<1024)number_text(colSize,y+8,e->size," B",DIM);
+            else number_text(colSize,y+8,(e->size+1023)/1024," KiB",DIM);
         }
         int launchable=e->type!=FS_DIR && (ends(e->name,".stx") || ends(e->name,".elf") || ends(e->name,".exe"));
-        if(i==selected)label(754,y+8,launchable?"启动":e->type==FS_DIR?"打开":"打开方式",BLUE,0);
-        else lib_icon(788,y+9,IL_ANGLE_RIGHT,20,DIM);
+        if(i==selected)label(colAct,y+8,launchable?"启动":e->type==FS_DIR?"打开":"打开方式",BLUE,0);
+        else lib_icon(colArrow,y+9,IL_ANGLE_RIGHT,20,DIM);
     }
-    if(!count){icon(476,214,3,48);label(452,280,filter[0]?"没有匹配项":"文件夹为空",DIM,1);}
-    box(196,416,622,1,0,LINE);
-    if(error)label(207,425,errors[error],0xbb274b,0);
+    if(!count){icon((199+AW-17)/2-24,214,3,48);label((199+AW-17)/2-text_w(filter[0]?"没有匹配项":"文件夹为空",16,8)/2,280,filter[0]?"没有匹配项":"文件夹为空",DIM,1);}
+    int fy=AH-46;
+    box(196,fy,AW-220,1,0,LINE);
+    if(error)label(207,fy+9,errors[error],0xbb274b,0);
     else{
         unsigned used=vols[vol].mounted?(vols[vol].dataSectors-vols[vol].freeSectors)/2:0;
         unsigned total=vols[vol].mounted?vols[vol].dataSectors/2:0;
         char buf[72];char *q=putnum(buf,count);
         q=putstr(q," 个项目   ·   已用 ");q=sizetext(q,used);q=putstr(q," / ");q=sizetext(q,total);*q=0;
-        label(207,425,buf,DIM,0);
+        label(207,fy+9,buf,DIM,0);
 const char *foot=vol?volume_title(vol):myRole>=ROLE_SYSTEM?"系统盘 · 特殊权限可写":myRole>=ROLE_ADMIN?"系统盘 · 管理员可写":"系统盘 · 只读";
-        label(560,425,foot,DIM,0);
+        label(AW-18-text_w(foot,16,8),fy+9,foot,DIM,0);
     }
     // Scrollbar: the list scrolls with the wheel instead of paging.
-    if(count>ROWS){
-        int trackY=LIST_Y,trackH=ROWS*ROW_H;
-        box(814,trackY,6,trackH,3,0xedf0f5);
-        int thumbH=trackH*ROWS/count;if(thumbH<28)thumbH=28;
-        int thumbY=trackY+(trackH-thumbH)*scroll/(count-ROWS);
-        box(814,thumbY,6,thumbH,3,0xaeb9c9);
+    if(count>rows){
+        int trackY=LIST_Y,trackH=rows*ROW_H;
+        box(AW-28,trackY,6,trackH,3,0xedf0f5);
+        int thumbH=trackH*rows/count;if(thumbH<28)thumbH=28;
+        if(thumbH>trackH)thumbH=trackH;
+        int thumbY=trackY+(trackH-thumbH)*scroll/(count-rows);
+        box(AW-28,thumbY,6,thumbH,3,0xaeb9c9);
     }
     if(menu)draw_menu();
     if(owFor>=0)draw_openwith();
@@ -905,17 +913,17 @@ if(dlgActive)dialog_bar();
 }
 // 浏览会话底部条：文件名 + 打开/取消（按钮文字按字墨迹居中）。
 static void dialog_bar(void){
-    int by=FH-58;
-    box(0,by,FW,1,0,LINE);
+    int by=AH-58;
+    box(0,by,AW,1,0,LINE);
     label(20,by+18,"文件名:",INK,0);
-    box(92,by+10,FW-92-236,32,5,WHITE);
+    box(92,by+10,AW-92-236,32,5,WHITE);
     if(selected>=0 && selected<count)label(104,by+17,list[selected].name,INK,0);
     else label(104,by+17,dlgMode==FILEDLG_PKG?"请选择一个 .pkg 文件":"请选择一个文件",DIM,0);
-    box(FW-228,by+10,96,32,6,0xeef2fa);
-    mid(FW-228,by+10,96,32,"取消",INK,0);
+    box(AW-228,by+10,96,32,6,0xeef2fa);
+    mid(AW-228,by+10,96,32,"取消",INK,0);
     int can=selected>=0 && selected<count && list[selected].type!=FS_DIR;
-    box(FW-124,by+10,96,32,6,can?BLUE:0xb8c4d4);
-    mid(FW-124,by+10,96,32,"打开",WHITE,0);
+    box(AW-124,by+10,96,32,6,can?BLUE:0xb8c4d4);
+    mid(AW-124,by+10,96,32,"打开",WHITE,0);
 }
 static void finish_openwith(void){
     if(owFor<0 || owFor>=count)return;
@@ -933,7 +941,7 @@ static void finish_openwith(void){
 static int openwith_hit(int x,int y){
     if(owFor<0 || owFor>=count)return 0;
     int w=380,rows=1+assocCount,h=188+rows*40;
-    int ox=(FW-w)/2,oy=(FH-h)/2;
+    int ox=(AW-w)/2,oy=(AH-h)/2;
     int bw=116,bh=40,by=oy+h-60;
     int bx2=ox+w-24-bw,bx1=bx2-bw-12;
     if(hit(x,y,bx1,by,bw,bh)){owFor=-1;alwaysOpen=0;return 1;}
@@ -980,13 +988,13 @@ static void click(int x,int y){
     if(dlOpen)return;
     if(propOpen){prop_hit(x,y);return;}
     if(pathEdit){
-        if(hit(x,y,176,8,416,36))return;
+        if(hit(x,y,176,8,AW-238-188,36))return;
         commit_path();return;
     }
     if(owFor>=0){if(openwith_hit(x,y))return;}
     if(menu){
-        if(menuX>FW-MENU_W-2)menuX=FW-MENU_W-2;
-        if(menuY>FH-MENU_H-2)menuY=FH-MENU_H-2;
+        if(menuX>AW-MENU_W-2)menuX=AW-MENU_W-2;
+        if(menuY>AH-MENU_H-2)menuY=AH-MENU_H-2;
         if(menuX<2)menuX=2;if(menuY<2)menuY=2;
         if(hit(x,y,menuX,menuY,MENU_W,MENU_H)){
             for(int k=0;k<5;k++){
@@ -1012,9 +1020,9 @@ static void click(int x,int y){
     }
     if(editing){
         if(hit(x,y,24,18,90,36))editing=0;
-        if(hit(x,y,704,18,112,36))save();
-        if(hit(x,y,28,88,786,46))field=0;
-        if(newKind!=2 && hit(x,y,28,158,786,240))field=1;
+        if(hit(x,y,AW-138,18,112,36))save();
+        if(hit(x,y,28,88,AW-56,46))field=0;
+        if(newKind!=2 && hit(x,y,28,158,AW-56,AH-222))field=1;
         return;
     }
     if(y<52){
@@ -1035,8 +1043,8 @@ static void click(int x,int y){
             }
         }
         else if(hit(x,y,130,7,38,38)){if(!atHome){reload();selected=-1;scroll=0;error=0;}}
-        else if(x>=605 && !atHome){searching=1;selected=-1;confirm=0;filter[0]=0;}
-        else if(x>=176 && x<592){
+        else if(x>=AW-238 && x<AW-16 && !atHome){searching=1;selected=-1;confirm=0;filter[0]=0;}
+        else if(x>=176 && x<AW-250){
             // Breadcrumb: a segment jumps to that folder; blank area edits the path.
             for(int k=0;k<segN;k++){
                 if(x>=segX[k]-6 && x<=segEnd[k]+6){
@@ -1079,7 +1087,7 @@ static void click(int x,int y){
         return;
     }
     if(y<98){
-        if(x>=737){sort=(sort+1)%3;scroll=0;order();return;}
+        if(x>=AW-112){sort=(sort+1)%3;scroll=0;order();return;}
         if(atHome || !vols[vol].mounted)return;
         if(x>=12 && x<105)start_new(1);
         else if(x>=105 && x<222)start_new(2);
@@ -1098,33 +1106,35 @@ static void click(int x,int y){
     }
     confirm=0;
     if(atHome){
-        if(disks.count>4 && hit(x,y,700,119,110,32)){
+        if(disks.count>4 && hit(x,y,AW-132,119,114,32)){
             diskPage+=4;if(diskPage>=(int)disks.count)diskPage=0;return;
         }
+        int dw=(AW-238)/2;
         for(int j=0;j<4 && diskPage+j<(int)disks.count;j++){
-            if(!hit(x,y,201+310*(j%2),154+74*(j/2),302,69))continue;
+            if(!hit(x,y,201+(dw+8)*(j%2),154+74*(j/2),dw,69))continue;
             DiskEntry *d=&disks.entries[diskPage+j];
             if(d->mounted)navigate(d->slot,0,1);
-            else dialog(d->model,d->slot>=128?"BIOS 已识别磁盘，当前缺少可读写的控制器驱动。":"未找到可挂载的 exFAT 分区。磁盘内容未修改。",MSG_INFO);
+            else dialog(d->model,d->slot>=128?"BIOS 已识别磁盘，当前缺少可读写的控制器驱动。":"未找到可挂载的 StatFS 分区。磁盘内容未修改。",MSG_INFO);
             return;
         }
-        if(hit(x,y,201,329,187,68)){int inode;if(resolve(0,"/System/Apps",&inode)>=0)navigate(0,inode,1);}
-        if(hit(x,y,405,329,187,68)){int inode;if(resolve(0,"/System/Drivers",&inode)>=0)navigate(0,inode,1);}
-        if(hit(x,y,609,329,199,68))navigate(1,0,1);
+        int slot=(AW-222)/3;
+        if(hit(x,y,202,329,slot-8,68)){int inode;if(resolve(0,"/System/Apps",&inode)>=0)navigate(0,inode,1);}
+        if(hit(x,y,202+slot,329,slot-8,68)){int inode;if(resolve(0,"/System/Drivers",&inode)>=0)navigate(0,inode,1);}
+        if(hit(x,y,202+2*slot,329,slot-8,68))navigate(1,0,1);
         return;
     }
-    if(y>=418){selected=-1;return;}
-    if(y<141){sort=x>=599?2:sort==1?0:1;scroll=0;order();return;}
+    if(y>=AH-44){selected=-1;return;}
+    if(y<141){sort=x>=AW-243?2:sort==1?0:1;scroll=0;order();return;}
     int n=(y-LIST_Y)/ROW_H+scroll;
     if(n<count){
-        int i=n,open=(i==selected || x>=734);selected=i;
+        int i=n,open=(i==selected || x>=AW-108);selected=i;
         confirm=0;
         if(open)open_item(i);
     }else selected=-1;
 }
 static void right_click(int x,int y){
     if(editing || owFor>=0 || atHome || propOpen || dlOpen)return;
-    if(x<178 || y<140 || y>=418)return;
+    if(x<178 || y<140 || y>=AH-44)return;
     int n=(y-LIST_Y)/ROW_H+scroll;
     if(n<count){selected=n;menuX=x;menuY=y+3;menu=1;}
 }
@@ -1140,9 +1150,9 @@ static void key(unsigned e){
         }
         if(e&CLICK){
             int x=e&4095,y=(e>>12)&4095;
-            int by=FH-58;
-            if(hit(x,y,FW-228,by+10,96,32)){file_dialog_reply(0);return;}
-            if(hit(x,y,FW-124,by+10,96,32)){
+            int by=AH-58;
+            if(hit(x,y,AW-228,by+10,96,32)){file_dialog_reply(0);return;}
+            if(hit(x,y,AW-124,by+10,96,32)){
                 char p[64];
                 if(dialog_pick(p,sizeof p)==0)file_dialog_reply(p);
                 return;
@@ -1225,6 +1235,117 @@ static int dialog_pick(char *out,int max){
     out[n]=0;
     return 0;
 }
+static CursorZone fcz[CURSOR_ZONE_MAX];
+static void fcz_add(int *n,int x,int y,int w,int h,unsigned role){
+    if(*n>=CURSOR_ZONE_MAX || w<=0 || h<=0)return;
+    CursorZone *z=&fcz[(*n)++];
+    z->x=x;z->y=y;z->w=w;z->h=h;z->role=role;
+}
+// Publish the cursor map for the exact control under the pointer, for every
+// Files mode (browser, editor overlay, menus, dialogs, properties).
+static void files_cursor_sync(void){
+    int n=0;
+    if(dlOpen){cursor_map(0,0,(unsigned)(CF_BUSY+1));return;}
+    if(propOpen){
+        int px=(AW-PROP_W)/2,py=(AH-PROP_H)/2;
+        fcz_add(&n,px+PROP_W-54,py+6,48,48,CF_LINK);
+        fcz_add(&n,px+24,py+366,172,36,prop_can_take()?CF_LINK:CF_UNAVAIL);
+        fcz_add(&n,px+PROP_W-24-96,py+366,96,36,CF_LINK);
+        int can=prop_can_chmod();
+        int cbx[3]={px+150,px+222,px+294};
+        for(int col=0;col<3;col++){
+            fcz_add(&n,cbx[col]-2,py+254,70,28,can?CF_LINK:CF_UNAVAIL);
+            fcz_add(&n,cbx[col]-2,py+284,70,28,can?CF_LINK:CF_UNAVAIL);
+        }
+        cursor_map(fcz,(unsigned)n,0);
+        return;
+    }
+    if(owFor>=0 && owFor<count){
+        int w=380,rows=1+assocCount,h=188+rows*40;
+        int x=(AW-w)/2,y=(AH-h)/2;
+        for(int k=0;k<rows;k++)fcz_add(&n,x+20,y+86+k*40,w-40,34,CF_LINK);
+        int cy=y+86+rows*40+8;
+        fcz_add(&n,x+22,cy-3,w-44,26,CF_LINK);
+        int bw=116,bh=40,by=y+h-60;
+        int bx2=x+w-24-bw,bx1=bx2-bw-12;
+        fcz_add(&n,bx1,by,bw,bh,CF_LINK);
+        fcz_add(&n,bx2,by,bw,bh,CF_LINK);
+        cursor_map(fcz,(unsigned)n,0);
+        return;
+    }
+    if(menu){
+        int mx=menuX,my=menuY;
+        if(mx>AW-MENU_W-2)mx=AW-MENU_W-2;
+        if(my>AH-MENU_H-2)my=AH-MENU_H-2;
+        if(mx<2)mx=2;if(my<2)my=2;
+        int valid=selected>=0 && selected<count;
+        for(int k=0;k<5;k++){
+            unsigned role=CF_LINK;
+            if(!valid)role=CF_UNAVAIL;
+            else if(k==1 && list[selected].type==FS_DIR)role=CF_UNAVAIL;
+            else if(k==2 && !entry_can_modify(&list[selected]))role=CF_UNAVAIL;
+            else if(k==3 && !entry_can_delete(&list[selected]))role=CF_UNAVAIL;
+            fcz_add(&n,mx,my+menu_item_y(k),MENU_W,MENU_ROW,role);
+        }
+        cursor_map(fcz,(unsigned)n,0);
+        return;
+    }
+    if(editing){
+        fcz_add(&n,24,18,90,36,CF_LINK);
+        fcz_add(&n,AW-138,18,112,36,CF_LINK);
+        fcz_add(&n,28,88,AW-56,46,CF_TEXT);
+        if(newKind!=2 && !renameOnly)fcz_add(&n,28,158,AW-56,AH-222,CF_TEXT);
+        fcz_add(&n,30,AH-50,AW-60,24,CF_HELP);
+        cursor_map(fcz,(unsigned)n,0);
+        return;
+    }
+    if(pathEdit){
+        fcz_add(&n,176,8,AW-426,36,CF_TEXT);
+        cursor_map(fcz,(unsigned)n,0);
+        return;
+    }
+    // Toolbar row (y < 52).
+    fcz_add(&n,10,7,38,38,index?CF_LINK:CF_UNAVAIL);
+    fcz_add(&n,50,7,38,38,index<top?CF_LINK:CF_UNAVAIL);
+    fcz_add(&n,90,7,38,38,!atHome?CF_LINK:CF_UNAVAIL);
+    fcz_add(&n,130,7,38,38,CF_LINK);
+    fcz_add(&n,176,8,AW-426,36,CF_TEXT);
+    for(int k=0;k<segN;k++)
+        fcz_add(&n,segX[k]-6,8,segEnd[k]-segX[k]+12,36,CF_LINK);
+    fcz_add(&n,AW-238,8,222,36,CF_TEXT);
+    // Action bar (52 <= y < 98).
+    int mounted=!atHome && vols[vol].mounted;
+    fcz_add(&n,12,56,93,34,mounted?CF_LINK:CF_UNAVAIL);
+    fcz_add(&n,105,56,117,34,mounted?CF_LINK:CF_UNAVAIL);
+    fcz_add(&n,222,56,70,34,(mounted && selected>=0 && entry_can_modify(&list[selected]))?CF_LINK:CF_UNAVAIL);
+    fcz_add(&n,292,56,189,34,(mounted && selected>=0 && entry_can_delete(&list[selected]))?CF_LINK:CF_UNAVAIL);
+    fcz_add(&n,AW-112,54,100,40,CF_LINK);
+    // Left navigation.
+    const int sideY[]={111,158,201,291,334,377};
+    for(int k=0;k<6;k++)fcz_add(&n,8,sideY[k],163,39,CF_LINK);
+    if(atHome){
+        if(disks.count>4)fcz_add(&n,AW-132,119,114,32,CF_LINK);
+        int dw=(AW-238)/2;
+        for(int j=0;j<4 && diskPage+j<(int)disks.count;j++)
+            fcz_add(&n,201+(dw+8)*(j%2),154+74*(j/2),dw,69,CF_LINK);
+        int slot=(AW-222)/3;
+        fcz_add(&n,202,329,slot-8,68,CF_LINK);
+        fcz_add(&n,202+slot,329,slot-8,68,CF_LINK);
+        fcz_add(&n,202+2*slot,329,slot-8,68,CF_LINK);
+    }else{
+        for(int k=0;k<ROWS && k+scroll<count;k++)
+            fcz_add(&n,199,LIST_Y+k*ROW_H,AW-216,ROW_H,CF_LINK);
+        if(!count)fcz_add(&n,(199+AW-17)/2-150,264,300,42,CF_HELP);
+    }
+    if(dlgActive){
+        int by=AH-58;
+        fcz_add(&n,92,by+10,AW-92-236,32,CF_TEXT);
+        fcz_add(&n,AW-228,by+10,96,32,CF_LINK);
+        int can=selected>=0 && selected<count && list[selected].type!=FS_DIR;
+        fcz_add(&n,AW-124,by+10,96,32,can?CF_LINK:CF_UNAVAIL);
+    }
+    cursor_map(fcz,(unsigned)n,0);
+}
 // 独立浏览窗口的入口：本进程被内核当作文件浏览服务拉起时走这条路，
 // 它自己向合成器申请一个窗口，用完就退出；不接管普通文件管理器的主窗口。
 // 返回 1 表示本次进程就是浏览服务（已处理完毕，应退出）。
@@ -1251,9 +1372,9 @@ static int file_dialog_main(void){
             }
             if(e&CLICK){
                 int x=e&4095,y=(e>>12)&4095;
-                int by=FH-58;
-                if(hit(x,y,FW-228,by+10,96,32)){file_dialog_reply(0);return 1;}
-                if(hit(x,y,FW-124,by+10,96,32)){
+                int by=AH-58;
+                if(hit(x,y,AW-228,by+10,96,32)){file_dialog_reply(0);return 1;}
+                if(hit(x,y,AW-124,by+10,96,32)){
                     char p[64];
                     if(dialog_pick(p,sizeof p)==0){file_dialog_reply(p);return 1;}
                     continue;
@@ -1268,18 +1389,21 @@ static int file_dialog_main(void){
             }
         }
         paint();call(COMMIT,(u32)dlgSurf);
+        files_cursor_sync();
         call(WAIT,0);
     }
 }
 void app(void){
-    target(surface,FW,FH);
+    target(surface,AW,AH);
     call(DISK_LIST,(u32)&disks);for(int i=0;i<IDE_SLOTS;i++)stat_vol(i);
     atHome=1;vol=0;cur=0;index=0;top=0;histVol[0]=-1;
     for(;;){
-        unsigned e;while((e=call(EVENT,0)))key(e);
+        if(client_sync(&AW,&AH)){target(surface,AW,AH);if(scroll>count-ROWS)scroll=count-ROWS;if(scroll<0)scroll=0;}
+        unsigned e;while((e=call(EVENT,0))){if(e&RESIZED)continue;key(e);}
         if(dlOpen)dl_step();
         if(error && !dialog("文件管理器",errors[error],MSG_ERROR))error=0;
         paint();call(COMMIT,(u32)surface);
+        files_cursor_sync();
         if(!dlOpen)call(WAIT,0);
     }
 }

@@ -1,7 +1,8 @@
 #include "ui.h"
 // Pulse 0.5: Windows-style task manager (processes + performance).
 static Stats st;
-static u32 surface[TW*TH];
+static u32 surface[WIN_MAX_PIXELS];
+static int AW=TW,AH=TH;
 static unsigned history[8][60],last,frames,reads,traffic,peak=10;
 static int view,metric,selected=-1;
 static unsigned confirm;
@@ -43,8 +44,10 @@ static int mtext(const char *s,int size){
     const u8 *start=font+4+count*2;
     for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
     while(*s){
-        const u8 *p=start+glyph(&s)*(1+w*h/2);
-        x+=*p++;
+        int gi=glyph(&s);
+        if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){x+=cjk_adv(size);continue;}
+        const u8 *p=start+gi*(1+w*h/2);
+        x+=*p;
     }
     return x;
 }
@@ -115,22 +118,23 @@ static const char *driver_busy(char *buf){
 }
 static void gpu_stats(void){
     char buf[80];
+    int wch=(AW-33-245-16)/2,rx=245+wch+16;
     label(244,68,"GPU",INK,3);
     const char *model=st.has3d?st.gpuModel:st.gpuName;
-    rlabel(811,80,model,INK,mtext(model,1)>465?0:1);
+    rlabel(AW-33,80,model,INK,mtext(model,1)>AW-33-244?0:1);
     label(245,111,"3D",DIM,0);
     if(st.has3d){
         rlabel(520,111,busy_text(buf,st.gpu3d,st.drawActive),INK,0);
-        chart(245,135,275,86,4,1);
+        chart(245,135,wch,86,4,1);
     }else label(246,159,"未启用 3D 加速",DIM,0);
-    label(536,111,"Copy",DIM,0);
-    rlabel(811,111,busy_text(buf,st.gpuCopy,st.copyActive),INK,0);
-    chart(536,135,275,86,5,1);
+    label(rx,111,"Copy",DIM,0);
+    rlabel(AW-33,111,busy_text(buf,st.gpuCopy,st.copyActive),INK,0);
+    chart(rx,135,wch,86,5,1);
     label(245,230,"显示显存",DIM,0);
-    putnum(buf,0,st.gpuVramKB/1024," MiB");rlabel(811,230,buf,DIM,0);
-    chart(245,254,566,59,6,1);
+    putnum(buf,0,st.gpuVramKB/1024," MiB");rlabel(AW-33,230,buf,DIM,0);
+    chart(245,254,AW-278,59,6,1);
     label(245,319,"60 秒",DIM,0);int ncpu=put(buf,0,"桌面合成 CPU  ");
-    putnum(buf,ncpu,st.proc[0].cpu,"%");rlabel(811,319,buf,DIM,0);
+    putnum(buf,ncpu,st.proc[0].cpu,"%");rlabel(AW-33,319,buf,DIM,0);
     label(245,348,"驱动忙碌时间",DIM,0);
     label(245,369,driver_busy(buf),INK,2);
     label(376,348,"显示显存",DIM,0);
@@ -145,7 +149,7 @@ static void gpu_stats(void){
     if(st.has3d){
         label(562,413,"渲染 PCI",DIM,0);
         label(650,413,st.renderBus,INK,0);
-        rlabel(811,413,"VirGL",DIM,0);
+        rlabel(AW-33,413,"VirGL",DIM,0);
     }
 }
 static void performance(void){
@@ -166,7 +170,7 @@ static void performance(void){
     if(k==4){gpu_stats();return;}
     label(244,76,names[k],INK,3);
     const char *sub[]={st.cpuModel,"物理内存使用量",st.gpuName,st.diskModel};
-    rlabel(811,87,sub[k],DIM,0);
+    rlabel(AW-33,87,sub[k],DIM,0);
     const char *what[]={"处理器使用率","正在使用","每秒提交帧数","读取速率"};
     int wx=label(245,130,what[k],DIM,0);
     if(k==1){
@@ -179,10 +183,10 @@ static void performance(void){
         putnum(pb,p,(st.memTotalKB)/1024," MiB");
         label(wx,130,pb,DIM,0);
     }
-    chart(246,162,565,158,k,1);
-    if(k==1)num1(760,130,peak,units[k],DIM,0);
-    else number(743,130,peak,units[k],DIM,0);
-    label(244,327,"60 秒",DIM,0);label(800,327,"0",DIM,0);
+    chart(246,162,AW-279,158,k,1);
+    if(k==1)num1(AW-84,130,peak,units[k],DIM,0);
+    else number(AW-101,130,peak,units[k],DIM,0);
+    label(244,327,"60 秒",DIM,0);rlabel(AW-44,327,"0",DIM,0);
     const char *a[]={"使用率","正在使用","刷新速率","当前读取"};
     const char *b[]={"进程","物理内存","累计提交","累计读取"};
     const char *c[]={"运行时间","显示缓冲区","像素传输总量","磁盘容量"};
@@ -212,12 +216,12 @@ enum { ROW_H=34, GROUP_H=26, FIRST_Y=102 };
 static void row(int i,int y){
     Process *p=st.proc+i;
     int sel=i==selected;
-    if(sel)box(214,y,630,ROW_H,0,ACTIVE);
+    if(sel)box(214,y,AW-214,ROW_H,0,ACTIVE);
     unsigned cpu=p->alive?p->cpu:0;if(cpu>100)cpu=100;
     unsigned mem=p->alive?p->privateKB:0;
     u32 base=sel?0xcde6fc:0xf0f8ff;
-    box(580,y,112,ROW_H,0,mix(base,0x55b4ff,cpu*2));
-    box(693,y,130,ROW_H,0,mix(base,0x55b4ff,clamp(mem/42,0,190)));
+    box(AW-264,y,112,ROW_H,0,mix(base,0x55b4ff,cpu*2));
+    box(AW-151,y,130,ROW_H,0,mix(base,0x55b4ff,clamp(mem/42,0,190)));
     if(sel)box(214,y+7,3,20,1,BLUE);
                     icon(238,y+5,process_icon(i),24);
     label(270,y+8,process_name(i),INK,0);
@@ -226,31 +230,40 @@ static void row(int i,int y){
     if(p->paused)label(425,y+6,"已暂停",DIM,0);
     char buf[16];
     putnum(buf,0,cpu,"%");
-    rlabel(680,y+8,buf,!p->alive?DIM:INK,0);
+    rlabel(AW-164,y+8,buf,!p->alive?DIM:INK,0);
     if(mem>=1024){unsigned m=(mem*10+512)/1024;int n=putnum(buf,0,m/10,".");putnum(buf,n,m%10," MiB");}
     else putnum(buf,0,mem," KiB");
-    rlabel(810,y+8,buf,!p->alive?DIM:INK,0);
+    rlabel(AW-34,y+8,buf,!p->alive?DIM:INK,0);
 }
 static void group(const char *title,int count,int y){
     int e=label(236,y+1,title,0x13578b,1);
     char buf[8];putnum(buf,0,count,"");label(e+9,y+3,buf,DIM,0);
 }
+static int confirm_cx(void){return (AW-452)/2;}
+static int confirm_cy(void){return (AH-208)/2;}
 static void confirm_dialog(void){
-    for(int j=0;j<TW*TH;j++)surface[j]=mix(surface[j],0x0f173b,86);
-    box(196,150,452,208,16,0xcfd8e8);
-    box(197,151,450,206,15,0xffffff);
-    icon(224,180,process_icon(selected),36);
-    label(272,187,"结束任务",INK,2);
-    int n=label(224,238,"确定要结束 ",INK,1);
-    n=label(n,238,process_name(selected),INK,1);
-    label(n,238," 吗？",INK,1);
-    label(224,270,"如果结束该进程，未保存的数据可能会丢失。",DIM,0);
-    button(418,306,108,40,"取消",0xeef2f7,INK);
-    button(536,306,88,40,"结束任务",0xd93a46,WHITE);
+    int cx=confirm_cx(),cy=confirm_cy();
+    for(int j=0;j<AW*AH;j++)surface[j]=mix(surface[j],0x0f173b,86);
+    box(cx,cy,452,208,16,0xcfd8e8);
+    box(cx+1,cy+1,450,206,15,0xffffff);
+    icon(cx+28,cy+30,process_icon(selected),36);
+    label(cx+76,cy+37,"结束任务",INK,2);
+    int n=label(cx+28,cy+88,"确定要结束 ",INK,1);
+    n=label(n,cy+88,process_name(selected),INK,1);
+    label(n,cy+88," 吗？",INK,1);
+    label(cx+28,cy+120,"如果结束该进程，未保存的数据可能会丢失。",DIM,0);
+    button(cx+222,cy+156,108,40,"取消",0xeef2f7,INK);
+    button(cx+340,cy+156,88,40,"结束任务",0xd93a46,WHITE);
 }
 static int rows[TASK_SLOTS],rowCount,rowY[TASK_SLOTS],scroll,appCount,sysCount;
+static int vis_rows(void){
+    int r=(AH-FIRST_Y-8-GROUP_H)/ROW_H;
+    if(r<3)r=3;if(r>9)r=9;
+    return r;
+}
 // Only live processes are listed; stopped ones disappear like in Windows.
 static void build_rows(void){
+    int vis=vis_rows();
     rowCount=0;
     for(int groupId=0;groupId<2;groupId++){
         int first=rowCount;
@@ -261,32 +274,37 @@ static void build_rows(void){
         if(groupId)sysCount=rowCount-first;
         else appCount=rowCount-first;
     }
-    scroll=clamp(scroll,0,rowCount>9?rowCount-9:0);
+    scroll=clamp(scroll,0,rowCount>vis?rowCount-vis:0);
     int y=FIRST_Y;
     for(int k=0;k<rowCount;k++){
-        if(k<scroll || k>=scroll+9){rowY[k]=-100;continue;}
+        if(k<scroll || k>=scroll+vis){rowY[k]=-100;continue;}
         if(k==scroll || k==appCount)y+=GROUP_H;
         rowY[k]=y;y+=ROW_H;
     }
 }
 static void processes(void){
+    int vis=vis_rows();
     build_rows();
-    box(230,54,593,38,5,0xf5f7fa);
+    box(230,54,AW-251,38,5,0xf5f7fa);
     label(238,62,"名称",DIM,0);
     label(430,62,"权限",DIM,0);
     label(500,62,"PID",DIM,0);
-    label(590,62,"CPU",DIM,0);
-    label(703,62,"内存",DIM,0);
+    label(AW-254,62,"CPU",DIM,0);
+    label(AW-141,62,"内存",DIM,0);
     char usage[16];
     putnum(usage,0,st.cpu,"%");
-    rlabel(680,62,usage,INK,0);
+    rlabel(AW-164,62,usage,INK,0);
     if(st.memTotalKB){
         putnum(usage,0,st.memUsedKB*100/st.memTotalKB,"%");
-        rlabel(810,62,usage,INK,0);
+        rlabel(AW-34,62,usage,INK,0);
     }
     if(scroll<appCount)group("应用",appCount,FIRST_Y);
-    if(sysCount && appCount<scroll+9)group("系统进程",sysCount,scroll>=appCount?FIRST_Y:rowY[appCount]-GROUP_H);
-    if(rowCount>9)box(832,FIRST_Y+scroll*350/rowCount,5,3150/rowCount,2,DIM);
+    if(sysCount && appCount<scroll+vis)group("系统进程",sysCount,scroll>=appCount?FIRST_Y:rowY[appCount]-GROUP_H);
+    if(rowCount>vis){
+        int trackH=AH-FIRST_Y-30;
+        int thumbH=trackH*vis/rowCount;if(thumbH<24)thumbH=24;
+        box(AW-12,FIRST_Y,5,thumbH>trackH?trackH:thumbH,2,DIM);
+    }
     for(int k=0;k<rowCount;k++)if(rowY[k]>=0)row(rows[k],rowY[k]);
     if(!rowCount)label(238,140,"没有运行中的进程",DIM,1);
     if(selected>=0 && confirm)confirm_dialog();
@@ -299,18 +317,18 @@ static int svc_at_y(int y){
     return (y-SVC_TOP)/SVC_H;
 }
 static void services(void){
-    box(230,54,593,38,5,0xf5f7fa);
+    box(230,54,AW-251,38,5,0xf5f7fa);
     label(238,64,"名称",DIM,0);
     label(430,64,"宿主",DIM,0);
-    label(590,64,"类型",DIM,0);
-    label(690,64,"状态",DIM,0);
-    label(780,64,"关键",DIM,0);
+    label(AW-254,64,"类型",DIM,0);
+    label(AW-154,64,"状态",DIM,0);
+    label(AW-64,64,"关键",DIM,0);
     int y=SVC_TOP;
     for(unsigned k=0;k<st.svcCount && k<SVC_MAX;k++){
         ServiceInfo *s=&st.svc[k];
         int sel=(int)k==svcSel;
         u32 base=sel?ACTIVE:(k&1?0xfbfcfe:0xf2f5f9);
-        box(230,y,610,SVC_H-2,0,base);
+        box(230,y,AW-234,SVC_H-2,0,base);
         if(sel)box(230,y+4,3,20,1,BLUE);
         const char *nm=s->name[0]?s->name:s->id;
         label(238,y+5,nm,INK,0);
@@ -318,17 +336,52 @@ static void services(void){
         if(s->kind==SVC_PROCESS)
             host=s->slot==SVC_SLOT?"服务主机: 网络服务":s->slot<APP_FIRST?process_name(s->slot):"-";
         label(430,y+5,host,DIM,0);
-        label(590,y+5,s->kind==SVC_DRIVER?"驱动":"服务进程",INK,0);
-        label(690,y+5,s->running?"运行中":"已停止",s->running?INK:DIM,0);
-        if(s->critical)label(780,y+5,"是",INK,0);
+        label(AW-254,y+5,s->kind==SVC_DRIVER?"驱动":"服务进程",INK,0);
+        label(AW-154,y+5,s->running?"运行中":"已停止",s->running?INK:DIM,0);
+        if(s->critical)label(AW-64,y+5,"是",INK,0);
         y+=SVC_H;
     }
     if(!st.svcCount)label(238,120,"没有可显示的服务",DIM,1);
 }
+static CursorZone tmcz[CURSOR_ZONE_MAX];
+static void tmz_add(int *n,int x,int y,int w,int h,unsigned role){
+    if(*n>=CURSOR_ZONE_MAX)return;
+    CursorZone *z=&tmcz[(*n)++];
+    z->x=x;z->y=y;z->w=w;z->h=h;z->role=role;
+}
+static void taskmgr_cursor_sync(void){
+    int n=0;
+    if(confirm){
+        int cx=confirm_cx(),cy=confirm_cy();
+        tmz_add(&n,cx+222,cy+156,108,40,CF_LINK);
+        tmz_add(&n,cx+340,cy+156,88,40,CF_LINK);
+        cursor_map(tmcz,(unsigned)n,0);
+        return;
+    }
+    for(int i=0;i<3;i++)tmz_add(&n,10,8+i*42,191,38,CF_LINK);
+    if(view==1){
+        for(int k=0;k<5;k++)tmz_add(&n,12,149+k*62,189,54,CF_LINK);
+    }else if(view==0){
+        if(selected>=0){
+            Process *p=st.proc+selected;
+            if(p->alive && pausable())tmz_add(&n,AW-292,10,116,36,CF_LINK);
+            tmz_add(&n,AW-160,10,124,36,CF_LINK);
+        }
+        for(int k=0;k<rowCount;k++)
+            if(rowY[k]>=0)tmz_add(&n,214,rowY[k],AW-214,ROW_H,CF_LINK);
+    }else if(view==2){
+        if(svcSel>=0 && svcSel<(int)st.svcCount && st.svc[svcSel].kind==SVC_PROCESS)
+            tmz_add(&n,AW-160,10,124,36,CF_LINK);
+        for(unsigned k=0;k<st.svcCount && k<SVC_MAX;k++)
+            tmz_add(&n,230,SVC_TOP+(int)k*SVC_H,AW-234,SVC_H-2,CF_LINK);
+    }
+    cursor_map(tmcz,(unsigned)n,0);
+}
 void app(void){
-    target(surface,TW,TH);
+    target(surface,AW,AH);
     view=0;
     for(;;){
+        if(client_sync(&AW,&AH))target(surface,AW,AH);
         call(QUERY,(u32)&st);
         call(APPINFO,(u32)&apps);
         if(confirm && (!st.proc[selected].alive || confirm!=st.proc[selected].instance))confirm=0;
@@ -336,15 +389,17 @@ void app(void){
         if(svcSel>=(int)st.svcCount)svcSel=-1;
         unsigned e;
         while((e=call(EVENT,0))){
+            if(e&RESIZED){if(client_sync(&AW,&AH))target(surface,AW,AH);continue;}
             if(!confirm && !view && (e&WHEEL)){scroll+=(e&WHEEL_UP)?-1:1;continue;}
             if(!(e&CLICK))continue;
             int x=e&4095,y=(e>>12)&4095;
             if(confirm){
-                if(hit(x,y,536,306,88,40)){
+                int cx=confirm_cx(),cy=confirm_cy();
+                if(hit(x,y,cx+340,cy+156,88,40)){
                     call(CONTROL,ACTION(selected,STOP)|(confirm<<16));
                     call(QUERY,(u32)&st);
                     confirm=0;
-                }else if(hit(x,y,418,306,108,40) || !hit(x,y,196,150,452,208))confirm=0;
+                }else if(hit(x,y,cx+222,cy+156,108,40) || !hit(x,y,cx,cy,452,208))confirm=0;
                 continue;
             }
             if(x<213){
@@ -353,7 +408,7 @@ void app(void){
                 continue;
             }
             if(y<54){
-                if(view==2 && svcSel>=0 && svcSel<(int)st.svcCount && hit(x,y,684,10,124,36)){
+                if(view==2 && svcSel>=0 && svcSel<(int)st.svcCount && hit(x,y,AW-160,10,124,36)){
                     ServiceInfo *s=&st.svc[svcSel];
                     unsigned slot=s->slot;
                     if(s->kind==SVC_PROCESS && slot<TASK_SLOTS){
@@ -365,9 +420,9 @@ void app(void){
                 }
                 if(selected>=0){
                     Process *p=st.proc+selected;
-                    if(view==0 && p->alive && pausable() && hit(x,y,552,10,116,36))
+                    if(view==0 && p->alive && pausable() && hit(x,y,AW-292,10,116,36))
                         call(CONTROL,ACTION(selected,p->paused?RESUME:PAUSE)|(p->instance<<16));
-                    else if(view==0 && hit(x,y,684,10,124,36)){
+                    else if(view==0 && hit(x,y,AW-160,10,124,36)){
                         if(!p->alive)call(CONTROL,ACTION(selected,START));
                         else confirm=p->instance;
                     }
@@ -387,11 +442,11 @@ void app(void){
             call(QUERY,(u32)&st);
         }
         update();
-        box(0,0,TW,TH,0,WHITE);
+        box(0,0,AW,AH,0,WHITE);
         // Join the sidebar to the title bar around the content pane.
-        box(0,0,213,TH,0,0xeef3fa);
-        box(213,0,1,TH,0,0xdce2e9);
-        box(214,0,TW-214,1,0,0xdce2e9);
+        box(0,0,213,AH,0,0xeef3fa);
+        box(213,0,1,AH,0,0xdce2e9);
+        box(214,0,AW-214,1,0,0xdce2e9);
         for(int y=0;y<15;y++)for(int x=0;x<15;x++){
             u32 edge=mix(0xeef3fa,0xdce2e9,coverage(x,y,15));
             int a=x&&y?coverage(x-1,y-1,14):0;
@@ -409,15 +464,15 @@ void app(void){
         label(236,15,tabs[view],INK,1);
         if(view==0 && selected>=0){
             Process *p=st.proc+selected;
-            if(p->alive && pausable())button(552,10,116,36,p->paused?"恢复进程":"暂停进程",0xeef2f7,INK);
-            if(p->alive)button(684,10,124,36,"结束任务",0xfdeced,0xc0374a);
-            else button(684,10,124,36,"启动进程",BLUE,WHITE);
+            if(p->alive && pausable())button(AW-292,10,116,36,p->paused?"恢复进程":"暂停进程",0xeef2f7,INK);
+            if(p->alive)button(AW-160,10,124,36,"结束任务",0xfdeced,0xc0374a);
+            else button(AW-160,10,124,36,"启动进程",BLUE,WHITE);
         }
         if(view==2 && svcSel>=0 && svcSel<(int)st.svcCount && st.svc[svcSel].kind==SVC_PROCESS){
-            if(st.svc[svcSel].running)button(684,10,124,36,"停止服务",0xfdeced,0xc0374a);
-            else button(684,10,124,36,"启动服务",BLUE,WHITE);
+            if(st.svc[svcSel].running)button(AW-160,10,124,36,"停止服务",0xfdeced,0xc0374a);
+            else button(AW-160,10,124,36,"启动服务",BLUE,WHITE);
         }
         if(view==0)processes();else if(view==1)performance();else services();
-        call(COMMIT,(u32)surface);call(WAIT,0);
+        call(COMMIT,(u32)surface);taskmgr_cursor_sync();call(WAIT,0);
     }
 }

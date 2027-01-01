@@ -315,24 +315,20 @@ static int read_num(const char *s,const char **endp){
     if(endp)*endp=s;
     return v;
 }
-static void copy_bytes(void *d,const void *s,int n){for(int i=0;i<n;i++)((u8*)d)[i]=((const u8*)s)[i];}
 static int store_file_vol(int srcVol,int dir,u32 src,u32 srcOff,int len,const char *name){
     if(len<=0 || len>PKG_FILE_MAX)return -1;
     if(fs_lookup_child(0,(u32)dir,name,0)==0)return -1; // never overwrite
     int slot=fs_create(0,(u32)dir,name,1,0);
     if(slot<0)return -1;
-    static u8 chunk[512];
-    static u8 filebuf[PKG_FILE_MAX];
+    static u8 chunk[4096];
     int written=0;
     while(written<len){
         int take=len-written;
-        if(take>512)take=512;
-        for(int i=0;i<512;i++)chunk[i]=0;
-        if(fs_read_at(srcVol,src,srcOff+ (u32)written,chunk,(u32)take)<0){fs_delete(0,(u32)slot);return -1;}
-        copy_bytes(filebuf+written,chunk,take);
+        if(take>(int)sizeof chunk)take=(int)sizeof chunk;
+        if(fs_read_at(srcVol,src,srcOff+(u32)written,chunk,(u32)take)<0){fs_delete(0,(u32)slot);return -1;}
+        if(fs_write_at(0,(u32)slot,(u32)written,chunk,(u32)take)<0){fs_delete(0,(u32)slot);return -1;}
         written+=take;
     }
-    if(fs_write(0,(u32)slot,filebuf,(u32)len)<0){fs_delete(0,(u32)slot);return -1;}
     return slot;
 }
 

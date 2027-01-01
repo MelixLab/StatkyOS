@@ -198,12 +198,42 @@ static void fd_paint(int W,int H){
     box(W-132,by+10,96,32,6,can?BLUE:0xb8c4d4);
     fd_mid(W-132,by+10,96,32,"打开",WHITE,0);
 }
+static CursorZone fdz[CURSOR_ZONE_MAX];
+static unsigned fdzn;
+static void fd_zadd(int x,int y,int w,int h,unsigned role){
+    if(fdzn>=CURSOR_ZONE_MAX)return;
+    CursorZone *z=&fdz[fdzn++];
+    z->x=x;z->y=y;z->w=w;z->h=h;z->role=role;
+}
+static void fd_cursor_sync(void){
+    fdzn=0;
+    int W=FDW,H=FDH;
+    fd_zadd(21,14,32,32,CF_LINK);
+    fd_zadd(61,14,32,32,CF_UNAVAIL);
+    fd_zadd(101,14,32,32,CF_LINK);
+    fd_zadd(141,14,32,32,CF_LINK);
+    fd_zadd(180,8,W-180-232,36,CF_LOC);
+    fd_zadd(W-224,8,216,36,CF_TEXT);
+    const char *title=fd_mode==PICK_PKG?"选择 .pkg 安装包":"选择文件";
+    fd_zadd(36+label_w(title,1),58,230,26,CF_HELP);
+    for(int i=0;i<2;i++)fd_zadd(W-20-2*112-8+i*(112+8),57,112,24,CF_LINK);
+    int rows=(H-86-72-32)/34;if(rows<1)rows=1;
+    for(int k=0;k<rows && k+fd_top<fd_n;k++)fd_zadd(10,118+k*34,W-20,32,CF_LINK);
+    if(!fd_n)fd_zadd(W/2-160,206,320,24,CF_HELP);
+    int by=H-58;
+    int can=fd_sel>=0 && fd_sel<fd_n && fd_view[fd_sel].type!=FS_DIR;
+    fd_zadd(W-236,by+10,96,32,CF_LINK);
+    fd_zadd(W-132,by+10,96,32,can?CF_LINK:CF_UNAVAIL);
+    fd_zadd(92,by+10,W-92-244,32,CF_TEXT);
+    cursor_map(fdz,fdzn,0);
+}
 // 申请子窗口：浏览界面绘制在调用方自己的窗口上（覆盖层 + 遮罩），
 // 选完恢复原界面。不占额外槽位，也不需另启动进程。
 static int file_dialog(u32 *surf,int mode,int startVol,char *out,int outLen){
     fd_mode=mode?PICK_PKG:PICK_ANY;fd_sel=-1;
     target(surf,FDW,FDH);
     fd_load(startVol?1:0,0);
+    fd_cursor_sync();
     for(;;){
         unsigned e;
         while((e=call(EVENT,0))){
@@ -253,6 +283,7 @@ static int file_dialog(u32 *surf,int mode,int startVol,char *out,int outLen){
         }
         fd_paint(FDW,FDH);
         call(COMMIT,(u32)surf);
+        fd_cursor_sync();
         call(WAIT,0);
     }
 }

@@ -2,12 +2,13 @@
 // Terminal 0.5: console window + built-in shell + line-oriented script
 // interpreter. Other programs can drive it through the kernel mailbox
 // (TERMSUBMIT / TERMREAD) to run command lines and read the output back.
-static u32 surface[TW*TH];
+static u32 surface[WIN_MAX_PIXELS];
 static Stats st;
 static FsReq dreq, rreq, areq;
 
 #define COLS 80
 #define ROWS 20
+static int AW=TW,AH=TH,termCols=COLS;
 #define LINES 400
 #define LINE_H 20
 #define CELL_W 10
@@ -109,7 +110,7 @@ static void out_line(const char *s,int kind){
     int n=slen(s);if(n>MAXB-1)n=MAXB-1;
     push_raw(s,n,kind,0);
 }
-// Print text, wrapping at display column 80 without splitting UTF-8 sequences.
+// Print text, wrapping at the current terminal column width.
 static void out(const char *s,int kind){
     char line[MAXB];int n=0,col=0;
     while(*s){
@@ -119,7 +120,7 @@ static void out(const char *s,int kind){
         }
         if(*s=='\r'){s++;continue;}
         int l,cp=utf_cp(s,&l),w=cp_cells(cp);
-        if(col+w>COLS || n+l>=MAXB-1){
+        if(col+w>termCols || n+l>=MAXB-1){
             line[n]=0;out_line(line,kind);
             n=0;col=0;
         }
@@ -578,7 +579,7 @@ static void help_row(const char *cmd,const char *desc){
     col=dispw(cmd);
     if(col<32){while(col<32 && n<MAXB-2){b[n]=' ';c[n]=0;n++;col++;}}
     else{help_add(b,&n,c,"  ",0);col+=2;}
-    int avail=COLS-32;
+    int avail=termCols-32;
     int lineCol=0;
     const char *s=desc;
     while(*s){
@@ -1008,7 +1009,10 @@ static int mono_index(int cp){
 }
 static void mono_glyph(int x,int y,int cp,u32 color,int clipW){
     int idx=mono_index(cp);
-    if(idx<0)return;
+    if(idx<0){
+        if(cp>=128 && cjk_find((unsigned)cp)>=0)cjk_draw(x+2,y+2,(unsigned)cp,1,color);
+        return;
+    }
     int count=*(const int*)fontmono;
     const u8 *p=fontmono+4+count*2+idx*(1+18*22/2);
     p++; // skip advance
@@ -1097,11 +1101,17 @@ static void submit(void){
 #define TABH 38
 #define PADX 16
 #define PADY 10
+static int hist_rows(void){
+    int top=TABH+PADY;
+    int maxLines=(AH-top-8)/LINE_H;if(maxLines<2)maxLines=2;
+    return maxLines-1;
+}
 static void paint(void){
-    box(0,0,TW,TH,0,0x0c0c0c);
+    box(0,0,AW,AH,0,0x0c0c0c);
     // Tab strip: dark, active tab slightly lighter, 1px bottom rule.
-    box(0,0,TW,TABH,0,0x161616);
+    box(0,0,AW,TABH,0,0x161616);
     int tx=0,tw=236;
+    if(tw>AW-100)tw=AW-100;
     box(tx,0,tw,TABH,0,0x252526);
     box(tx,0,tw,1,0,0x3c3c3c);
     lib_icon(tx+14,11,IL_TERMINAL,18,0xd4d4d4);
@@ -1109,21 +1119,20 @@ static void paint(void){
     int cx=tx+tw-22,cy=TABH/2;
     for(int j=-4;j<=4;j++){dot(cx+j,cy+j,0xb0b0b0);dot(cx+j,cy-j,0xb0b0b0);}
     box(tx+tw-1,0,1,TABH,0,0x101010);
-    box(0,TABH,TW,1,0,0x2b2b2b);
+    box(0,TABH,AW,1,0,0x2b2b2b);
     // Window controls on the right of the strip (dwm maps clicks here to
     // minimise / close): minimise then close.
-    box(TW-86,TABH/2-1,12,2,0,0xd4d4d4);
-    {int qx=TW-23,qy=TABH/2;for(int j=-5;j<=5;j++){dot(qx+j,qy+j,0xd4d4d4);dot(qx+j,qy-j,0xd4d4d4);}}
+    box(AW-86,TABH/2-1,12,2,0,0xd4d4d4);
+    {int qx=AW-23,qy=TABH/2;for(int j=-5;j<=5;j++){dot(qx+j,qy+j,0xd4d4d4);dot(qx+j,qy-j,0xd4d4d4);}}
 
-    // Console: 80 columns x 20 rows of 10x20 cells. Output flows from the top,
-    // prompt follows the last output line.
+    // Console: fills the current client width; rows follow the window height.
     int top=TABH+PADY;
-    int maxLines=(TH-top-8)/LINE_H;if(maxLines<2)maxLines=2;
+    int maxLines=(AH-top-8)/LINE_H;if(maxLines<2)maxLines=2;
     int histVis=maxLines-1;
     int last=scrN-1-scrScroll;if(last>=scrN)last=scrN-1;
     int first=last-histVis+1;if(first<0)first=0;
     int y=top;
-    for(int i=first;i<=last && y+LINE_H<=TH-6;i++){
+    for(int i=first;i<=last && y+LINE_H<=AH-6;i++){
         draw_line(PADX,y,scr[i],scrCol[i],scrKind[i]);
         y+=LINE_H;
     }
@@ -1131,12 +1140,13 @@ static void paint(void){
     ex=mono_text(ex,y,input,0xf2f2f2);
     if((st.uptime/25)%2==0)box(ex,y+2,8,18,0,0xf2f2f2);
     if(scrN>histVis){
-        int trackH=TH-top-6;
+        int trackH=AH-top-6;
         int thumbH=trackH*(histVis+1)/(scrN+1);if(thumbH<24)thumbH=24;
+        if(thumbH>trackH)thumbH=trackH;
         int maxScroll=scrN-histVis;if(maxScroll<1)maxScroll=1;
         int ty=top+(trackH-thumbH)*(maxScroll-scrScroll)/maxScroll;
-        box(TW-10,top,5,trackH,2,0x1f1f1f);
-        box(TW-10,ty,5,thumbH,2,0x5a6572);
+        box(AW-10,top,5,trackH,2,0x1f1f1f);
+        box(AW-10,ty,5,thumbH,2,0x5a6572);
     }
 }
 
@@ -1159,8 +1169,18 @@ static void api_serve(void){
     call(TERMDONE,0);
 }
 
+static void term_cursor_sync(void){
+    CursorZone z[1];
+    z[0].x=0;z[0].y=TABH;z[0].w=AW;z[0].h=AH-TABH;z[0].role=CF_TEXT;
+    cursor_map(z,1,0);
+}
+static void term_layout(void){
+    target(surface,AW,AH);
+    termCols=(AW-2*PADX-8)/CELL_W;
+    if(termCols<8)termCols=8;
+}
 void app(void){
-    target(surface,TW,TH);
+    term_layout();
     static WinStyle style={STYLE_FUSED,0x202020,0};
     call(STYLE,(u32)&style);
     cvol=0;cinode=0;cwd[0]='/';cwd[1]=0;inputN=0;scrN=0;scrScroll=0;
@@ -1170,11 +1190,14 @@ void app(void){
     out_line("",0);
     prompt_line();
     for(;;){
+        if(client_sync(&AW,&AH))term_layout();
         call(QUERY,(u32)&st);
         unsigned e;
         while((e=call(EVENT,0))){
+            if(e&RESIZED){if(client_sync(&AW,&AH))term_layout();continue;}
             if(e&WHEEL){
-                if(e&WHEEL_UP){if(scrScroll<scrN-ROWS)scrScroll++;}
+                int hr=hist_rows();
+                if(e&WHEEL_UP){if(scrScroll<scrN-hr)scrScroll++;}
                 else{if(scrScroll>0)scrScroll--;}
                 continue;
             }
@@ -1184,9 +1207,9 @@ void app(void){
             if(c==10 || c==13){submit();continue;}
             if(c==8 || c==127){if(inputN>0){do{inputN--;}while(inputN>0 && (((u8)input[inputN]&0xC0)==0x80));}input[inputN]=0;continue;}
             if(c==27)continue;
-            if(c>=32 && c<127 && inputN<MAXB-2){
+            if(c>=32 && c<=255 && inputN<MAXB-2){
                 char pb[180];int pn=0;prompt_text(pb,&pn);
-                if(dispw(pb)+dispw(input)+1<=COLS){input[inputN++]=(char)c;input[inputN]=0;}
+                if(dispw(pb)+dispw(input)+1<=termCols){input[inputN++]=(char)c;input[inputN]=0;}
             }
         }
         ConsoleChunk chunk;
@@ -1194,6 +1217,7 @@ void app(void){
         api_serve();
         paint();
         call(COMMIT,(u32)surface);
+        term_cursor_sync();
         call(WAIT,0);
     }
 }

@@ -7,9 +7,10 @@ typedef long long s64;
 enum { WIDTH=1152, HEIGHT=720, BASE=0x4000000, SIZE=0x400000,
        CANVAS=BASE+SIZE, BACK=CANVAS+SIZE, TM=BACK+SIZE, PAD=TM+SIZE,
        TW=844, TH=464, ATLAS=PAD+SIZE, FW=842,FH=462, NW=524, NH=362,
-       SW=720, SH=464, SETBUF=TM+0x200000, CW=680, CH=464, TOOLSBUF=PAD+0x100000,
-                       VW=700, VH=440, VIEWBUF=ATLAS+0x180000,
-       SHOT1=0x6000000, SHOT2=0x6400000, UNDERLAY=0x7400000, TERMBUF=0x5800000 };
+       SW=720, SH=464, SETBUF=TM+0x200000, CW=680, CH=464, TOOLSBUF=PAD+0x200000,
+                       VW=700, VH=440, VIEWBUF=ATLAS+0x200000,
+       SHOT1=0x6000000, SHOT2=0x6400000, UNDERLAY=0x7400000, TERMBUF=0x5800000,
+       FRAMEBUF=0x9c00000 };
 enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIST,STORE,LAUNCH,REQUEST,RECOVER,SETMODE,CLOCK,POWEROP,
        FSSTAT,FSTABLE,FSREAD,FSWRITE,FSMKDIR,FSDELETE,FSRENAME,STYLE,DECIDE,
        REGISTER,REGQUERY,OPENFILE,GETOPEN,REGSET,WINMOVE,WHEELDELTA,LOADERACK,
@@ -20,7 +21,21 @@ enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIS
                    NETINFO,NETTX,NETRX,NETREQ,NETPOLL,NETREPLY,NETSETTIME,PRIVSET,PRIVQUERY,
                    AUTH,WHOAMI,USERS,USERADD,USERDEL,PASSWD,
                    FSATTR,FSCHMOD,FSTAKEOVER,
-                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST,WIN32CALL };
+                   PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST,CURSORMAP,CURSORQUERY,
+                   WINSIZE_SET,WINSIZE_GET,SURFSIZE_GET,WIN32CALL };
+// Pointer roles follow the Windows 17-slot cursor scheme.
+enum { CF_ARROW=0, CF_HELP, CF_WORKING, CF_BUSY, CF_TEXT, CF_UNAVAIL,
+       CF_VERT, CF_HORZ, CF_DGN1, CF_DGN2, CF_MOVE, CF_LINK, CF_CROSS,
+       CF_HAND, CF_ALT, CF_LOC, CF_PERSON, CF_ROLES };
+// Per-window cursor hit map. An application publishes its own client-space
+// zones; the compositor turns screen coordinates into client coordinates and
+// asks the kernel which role should be drawn. `override` is 0 for none or
+// role+1 for a global busy/working state that wins over every zone.  Later
+// zones take priority over earlier ones.
+#define CURSOR_ZONE_MAX 64
+typedef struct { int x,y,w,h; unsigned role; } CursorZone;
+typedef struct { unsigned count,override; CursorZone zone[CURSOR_ZONE_MAX]; } CursorMap;
+typedef struct { unsigned slot,x,y; int role; } CursorQuery;
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
 // 内核邮箱请求一次会话：
@@ -90,8 +105,16 @@ typedef struct {
 #define SVC_SLOT APP_FIRST
 // StatkyOS WebDeck browser host: reserved slot next to the network service.
 #define BROWSER_SLOT (SVC_SLOT+1)
-enum { NET_OP_TIME=1, NET_OP_PING=2, NET_OP_DNS=3 };
-typedef struct { unsigned op,ip,result,value; char text[28]; } NetReq;
+enum { NET_OP_TIME=1, NET_OP_PING=2, NET_OP_SEND=3, NET_OP_RECV=4, NET_OP_DNS=5, NET_OP_HTTP=6 };
+// Network request / reply. For NET_OP_HTTP, text = host, path = request path,
+// port = TCP port (0 means 80); the kernel stages the response body via the
+// buf/len/cap fields, while value carries the HTTP status code.
+typedef struct {
+    unsigned op,ip,result,value;
+    unsigned port,len,cap,buf;
+    char text[128];
+    char path[160];
+} NetReq;
 typedef struct { unsigned present,link,speed,timeOk,localTime,ip,gw; u8 mac[6]; } NetInfo;
 #define APP_MAX_H 480
 typedef struct { unsigned w,h,icon; char title[40]; } WindowSpec;
@@ -180,11 +203,16 @@ typedef struct {
 } WmState;
 enum { PAUSE=1,RESUME,STOP,START };
 #define ACTION(pid,op) (((pid)<<8)|(op))
+// Every resizable window keeps its client surface inside the existing 2 MiB
+// per-slot buffer window (524288 pixels), so both the compositor and the
+// kernel copy path stay inside the shared-memory layout.
+#define WIN_MAX_PIXELS 524288u
 // POST event flags. One WHEEL event is one notch; WHEEL_UP selects the direction.
 // XSLOT marks the extended slot encoding used for slots 8..15: bits 28..30
 // hold (slot-8) and bit 31 still means CLICK. Without it a click to slot 11
 // (0xB|CLICK = 0xF) would collide with the plain 4-bit slot nibble.
-enum { CLICK=0x80000000u, RIGHT=0x02000000u, WHEEL=0x08000000u, WHEEL_UP=0x04000000u, XSLOT=0x01000000u };
+// RESIZED asks the application to re-layout its surface for a new client size.
+enum { CLICK=0x80000000u, RIGHT=0x02000000u, WHEEL=0x08000000u, WHEEL_UP=0x04000000u, XSLOT=0x01000000u, RESIZED=0x20000000u };
 // File association registry entry: extension -> application pid.
 typedef struct { char ext[8]; unsigned app,mask,chosen; int result; } RegReq;
 // Pending "open with" request handed to the chosen application.
@@ -276,6 +304,7 @@ typedef struct {
     // bit0 = SVGA_CAP_3D, bit1 = guest-backed objects, bit2 = GPU 3D screen-target
     // presentation active (otherwise the desktop falls back to 2D FIFO compositing).
     unsigned gpu3dCap;
+    unsigned gpuMaxW,gpuMaxH; // mode ceiling: Settings disables unsupported cards
     // Self-drawn title strip: x offset from which the strip drags the window.
     // Zero keeps the compositor's legacy behaviour.
     unsigned styleDrag[TASK_SLOTS];
@@ -311,7 +340,7 @@ enum { FS_DIR=2, FS_FILE=1 };
 // name/type/size/path fields plus owner/mode/flags and the resolved owner
 // account name and role. FSCHMOD passes the new mode in `mode`.
 typedef struct {
-    u32 vol,inode,parent,size,count;
+    u32 vol,inode,parent,offset,size,count;
     int result;
     u8 type;u8 pad[3];
     char name[28];
@@ -354,20 +383,36 @@ static inline int create_window(const char *title,unsigned w,unsigned h,unsigned
     }
     return (int)call(CREATEWINDOW,(u32)&spec);
 }
+// Client-area size. The compositor publishes every resize to the kernel, and
+// applications poll their own slot to redraw at the new logical size.
+static inline int winsize_set(unsigned slot,unsigned w,unsigned h){
+    return (int)call(WINSIZE_SET,(slot<<24)|((h&4095)<<12)|(w&4095));
+}
+static inline unsigned winsize_get(void){return call(WINSIZE_GET,0);}
+static inline unsigned surfsize_get(unsigned slot){return call(SURFSIZE_GET,slot);}
 // User-mode network service call: submit a request through the NetSvc process
 // mailbox and wait for its answer. Returns the NetReq.result (negative if the
 // request was rejected by the kernel, e.g. missing privilege/permission).
 static inline int net_call(NetReq *out,unsigned op,unsigned ip){
-    NetReq r; r.op=op;r.ip=ip;r.result=0;r.value=0;r.text[0]=0;
+    NetReq r; r.op=op;r.ip=ip;r.result=0;r.value=0;r.port=0;r.len=0;r.cap=0;r.buf=0;r.text[0]=0;r.path[0]=0;
     if(call(NETREQ,(u32)&r)!=0)return -1;
-    for(int i=0;i<600;i++){
-        NetReq res; res.op=0;res.ip=0;res.result=-1;res.value=0;res.text[0]=0;
+    for(int i=0;i<2400;i++){
+        NetReq res; res.op=0;res.ip=0;res.result=-1;res.value=0;res.port=0;res.len=0;res.cap=0;res.buf=0;res.text[0]=0;res.path[0]=0;
         int s=(int)call(NETPOLL,(u32)&res);
         if(s==1){if(out)*out=res;return res.result;}
         if(s<0)return -1;
         call(WAIT,0);
     }
     return -1;
+}
+// Publish this window's cursor zones (client coordinates). override is 0 or
+// CF_* + 1. Returns 0 when accepted.
+static inline int cursor_map(const CursorZone *z,unsigned n,unsigned override){
+    CursorMap m;
+    if(n>CURSOR_ZONE_MAX)n=CURSOR_ZONE_MAX;
+    m.count=n;m.override=override;
+    for(unsigned i=0;i<n;i++)m.zone[i]=z[i];
+    return (int)call(CURSORMAP,(u32)&m);
 }
 static inline unsigned priv_query(void){return call(PRIVQUERY,0);}
 static inline int priv_set(unsigned pid,unsigned level){return (int)call(PRIVSET,(level<<16)|pid);}
