@@ -97,7 +97,7 @@ function New-StatkyModule($name,$src,$base,$entry) {
         "--defsym=image_limit=$limit")
     if($entry -eq 'app'){
         # System font pack mapped by the kernel at FONTMAP (see kernel/core.c).
-        $linkArgs+=@('--defsym=font=0xA001000','--defsym=fontcjk=0xA110000','--defsym=fontmono=0xA200000')
+        $linkArgs+=@('--defsym=font=0xA001000','--defsym=fontcjk=0xA200000','--defsym=fontmono=0xA300000')
     }
     if($name -eq 'Browser.stx'){
         $linkArgs+='--gc-sections'
@@ -120,14 +120,17 @@ Invoke-Compiler clang @('--target=x86_64-none-elf','-c','user/iconlib.S','-o','b
 $lat=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $cjk=[IO.File]::ReadAllBytes("$PWD\build\fontcjk.bin")
 $mono=[IO.File]::ReadAllBytes("$PWD\build\fontmono.bin")
-$pack=[byte[]]::new(0x200000+$mono.Length)
-$packHdr=@([uint32]0x464B5453,[uint32]1,[uint32]$pack.Length,[uint32]0x1000,[uint32]$lat.Length,[uint32]0x110000,[uint32]$cjk.Length,[uint32]0x200000,[uint32]$mono.Length)
+if($lat.Length -gt 0x1FF000){throw 'font.bin exceeds the 2 MiB proportional UI atlas window'}
+if($cjk.Length -gt 0x100000){throw 'fontcjk.bin exceeds the 1 MiB CJK fallback atlas window'}
+if($mono.Length -gt 0x100000){throw 'fontmono.bin exceeds the 1 MiB monospace atlas window'}
+$pack=[byte[]]::new(0x300000+$mono.Length)
+$packHdr=@([uint32]0x464B5453,[uint32]1,[uint32]$pack.Length,[uint32]0x1000,[uint32]$lat.Length,[uint32]0x200000,[uint32]$cjk.Length,[uint32]0x300000,[uint32]$mono.Length)
 for($i=0;$i -lt $packHdr.Length;$i++){[Array]::Copy([BitConverter]::GetBytes($packHdr[$i]),0,$pack,$i*4,4)}
 $packName=[Text.Encoding]::ASCII.GetBytes('Statky UI (zh-CN)')
 [Array]::Copy($packName,0,$pack,36,$packName.Length)
 [Array]::Copy($lat,0,$pack,0x1000,$lat.Length)
-[Array]::Copy($cjk,0,$pack,0x110000,$cjk.Length)
-[Array]::Copy($mono,0,$pack,0x200000,$mono.Length)
+[Array]::Copy($cjk,0,$pack,0x200000,$cjk.Length)
+[Array]::Copy($mono,0,$pack,0x300000,$mono.Length)
 [IO.File]::WriteAllBytes("$PWD\build\font_zh-CN.fnt",$pack)
 & node tools/build-winpe.js
 if ($LASTEXITCODE) {throw "Win32 test image build failed"}

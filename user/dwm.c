@@ -359,7 +359,7 @@ typedef struct { unsigned short cp[4]; unsigned char n,consume; } ImeCand;
 static ImeCand imeCand[IME_MAX];
 static int imeCandN;
 static void ime_rect(int *x,int *y,int *w,int *h){
-    *w=38;*h=28;*x=status_x()-8-*w;*y=status_y()+14;
+    *w=34;*h=28;*x=status_x()+88;*y=status_y()+14;
 }
 static void ime_reset(void){imeLen=0;imeCandN=0;imePage=0;imeBuf[0]=0;}
 static const unsigned char *ime_entry(const char *s,int len){
@@ -570,17 +570,13 @@ static int ime_key(unsigned key){
     return 0;
 }
 static void draw_ime_overlay(void){
-    int cx,cy,cw,ch;ime_rect(&cx,&cy,&cw,&ch);
-    box(cx-1,cy-1,cw+2,ch+2,15,imeHot?0x8FB8E8:0xD7DEE8);
-    box(cx,cy,cw,ch,14,imeOn?BLUE:0xF3F6FA);
-    const char *mode=imeOn?"中":"英";
-    label(cx+(cw-label_w(mode,0))/2,cy+6,mode,imeOn?WHITE:INK,0);
     if(!imeOn || imeLen<=0)return;
-    int bw=620,by=sh-54-80,bx=(sw-bw)/2;
-    if(bx<8)bx=8;
-    box(bx+2,by+4,bw,64,14,0xDDE5F0);
-    box(bx-1,by-1,bw+2,66,15,0xCFDAEA);
-    box(bx,by,bw,64,14,0xFFFFFF);
+    int bw=620,bh=64;
+    int bx=clamp(status_x()+STATUS_W-bw,6,sw-bw-6),by=status_y()-bh-10;
+    if(by<8)by=8;
+    box(bx+2,by+4,bw,bh,14,0xDDE5F0);
+    box(bx-1,by-1,bw+2,bh+2,15,0xCFDAEA);
+    box(bx,by,bw,bh,14,0xFFFFFF);
     label(bx+14,by+7,imeBuf,BLUE,1);
     int pw=label_w(imeBuf,1);
     if(pw>0)box(bx+14,by+25,pw,2,0,BLUE);
@@ -840,8 +836,8 @@ static void render_status(void){
     sliverHot=hit(mx,my,desktop_hit_x(),sy+4,34,STATUS_H-8);
     if(sliverHot)box(desktop_btn_x()+3,sy+STATUS_H-8,18,2,1,BLUE);
     int ix,iy,iw,ih;ime_rect(&ix,&iy,&iw,&ih);
-    imeHot=hit(mx,my,ix,iy,iw,ih);
-    if(imeHot)box(ix+9,iy+ih-2,20,2,1,BLUE);
+    imeHot=hit(mx,my,ix-2,iy-2,iw+4,ih+4);
+    if(imeHot)box(ix+7,sy+STATUS_H-8,20,2,1,BLUE);
 }
 // Floating frosted status capsule, composed above windows like the dock.
 static void render_status_panel(void){
@@ -851,6 +847,11 @@ static void render_status_panel(void){
     if(st.netPresent)id=st.netLink?20:18;
     int ix=status_net_rect_x();icon(ix+9,sy+(STATUS_H-20)/2,id,20);
     volume_glyph(volume_glyph_x(),sy+(STATUS_H-20)/2,muted,volmenu||volHot?BLUE:0x24344d);
+    int mx0,my0,mw0,mh0;ime_rect(&mx0,&my0,&mw0,&mh0);
+    const char *mode=imeOn?"中":"英";
+    if(imeOn)box(mx0,my0,mw0,mh0,9,BLUE);
+    else if(imeHot)box(mx0,my0,mw0,mh0,9,0xe4eefb);
+    label(mx0+(mw0-label_w(mode,0))/2,my0+6,mode,imeOn?WHITE:(imeHot?BLUE:0x24344d),0);
     char tb[16],yr[8];clock_text(tb,0);year_text(yr);
     int rx=status_year_right();
     int tw=label_w(tb,1);

@@ -222,7 +222,7 @@ static int label(int x,int y,const char *s,u32 color,int size){
     int w,h;const u8 *start=glyph_start(size,&w,&h);
     while(*s){
         int gi=glyph(&s);
-        if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){
+        if(last_glyph_cp>=128 && gi==0 && cjk_find((unsigned)last_glyph_cp)>=0){
             cjk_draw(x,y,(unsigned)last_glyph_cp,size,color);x+=cjk_adv(size);continue;
         }
         const u8 *p=start+gi*(1+w*h/2);
@@ -247,7 +247,7 @@ static int label_w(const char *s,int size){
     const u8 *start=font+4+count*2;
     for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
     int x=0;
-    while(*s){int gi=glyph(&s);if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){x+=cjk_adv(size);continue;}const u8 *p=start+gi*(1+w*h/2);x+=*p;}
+    while(*s){int gi=glyph(&s);if(last_glyph_cp>=128 && gi==0 && cjk_find((unsigned)last_glyph_cp)>=0){x+=cjk_adv(size);continue;}const u8 *p=start+gi*(1+w*h/2);x+=*p;}
     return x;
 }
 static int number(int x,int y,u32 v,const char *unit,u32 color,int size){

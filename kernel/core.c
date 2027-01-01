@@ -173,7 +173,8 @@ static unsigned slab_base(unsigned i){return 0x4000000u+i*SIZE;}
 // System font store: the kernel loads a packed font family from /System/Fonts
 // into a shared 4 MiB physical window and maps it read-only at FONTMAP for
 // every ring-3 task. Layout fixed by the pack header:
-//   +0x001000 Latin atlas  +0x110000 CJK atlas  +0x200000 mono atlas
+//   +0x001000 proportional UI atlas (Latin + UI CJK, up to 2 MiB)
+//   +0x200000 CJK IME/fallback bitmap atlas  +0x300000 mono atlas
 #define FONTMAP 0x0a000000u
 #define FONT_PHYS 0x0f000000u
 #define FONT_BYTES 0x400000u
@@ -192,7 +193,7 @@ static int font_try(const char *name){
     FontPack *h=(FontPack*)FONT_PHYS;
     if(h->magic!=0x464B5453u || h->version!=1u)return 0;
     if(h->total<64 || h->total>sz || h->total>FONT_BYTES)return 0;
-    if(h->latinOff!=0x1000u || h->cjkOff!=0x110000u || h->monoOff!=0x200000u)return 0;
+    if(h->latinOff!=0x1000u || h->cjkOff!=0x200000u || h->monoOff!=0x300000u)return 0;
     if(!h->latinSize || h->latinOff+h->latinSize>h->cjkOff)return 0;
     if(!h->cjkSize || h->cjkOff+h->cjkSize>h->monoOff)return 0;
     if(!h->monoSize || h->monoOff+h->monoSize>h->total)return 0;
