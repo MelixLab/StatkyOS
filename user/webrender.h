@@ -8,10 +8,10 @@
 #include <libwapcaplet/libwapcaplet.h>
 
 #ifndef NS_ARENA_SIZE
-#define NS_ARENA_SIZE (320u * 1024u)
+#define NS_ARENA_SIZE (432u * 1024u)
 #endif
 #ifndef NS_MAX_NODES
-#define NS_MAX_NODES 2400
+#define NS_MAX_NODES 4000
 #endif
 #ifndef NS_CSS_INLINE
 #define NS_CSS_INLINE 87040u
@@ -52,6 +52,7 @@ typedef struct { char *code; size_t len,cap; } NsScript;
 static NsScript ns_scripts[NS_MAX_SCRIPTS];
 static int ns_script_n,ns_cur_script;
 static char ns_css_warn[96];
+static int ns_skip_scripts;
 static void wd_set_css_warning(const char *s){ if(!s)s=""; int i=0;for(;s[i]&&i<95;i++)ns_css_warn[i]=s[i];ns_css_warn[i]=0; }
 
 static unsigned char ns_arena[NS_ARENA_SIZE] __attribute__((aligned(16)));
@@ -641,9 +642,9 @@ static int ns_font_size(const css_computed_style *st){
     return px;
 }
 static int ns_font_size_idx(int px){
-    if(px<=13)return 0;
-    if(px<=18)return 1;
-    if(px<=25)return 2;
+    if(px<=14)return 0;
+    if(px<=17)return 1;
+    if(px<=22)return 2;
     return 3;
 }
 
@@ -1051,7 +1052,7 @@ static const char *ns_ua_css=
 "pre{white-space:pre;font-size:14px;margin:8px 0;}"
 "code{font-size:14px;}"
 "small{font-size:13px;}"
-"a{color:#1a0dab;text-decoration:underline;}"
+"a{color:#1a0dab;text-decoration:none;}"
 "b,strong{font-weight:bold;}"
 "i,em{font-style:italic;}"
 "u{text-decoration:underline;}"

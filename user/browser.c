@@ -45,7 +45,7 @@ static int ruleN=0;
 static Stats st;
 static FsReq fr;
 // Remote page loading state (one NetSvc mailbox request in flight at a time).
-static char net_html[262144];
+static char net_html[160*1024];
 static int net_loading=0,net_tab=0,net_error=0;
 static unsigned net_animAt=0;
 static char net_url[180],net_host[128];
@@ -715,9 +715,64 @@ static void parse_css_links(void){
         p=e;if(!*p)break;
     }
 }
+// Literal-color fallback sheet for Bing's mobile results page. The served CSS
+// derives nearly every colour from custom properties (var(--...)), which
+// libcss does not support, leaving links black and the page unstyled.
+static const char bing_mobile_css[] =
+    "html,body{background-color:#F3F4F6;color:#222222;margin:0;padding:0;}"
+    "body{font-size:14px;line-height:20px;}"
+    "#b_header{background-color:#FFFFFF;border:0;padding:0;}"
+    "#b_header #tallhead{display:block;text-align:center;height:34px;line-height:28px;padding:8px 0 2px 0;overflow:hidden;}"
+    "#est_switch{display:none;}"
+    "#mHamburger,#HBMenu{display:none;}"
+    "#b_header #tallhead .b_logoArea{display:inline-block;position:static;margin:0;padding:0;width:120px;height:28px;top:0;}"
+    "#b_header #tallhead .b_logoArea a{display:inline-block;line-height:28px;}"
+    "#b_header #tallhead .b_logo{display:inline-block;width:120px;height:28px;}"
+    "#sw_clx{display:none;}"
+    "#sbiarea{display:none;}"
+    "#b_search_tools,#b_tween{display:none;}"
+    "#sb_form{background-color:#FFFFFF;padding:6px 14px 10px 14px;height:auto;margin:0;}"
+    "#b_header .b_searchboxForm{display:block;position:static;background-color:#FFFFFF;border:0;padding:0;margin:0;height:42px;}"
+    ".b_searchboxSubmitWrapper{display:none;}"
+    "#b_header .b_searchbox{display:block;width:100%;height:42px;min-width:0;padding:0 16px;margin:0;border:0;background-color:transparent;color:#222222;font-size:16px;line-height:24px;box-sizing:border-box;}"
+    "#ScopeRow{display:block;background-color:#FFFFFF;border:0;padding:0 14px;height:auto;}"
+    ".b_scopebar{display:block;margin:0;padding:0;line-height:20px;overflow:visible;}"
+    ".b_scopebar ul{display:block;margin:0;padding:0 0 9px 0;height:auto;overflow:visible;white-space:normal;}"
+    ".b_scopebar li{display:inline-block;margin:0 14px 0 0;padding:0;position:static;font-size:14px;line-height:20px;color:#4B5563;}"
+    ".b_scopebar li.b_active{color:#111827;font-weight:bold;}"
+    ".b_scopebar a{color:#4B5563;text-decoration:none;padding:0;}"
+    "#b_content{background-color:#F3F4F6;padding-bottom:24px;}"
+    "#b_results{background-color:#F3F4F6;padding:12px 12px 0 12px;}"
+    "#b_results>.b_algo,#b_results>.b_ans{display:block;background-color:#FFFFFF;border:1px solid #E2E5E9;padding:14px 16px;margin:0 0 10px;}"
+    "#b_results .b_tpcn{display:block;margin:0 0 4px 0;padding:0;border:0;}"
+    "#b_results .b_tpcn .tpic{display:none;}"
+    "#b_results .b_tpcn .tptxt{display:block;width:auto;}"
+    "#b_results .b_tpcn .tptt{display:block;font-size:14px;line-height:20px;height:auto;color:#111111;font-weight:bold;margin:0 0 2px 0;}"
+    "#b_results .b_tpcn .b_attribution{display:block;font-size:12px;line-height:16px;height:auto;color:#006621;padding:0;margin:0;border:0;width:auto;}"
+    "#b_results .b_algoheader{display:block;margin:0;padding:0;}"
+    "#b_results .b_algoheader a{display:block;color:#1A0DAB;text-decoration:none;padding:0;margin:0;}"
+    "#b_results .b_algoheader h2{font-size:18px;line-height:24px;color:#1A0DAB;font-weight:bold;margin:0 0 6px 0;padding:0;}"
+    "#b_results strong{font-weight:bold;}"
+    "#b_results .b_caption{display:block;margin:0;padding:0;}"
+    "#b_results .b_caption p{font-size:14px;line-height:21px;color:#4D5156;margin:0;padding:0;}"
+    "#b_results a{color:#1A0DAB;text-decoration:none;}";
 static void rerender_with_css(Tab *t){
     wd_reset(&t->page,"");
-    wd_render_html_css(&t->page,net_html,css_text,css_text_len);
+    // Bing's inline scripts build heavy client-side cards (dictionary answers,
+    // suggestion lists) that exceed the embedded JS heap; its server HTML is
+    // already complete, so render Bing pages without executing scripts.
+    ns_skip_scripts=ci_has(net_host,"bing")?1:0;
+    if(ci_has(net_host,"bing") && css_text && css_text_len){
+        unsigned bl=(unsigned)(sizeof(bing_mobile_css)-1);
+        char *tmp=(char*)malloc(css_text_len+bl+1);
+        if(tmp){
+            memcpy(tmp,css_text,css_text_len);
+            memcpy(tmp+css_text_len,bing_mobile_css,bl);
+            tmp[css_text_len+bl]=0;
+            wd_render_html_css(&t->page,net_html,tmp,css_text_len+bl);
+            free(tmp);
+        }else wd_render_html_css(&t->page,net_html,css_text,css_text_len);
+    }else wd_render_html_css(&t->page,net_html,css_text,css_text_len);
     if(!t->page.title[0])scpy(t->page.title,64,net_host[0]?net_host:"网页");
     t->animAt=st.uptime;
 }

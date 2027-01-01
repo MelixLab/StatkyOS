@@ -107,6 +107,7 @@ static void wd_emit(WdPage *p,int x0,int y,const char *s,int n,u32 color,int siz
     WdItem *it=wd_new(p);if(!it)return;
     it->kind=href?WD_LINK:(underline?WD_UTEXT:WD_TEXT);
     it->size=(u8)size;it->color=color;it->text=(u16)off;it->href=(u16)hoff;
+    it->pad=(u8)(underline?1:0);
     it->x=(short)x0;it->y=(short)y;it->h=18;
     it->w=(short)wd_measure(p->pool+off,size);
     if(hasLine)*hasLine=1;
@@ -271,7 +272,7 @@ static void wd_draw(WdPage *p,int viewY,int viewH,int scroll){
             const char *t=p->pool+it->text;
             if(!*t)continue;
             label(x,y,t,it->color,it->size);
-            if(it->kind==WD_LINK || it->kind==WD_UTEXT){
+            if(it->kind==WD_UTEXT || (it->kind==WD_LINK && it->pad)){
                 int uy=y+(it->size==0?17:it->size==1?20:it->size==2?26:34);
                 box(x,uy,it->w,1,0,it->color);
             }

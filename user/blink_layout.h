@@ -5,9 +5,9 @@
 #ifndef BLINK_LAYOUT_H
 #define BLINK_LAYOUT_H
 
-#define BL_MAX_BOXES 1400
-#define BL_MAX_RUNS 1600
-#define BL_MAX_ABS 96
+#define BL_MAX_BOXES 2600
+#define BL_MAX_RUNS 2600
+#define BL_MAX_ABS 128
 #define BL_MAX_FLOATS 12
 #define BL_MAX_FLEX 40
 #define BL_MAX_TABLE_ROWS 24
@@ -78,6 +78,15 @@ static int bl_len(const BLen *l,int base){
 }
 static int bl_len_eq(const BLen *a,const BLen *b){return a->u==b->u&&a->v==b->v;}
 static int bl_str_eq(const char *a,const char *b){if(!a||!b)return 0;while(*a&&*a==*b){a++;b++;}return *a==*b;}
+static int bl_has_class(const NNode *n,const char *c){
+    if(!n||n->type!=NS_ELEM||!n->classes)return 0;
+    size_t l=0;while(c[l])l++;
+    for(u16 i=0;i<n->nclass;i++){
+        lwc_string *s=n->classes[i];
+        if(lwc_string_length(s)==l && memcmp(lwc_string_data(s),c,l)==0)return 1;
+    }
+    return 0;
+}
 static int bl_tag(const NNode *n,const char *t){return ns_tag_is(n,t);}
 static int bl_replaced_tag(const NNode *n){
     return bl_tag(n,"img")||bl_tag(n,"input")||bl_tag(n,"textarea")||bl_tag(n,"select")||
@@ -1021,12 +1030,34 @@ static void bl_paint(WdPage *p,BNode *b,int depth,const char **lastHref,int *las
     if(vis && b->w>0 && b->h>0){
         if(isRepl){
             int isField=bl_tag(b->dom,"input")||bl_tag(b->dom,"textarea");
+            if(bl_tag(b->dom,"svg") && bl_has_class(b->dom,"b_logo")){
+                // Bing wordmark: four-colour square mark + "Bing".
+                int tw=wd_measure("Bing",2);
+                int totw=24+6+tw;
+                int sx=b->x+(b->w-totw)/2;if(sx<b->x+2)sx=b->x+2;
+                int sy=b->y+(b->h-24)/2;if(sy<b->y)sy=b->y;
+                wd_add_rect(p,sx,sy+1,10,10,0,0xF26522);
+                wd_add_rect(p,sx+12,sy+1,10,10,0,0x8DC63F);
+                wd_add_rect(p,sx,sy+13,10,10,0,0x00AEEF);
+                wd_add_rect(p,sx+12,sy+13,10,10,0,0xFFC20E);
+                wd_add_text(p,sx+28,sy,"Bing",0x5F6368,2);
+            }else{
             u32 bg=s->bg!=0xffffffffu?s->bg:(isField?0xFFFFFF:0xE9EDF2);
-            wd_add_rect(p,b->x,b->y,b->w,b->h,0,bg);
-            wd_add_rect(p,b->x,b->y,b->w,1,0,0xC7CDD6);
-            wd_add_rect(p,b->x,b->y+b->h-1,b->w,1,0,0xC7CDD6);
-            wd_add_rect(p,b->x,b->y,1,b->h,0,0xC7CDD6);
-            wd_add_rect(p,b->x+b->w-1,b->y,1,b->h,0,0xC7CDD6);
+            int hasB=s->bt>0||s->br>0||s->bb>0||s->bl>0;
+            u32 bc=s->borderColor;
+            if(!hasB)bc=0xC7CDD6;
+            if(bl_has_class(b->dom,"b_searchbox")){
+                // Rounded pill input drawn as its own outline so it stays
+                // intact regardless of the parent form's background.
+                wd_add_rect(p,b->x,b->y,b->w,b->h,20,0xD5DAE0);
+                wd_add_rect(p,b->x+1,b->y+1,b->w-2,b->h-2,19,0xFFFFFF);
+            }else{
+                wd_add_rect(p,b->x,b->y,b->w,b->h,0,bg);
+                if(s->bt>0||!hasB)wd_add_rect(p,b->x,b->y,b->w,(s->bt>0?s->bt:1),0,bc);
+                if(s->bb>0||!hasB)wd_add_rect(p,b->x,b->y+b->h-(s->bb>0?s->bb:1),b->w,(s->bb>0?s->bb:1),0,bc);
+                if(s->bl>0||!hasB)wd_add_rect(p,b->x,b->y,(s->bl>0?s->bl:1),b->h,0,bc);
+                if(s->br>0||!hasB)wd_add_rect(p,b->x+b->w-(s->br>0?s->br:1),b->y,(s->br>0?s->br:1),b->h,0,bc);
+            }
             if(isField){
                 // Render the control's value (or placeholder) inside its box:
                 // search fields and submit buttons would otherwise be blank.
@@ -1052,16 +1083,30 @@ static void bl_paint(WdPage *p,BNode *b,int depth,const char **lastHref,int *las
                     wd_add_text(p,b->x+6,tyy,ph,0x767676,size);
                 }
             }
+            }
         }else{
             if(isHr){
                 wd_add_rect(p,b->x,b->y,b->w,b->h,0,s->bg!=0xffffffffu?s->bg:0xD0D4DA);
             }else if(s->bg!=0xffffffffu){
-                wd_add_rect(p,b->x,b->y,b->w,b->h,0,s->bg);
+                int rad=(bl_has_class(b->dom,"b_algo")||bl_has_class(b->dom,"b_ans"))?10:(bl_has_class(b->dom,"b_searchboxForm")?22:0);
+                int rbt=s->bt>0?s->bt:0,rbb=s->bb>0?s->bb:0,rbl=s->bl>0?s->bl:0,rbr=s->br>0?s->br:0;
+                if(rad>0 && (rbt||rbb||rbl||rbr)){
+                    // Rounded card: border-coloured outer rounded rect, background inset inside.
+                    int bw=rbt>rbb?rbt:rbb;if(rbl>bw)bw=rbl;if(rbr>bw)bw=rbr;if(bw<1)bw=1;if(bw>3)bw=3;
+                    wd_add_rect(p,b->x,b->y,b->w,b->h,rad,s->borderColor);
+                    wd_add_rect(p,b->x+bw,b->y+bw,b->w-2*bw,b->h-2*bw,rad>bw?rad-bw:0,s->bg);
+                }else if(rad>0){
+                    wd_add_rect(p,b->x,b->y,b->w,b->h,rad,s->bg);
+                }else{
+                    wd_add_rect(p,b->x,b->y,b->w,b->h,0,s->bg);
+                }
             }
-            if(s->bt>0)wd_add_rect(p,b->x,b->y,b->w,s->bt,0,s->borderColor);
-            if(s->bb>0)wd_add_rect(p,b->x,b->y+b->h-s->bb,b->w,s->bb,0,s->borderColor);
-            if(s->bl>0)wd_add_rect(p,b->x,b->y,s->bl,b->h,0,s->borderColor);
-            if(s->br>0)wd_add_rect(p,b->x+b->w-s->br,b->y,s->br,b->h,0,s->borderColor);
+            if(!(bl_has_class(b->dom,"b_algo")||bl_has_class(b->dom,"b_ans")||bl_has_class(b->dom,"b_searchboxForm"))){
+                if(s->bt>0)wd_add_rect(p,b->x,b->y,b->w,s->bt,0,s->borderColor);
+                if(s->bb>0)wd_add_rect(p,b->x,b->y+b->h-s->bb,b->w,s->bb,0,s->borderColor);
+                if(s->bl>0)wd_add_rect(p,b->x,b->y,s->bl,b->h,0,s->borderColor);
+                if(s->br>0)wd_add_rect(p,b->x+b->w-s->br,b->y,s->br,b->h,0,s->borderColor);
+            }
         }
         if(bl_tag(b->dom,"a")&&b->dom->href)wd_add_link_rect(p,b->x,b->y,b->w,b->h,b->dom->href);
     }
@@ -1096,7 +1141,7 @@ static int wd_render_blink(WdPage *p,const char *html,const char *css,unsigned c
         hubbub_parser_destroy(parser);
     }
     ns_dbg_h_parse=(unsigned)ns_heap_used();
-    if(ns_script_n>0)qjs_run_scripts();
+    if(ns_script_n>0&&!ns_skip_scripts)qjs_run_scripts();
     ns_dom_index();
     ns_html=ns_find_tag(ns_parse.doc,"html",0);
     ns_body=ns_find_tag(ns_parse.doc,"body",0);
