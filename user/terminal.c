@@ -954,7 +954,7 @@ static int runLine(const char *raw){
         return lastError;
     }
     if(endsWith(tok,".cmd") || endsWith(tok,".sh") || endsWith(tok,".bat")){run_script(tok);return lastError;}
-    if(endsWith(tok,".stx") || endsWith(tok,".elf")){run_program(tok,rest);return lastError;}
+    if(endsWith(tok,".stx") || endsWith(tok,".elf") || endsWith(tok,".exe")){run_program(tok,rest);return lastError;}
     {
         char cand[256];int n=0;cat(cand,&n,tok);cat(cand,&n,".cmd");
         int node;char np[64];
@@ -1181,7 +1181,7 @@ static void term_layout(void){
 }
 void app(void){
     term_layout();
-    static WinStyle style={STYLE_FUSED,0x202020};
+    static WinStyle style={STYLE_FUSED,0x202020,0};
     call(STYLE,(u32)&style);
     cvol=0;cinode=0;cwd[0]='/';cwd[1]=0;inputN=0;scrN=0;scrScroll=0;
     call(QUERY,(u32)&st);

@@ -22,7 +22,7 @@ enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIS
                    AUTH,WHOAMI,USERS,USERADD,USERDEL,PASSWD,
                    FSATTR,FSCHMOD,FSTAKEOVER,
                    PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST,CURSORMAP,CURSORQUERY,
-                   WINSIZE_SET,WINSIZE_GET,SURFSIZE_GET };
+                   WINSIZE_SET,WINSIZE_GET,SURFSIZE_GET,WIN32CALL };
 // Pointer roles follow the Windows 17-slot cursor scheme.
 enum { CF_ARROW=0, CF_HELP, CF_WORKING, CF_BUSY, CF_TEXT, CF_UNAVAIL,
        CF_VERT, CF_HORZ, CF_DGN1, CF_DGN2, CF_MOVE, CF_LINK, CF_CROSS,
@@ -191,6 +191,10 @@ typedef struct {
 enum { STYLE_NONE=0, STYLE_FUSED=1, STYLE_BORDERLESS=2 }; // FUSED: title bar takes the app colour and draws no bottom rule
 typedef struct {
     unsigned flags,color;
+    // For apps that draw their own title strip (FUSED): the x offset from
+    // which the strip is empty and may drag the window. Clicks left of it
+    // (tabs, buttons) still go to the app.
+    unsigned dragFrom;
 } WinStyle;
 // Window manager layout reported by the compositor (Dwm) to the kernel.
 // A restarted compositor reads it back from Stats and restores every window.
@@ -301,6 +305,9 @@ typedef struct {
     // presentation active (otherwise the desktop falls back to 2D FIFO compositing).
     unsigned gpu3dCap;
     unsigned gpuMaxW,gpuMaxH; // mode ceiling: Settings disables unsupported cards
+    // Self-drawn title strip: x offset from which the strip drags the window.
+    // Zero keeps the compositor's legacy behaviour.
+    unsigned styleDrag[TASK_SLOTS];
 } Stats;
 typedef struct {
     unsigned year,month,day,hour,minute,second,weekday;

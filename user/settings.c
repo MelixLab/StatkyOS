@@ -751,7 +751,7 @@ static void about_page(void){
     tile(OX,44,IL_GAUGE,"处理器",st.cpuModel,"x86-64");
     tile(OX+252,44,IL_DATABASE,"内存",mem,"物理内存");
     tile(OX,168,IL_PROJECTOR,"显卡",st.has3d?st.gpuModel:st.gpuName,st.has3d?"VirGL":"软件合成");
-    tile(OX+252,168,IL_HDD,"存储","系统盘 + 个人盘","StatFS 卷  /  MBR 分区");
+    tile(OX+252,168,IL_HDD,"存储","系统盘 + 个人盘","exFAT 卷  /  MBR 分区");
     panel(OX,292,OW,140);
     lab(OX+20,308,"显示",DIM,0);
     int tw=mtext(res,0);lab(OX+OW-20-tw,308,res,INK,0);
@@ -1207,7 +1207,7 @@ static void go(int n,int p){
     nav=n;page=p;
     switchAt=1;animStart=st.uptime;
 }
-static WinStyle style={STYLE_FUSED,CHROME};
+    static WinStyle style={STYLE_FUSED,CHROME,0};
 void app(void){
     OW=AW-228;
     target(surface,AW,AH);

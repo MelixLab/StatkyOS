@@ -28,6 +28,7 @@ typedef struct {
     int (SYSV *send)(const u8 *frame, unsigned len);
     int (SYSV *recv)(u8 *frame, unsigned cap);
     u32 mmio; // MMIO BAR physical base (e1000), 0 when port I/O is used
+    int (SYSV *dns)(const char *name, unsigned *ip); // resolve IPv4 via the gateway DNS
 } Net;
 extern Display video;
 extern Input input;

@@ -11,7 +11,7 @@
 #include "webdeck.h"
 
 // Extra key codes emitted by drivers/input.c (kept above the ASCII range).
-enum { K_LEFT=0x100, K_RIGHT, K_UP, K_DOWN, K_DELETE, K_HOME, K_END, K_CTRL=0x200 };
+enum { K_LEFT=0x300, K_RIGHT, K_UP, K_DOWN, K_DELETE, K_HOME, K_END, K_CTRL=0x200 };
 
 enum { TAB_H=36, BAR_H=38, VIEW_Y=74 };
 static int AW=840,AH=476;
@@ -266,6 +266,25 @@ static void build_notice(Tab *t,const char *title,const char *body){
     wd_page_title(t,title);
 }
 // Chromium-style local error page, drawn inside the browser content area only.
+// Resolve a hostname through the network service (NetSvc) and return its IPv4
+// address, or 0 when resolution failed. Runs only while loading a page.
+static unsigned resolve_host(const char *host){
+    if(!host || !host[0])return 0;
+    NetReq rq;
+    rq.op=NET_OP_DNS;rq.ip=0;rq.result=0;rq.value=0;
+    int i=0;
+    for(;i<27 && host[i];i++)rq.text[i]=host[i];
+    for(;i<28;i++)rq.text[i]=0;
+    if(call(NETREQ,(u32)&rq)!=0)return 0;
+    unsigned start=st.uptime;
+    for(;;){
+        call(QUERY,(u32)&st);
+        NetReq rep;
+        if(call(NETPOLL,(u32)&rep)==1)return rep.result?rep.value:0;
+        if(st.uptime-start>4000)return 0;
+        call(WAIT,1);
+    }
+}
 static void build_external(Tab *t){
     char host[64];host_of(t->url,host,sizeof host);
     WdPage *p=&t->page;
@@ -1436,7 +1455,7 @@ void app(void){
     if(create_window("StatkyOS WebDeck",AW,AH,21))return;
     target(surface,AW,AH);
     ns_view_w=AW;ns_view_h=AH;
-    static WinStyle style={STYLE_FUSED,0xE9EFF7};
+    static WinStyle style={STYLE_FUSED,0xE9EFF7,0};
     call(STYLE,(u32)&style);
     call(QUERY,(u32)&st);
     memset(tabs,0,sizeof tabs);
@@ -1452,6 +1471,17 @@ void app(void){
            && st.uptime-net_animAt>=3){
             net_animAt=st.uptime;
             build_loading(&tabs[net_tab],net_host);
+        }
+        // Self-drawn tab strip: publish where dragging may start.
+        {
+            static unsigned lastDrag;
+            unsigned drag=(unsigned)(tab_left(tabN)+28+12);
+            if(drag!=lastDrag){
+                lastDrag=drag;
+                static WinStyle style;
+                style.flags=STYLE_FUSED;style.color=0xE9EFF7;style.dragFrom=drag;
+                call(STYLE,(u32)&style);
+            }
         }
         static OpenReq op;
         op.result=-1;

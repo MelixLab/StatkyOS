@@ -456,11 +456,14 @@ static void client_size(unsigned i,unsigned *w,unsigned *h){
 static struct {unsigned vol;char path[128],args[160];} images[COUNT];
 extern unsigned loaded_linux;
 #include "linux.h"
+#include "win32.h"
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     Task *p=tasks+i;
     if(i<COUNT){cursorMaps[i].count=0;cursorMaps[i].override=0;gotW[i]=0;gotH[i]=0;surfPacked[i]=0;}
     elapsed[i]=0;
+    linux_release(i);
     for(unsigned j=0;j<sizeof(LinuxState);j++)((volatile u8*)&linux_state[i])[j]=0;
+    for(unsigned j=0;j<sizeof(WinState);j++)((volatile u8*)&win_state[i])[j]=0;
     p->pd[0][2]=p->pd[0][3]=0;
     for(unsigned j=0;j<sizeof p->fx;j++)((volatile u8*)p->fx)[j]=0;
     *(u16*)p->fx=0x37f;
@@ -479,6 +482,8 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     p->pml4[0]=(u64)p->pdpt|7;
     for(int k=0;k<4;k++)p->pdpt[k]=(u64)p->pd[k]|7;
     map_page2m(p,0x1000000,0x1000000,0x83);
+    for(unsigned addr=0x1200000;addr<0x1a00000;addr+=0x200000)
+        map_page2m(p,addr,addr,0x83);
     map_page2m(p,0,0,0x83);
     map_page2m(p,0x200000,0x200000,0x83);
     if(fontReady){
@@ -594,15 +599,20 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             for(unsigned j=0;path[j];j++)if(path[j]=='/')name=path+j+1;
             message_string(apps.slot[i].name,name,sizeof apps.slot[i].name);
         }
+        linux_build_slot=i;
         f->ip=load_volume(vol,path,dst,BASE,0x3e0000,p->pt);
         if(loaded_linux && (i==SVC_SLOT || i<APP_FIRST))f->ip=0;
+        if(win_load.active && f->ip)win32_init_process(i,(u8*)(u64)dst);
+        linux_image_finish(i,f->ip!=0);
         if(!f->ip){
-            const char *why=load_error==3?"仅支持静态链接的 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
+            const char *why=load_error==3?"无法加载 Linux x86-64 ELF。请检查地址、映像大小和动态库依赖。":load_error==1?"找不到该文件。它可能已被移动、重命名或删除。":"无法加载此程序。请检查 Statky 应用格式和映像大小。";
             if(post_box(0,MSG_ERROR,path,why))post_box(0,MSG_ERROR,"加载失败",why);
             if(paging)unmap_scratch();
             p->caps=caps;p->alive=0;p->sleeping=0;p->saved=0;
             stats.proc[i]=(Process){0,0,0,0,0,0,++instance,0};
             logline("Bad module image");
+            logline(path);
+            logline(load_error==1?"Module path not found":load_error==3?"Invalid ELF":"Invalid module or read failure");
             return;
         }
         if(i<4 || i>=5)head[i]=tail[i]=0;
@@ -619,6 +629,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     apps.slot[i].instance=stats.proc[i].instance;
     f->cs=loaded_x64?0x3b:27;f->ss=35;f->usp=loaded_x64?BASE+SIZE-8:BASE+SIZE-4;f->flags=0x202;
     if(!image && loaded_linux)linux_start(i,p,f,dst);
+    if(!image && win_load.active && f->ip)win32_enter(i,(u8*)(u64)dst,f);
     if(paging)unmap_scratch();
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;
             p->priv=default_priv(i);
@@ -788,12 +799,12 @@ static void legacy_stats(u8 *dst){
         if(i<6)src=skip[i]+(COUNT-LEGACY_SLOTS)*(i?sizeof(unsigned):sizeof(Process));
     }
 }
-static int syscall(Task *p,unsigned op,u32 a){
+static int syscall(Task *p,unsigned op,u32 a,Frame *f){
     unsigned caps=p->caps;
     if(current>=APP_FIRST){
         switch(op){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
-        case CREATEWINDOW:case DIALOG:case CLOCK:break;
+        case CREATEWINDOW:case DIALOG:case CLOCK:case WIN32CALL:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
         case FSTABLE:case FSATTR:case CURSORMAP:case WINSIZE_GET:break;
         case GETOPEN:
@@ -821,6 +832,9 @@ static int syscall(Task *p,unsigned op,u32 a){
         }
     }
     switch(op){
+    case WIN32CALL:
+        if(!win_state[current].active)break;
+        return (int)win32_call(f,a);
     case DRAW3D:{
         if(!(caps&CLIENT) || !gpu_ready || !valid(a,sizeof(Scene3D),0))break;
         const Scene3D *s=(const Scene3D*)a;
@@ -946,6 +960,7 @@ static int syscall(Task *p,unsigned op,u32 a){
             create(i,tasks[i].caps,0,0);
             if(!tasks[i].alive)return -1;
         }else{
+            linux_release(i);
             logline("Process closed by user");
             tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=0;
         }
@@ -977,7 +992,7 @@ static int syscall(Task *p,unsigned op,u32 a){
         if(ticks-scanTick>=10){
             scanTick=ticks;
             memScan=memScan>=COUNT-1?0:memScan+1;
-            stats.proc[memScan].privateKB=tasks[memScan].alive?resident_kb(memScan):0;
+            stats.proc[memScan].privateKB=tasks[memScan].alive?(linux_state[memScan].brk?linux_private_kb(memScan):resident_kb(memScan)):0;
         }
         if(!scanDone || ticks-censusTick>=100){
             scanDone=1;censusTick=ticks;
@@ -1257,6 +1272,7 @@ static int syscall(Task *p,unsigned op,u32 a){
             WinStyle *w=(WinStyle*)a;
             flags=w->flags&(STYLE_FUSED|STYLE_BORDERLESS);color=w->color&0xffffff;
             if(!(flags&STYLE_FUSED))color=0;
+            stats.styleDrag[current]=w->dragFrom;
         }
         stats.styleFlags[current]=flags;stats.styleColor[current]=color;
         if(current)tasks[0].sleeping=0;
@@ -1365,6 +1381,7 @@ if(current==9)break;
             static const char *reason[COUNT]={"Prism stopped","Pulse stopped","Notes stopped","Atlas stopped","Beacon stopped","Settings stopped","Tools stopped","Viewer stopped","Desktop stopped","Peer stopped","Terminal stopped","Package stopped","Package stopped","Package stopped"};
             logline(i>=APP_FIRST?"Application stopped":reason[i]);
             if(i>=APP_FIRST)drop_temp(i);
+            linux_release(i);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
             stats.late&=~(1u<<i);stats.failed&=~(1u<<i);stats.ask&=~(1u<<i);
             if(!i){stats.failed|=1;heartbeat[0]=ticks;}
@@ -1683,6 +1700,10 @@ if(current==9)break;
         }else if(r->op==NET_OP_PING){
             r->result=net.link?1:0;
             r->value=net.speed;
+        }else if(r->op==NET_OP_DNS){
+            /* Resolve the hostname in text[] to an IPv4 address in value. */
+            r->value=0;
+            if(net.dns && net.link){unsigned ip=0;if(net.dns(r->text,&ip)){r->value=ip;r->result=1;}}
         }
         return 0;
     }
@@ -1813,6 +1834,7 @@ static void tick_housekeeping(void){
 }
 static void fault_task(unsigned v,Frame *f){
     Task *p=tasks+current;
+    linux_release(current);
     p->alive=0;stats.proc[current].alive=stats.proc[current].paused=0;
     u64 fault;
     asm volatile("mov %%cr2,%0":"=r"(fault));
@@ -1835,6 +1857,10 @@ static void fault_task(unsigned v,Frame *f){
         trace[6]=digits[(v>>4)&15];trace[7]=digits[v&15];
         for(int k=0;k<8;k++)trace[19-k]=digits[(f->ip>>(4*k))&15];
         logline(trace);
+        char t2[]="addr=00000000 err=00";
+        for(int k=0;k<8;k++)t2[12-k]=digits[(fault>>(4*k))&15];
+        t2[18]=digits[(f->error>>4)&15];t2[19]=digits[f->error&15];
+        logline(t2);
         logline("User exception awaiting confirmation");
         return;
     }else logline("Unexpected user fault");
@@ -1865,12 +1891,19 @@ Frame *dispatch(Frame *f){
         if(!linux_state[current].brk)fault_task(6,f);
         else {
             f->rax=linux_call(f);
+            if(p->alive && p->sleeping){
+                unsigned nr=linux_state[current].sleepNr;
+                linux_state[current].sleepNr=0;
+                if(nr)f->rax=nr;
+            }
             if(p->alive && !p->sleeping)return f;
         }
     }
     else if(v==48 && linux_state[current].brk)fault_task(6,f);
     else if(v==48){
-        f->rax=(u64)(unsigned)syscall(p,(unsigned)f->rax,(u32)f->rbx);
+        unsigned op=(unsigned)f->rax;
+        u32 arg=op==WIN32CALL?(u32)f->rcx:(u32)f->rbx;
+        f->rax=(u64)(unsigned)syscall(p,op,arg,f);
         if(p->alive && !p->sleeping)return f;
     }
     return schedule();
@@ -1878,7 +1911,7 @@ Frame *dispatch(Frame *f){
 void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     serial_init();logline("Statky 64-bit protected mode");
-tables();acct_init();devices_init();fonts_init();svc_init();
+    tables();acct_init();devices_init();fonts_init();svc_init();linux_vm_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
     create(0,VIDEO|INPUT|MODE|POWER|FILES,0,0);

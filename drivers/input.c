@@ -2,7 +2,7 @@
 #include "io.h"
 static Input *self;
 static unsigned sw=WIDTH, sh=HEIGHT;
-static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,wheel,ctrl,e0;
+static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,alt,win,wheel,ctrl,e0;
 static u16 keys[64];static u8 head,tail;
 static int absolute,last;
 static void ready(void){
@@ -45,15 +45,24 @@ static void keyboard(u8 b){
     if(b==0xE0){e0=1;return;}
     int ext=e0;e0=0;
     if(ext){
+        if((b&127)==0x5b || (b&127)==0x5c){win=!(b&128);return;}
+        if((b&127)==0x38){alt=!(b&128);return;}
         int k=0;
-        if(b==0x4B)k=0x100;else if(b==0x4D)k=0x101;else if(b==0x48)k=0x102;else if(b==0x50)k=0x103;
-        else if(b==0x53)k=0x104;else if(b==0x47)k=0x105;else if(b==0x4F)k=0x106;
-        if(k)push_key((unsigned)k);
+        if((b&127)==0x4B)k=0x300;else if((b&127)==0x4D)k=0x301;else if((b&127)==0x48)k=0x302;else if((b&127)==0x50)k=0x303;
+        else if((b&127)==0x53)k=0x304;else if((b&127)==0x47)k=0x305;else if((b&127)==0x4F)k=0x306;
+        if(k && !(b&128))push_key((unsigned)k);
         return;
     }
     if(b==0x1D){ctrl=1;return;}
     if(b==0x9D){ctrl=0;return;}
+    if((b&127)==56){alt=!(b&128);return;}
     if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
+    if(!(b&128)){
+        if(alt && (b&127)==0x0f){push_key(shift?0x102:0x101);return;}
+        if(alt && (b&127)==0x3e){push_key(0x105);return;}
+        if(win && (b&127)==0x20){push_key(0x103);return;}
+        if(win && (b&127)==0x26){push_key(0x104);return;}
+    }
     if(b>=sizeof map || !map[b])return;
     char c=shift?shiftmap[b]:map[b];
     if(ctrl && c==' '){push_key((unsigned)(0x200+32));return;}

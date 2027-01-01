@@ -20,20 +20,6 @@ def chk16(buf, skip2=False):
         c = (((c << 15) | (c >> 1)) + b) & 0xffff
     return c
 
-def upcase_char(tbl, u):
-    index = 0
-    i = 0
-    while i < len(tbl):
-        uni = tbl[i]
-        if uni == index:
-            index += 1; i += 1; continue
-        if uni == 0xffff:
-            index += tbl[i+1]; i += 2; continue
-        if index == u:
-            return uni
-        index += 1; i += 1
-    return u
-
 def load_upcase(tbl_data):
     tbl = list(struct.unpack('<%dH' % (len(tbl_data)//2), tbl_data))
     out = list(range(0x10000))
@@ -73,12 +59,30 @@ def main(path):
     expect_csum = struct.unpack('<I', img[cs_off:cs_off+4])[0]
     calc = chk32(region, boot=True)
     if expect_csum != calc: raise SystemExit(f"BOOT CHECKSUM MISMATCH {expect_csum:#x} != {calc:#x}")
+    if boot[104:106]!=bytes([0,1]) or bps!=512 or spc!=1 or nfats!=1:
+        raise SystemExit("unsupported exFAT geometry or version")
+    if heap_off+clu_count>plen or vol+plen*bps>len(img):
+        raise SystemExit("truncated exFAT volume")
+    if img[cs_off:cs_off+bps]!=struct.pack('<I',calc)*(bps//4):
+        raise SystemExit("bad checksum sector")
+    if img[vol:vol+12*bps]!=img[vol+12*bps:vol+24*bps]:
+        raise SystemExit("backup boot region mismatch")
     print("boot checksum OK")
 
     fat = img[vol+fat_off*bps : vol+fat_off*bps + fat_len*bps]
     def getFAT(c): return struct.unpack('<I', fat[c*4:c*4+4])[0]
     if getFAT(0) != 0xfffffff8 or getFAT(1) != 0xffffffff: raise SystemExit("bad FAT 0/1")
     def cluaddr(c): return vol + (heap_off + (c-2)*spc)*bps
+    used=set()
+    def claim(first,size):
+        count=(size+bps-1)//bps
+        if not count:
+            if first: raise SystemExit("empty extent has a cluster")
+            return
+        if first<2 or first+count>clu_count+2: raise SystemExit("extent outside heap")
+        for cluster in range(first,first+count):
+            if cluster in used: raise SystemExit(f"overlap at cluster {cluster}")
+            used.add(cluster)
     def chain_clusters(first):
         clu = first; seen = 0
         while clu != 0xffffffff:
@@ -87,14 +91,21 @@ def main(path):
             seen += 1
             if seen > clu_count+2: raise SystemExit("cluster loop")
     root_data = b''.join(img[cluaddr(c):cluaddr(c)+spc*bps] for c in chain_clusters(root_clu))
-    entries = [root_data[i:i+32] for i in range(0, len(root_data), 32)]
 
-    bmp_clu = bmp_bytes = up_clu = up_size = up_csum = None
+    for cluster in chain_clusters(root_clu): claim(cluster,bps)
+    meta = {}  # holds bmp_clu, up_clu, etc captured during the recursive walk
     tbl = None
+    for k in range(0,len(root_data),32):
+        if root_data[k]==0x82:
+            c,size=struct.unpack_from('<IQ',root_data,k+20)
+            tbl=load_upcase(img[cluaddr(c):cluaddr(c)+size])
+            break
+    if not tbl: raise SystemExit("missing upcase")
     files = []
 
-    def parse_dir(clu_start):
-        ddata = b''.join(img[cluaddr(c):cluaddr(c)+spc*bps] for c in chain_clusters(clu_start))
+    def parse_dir(clu_start, length=None):
+        nonlocal tbl
+        ddata = b''.join(img[cluaddr(c):cluaddr(c)+spc*bps] for c in (chain_clusters(clu_start) if length is None else range(clu_start,clu_start+length//(spc*bps))))
         dentries = [ddata[i:i+32] for i in range(0, len(ddata), 32)]
         j = 0
         while j < len(dentries):
@@ -105,23 +116,26 @@ def main(path):
             if t in (0x81, 0x82, 0x83):
                 if clu_start == root_clu:
                     if t == 0x81:
-                        bmp_clu = struct.unpack('<I', e[20:24])[0]; bmp_bytes = struct.unpack('<Q', e[24:32])[0]
+                        meta['bmp_clu'] = struct.unpack('<I', e[20:24])[0]; meta['bmp_bytes'] = struct.unpack('<Q', e[24:32])[0]
                     elif t == 0x82:
-                        up_clu = struct.unpack('<I', e[20:24])[0]; up_size = struct.unpack('<Q', e[24:32])[0]
-                        up_csum = struct.unpack('<I', e[4:8])[0]
+                        meta['up_clu'] = struct.unpack('<I', e[20:24])[0]; meta['up_size'] = struct.unpack('<Q', e[24:32])[0]
+                        meta['up_csum'] = struct.unpack('<I', e[4:8])[0]
                 j += 1; continue
             if t == 0x85:
                 nsec = e[1]
                 set_ = dentries[j:j+1+nsec]
                 if len(set_) != 1+nsec: raise SystemExit("file set truncated")
-                c = chk16(set_[0], skip2=True)
-                for se in set_[1:]: c = chk16(se)
+                c = chk16(bytes().join(set_), skip2=True)
                 stored = struct.unpack('<H', set_[0][2:4])[0]
                 if c != stored: raise SystemExit(f"SET CHECKSUM MISMATCH at entry {j}: {stored:#x} != {c:#x}")
                 st = set_[1]
                 nlen = st[3]; name_hash = struct.unpack('<H', st[4:6])[0]
                 attr = struct.unpack('<H', set_[0][4:6])[0]
                 fclu = struct.unpack('<I', st[20:24])[0]; fsize = struct.unpack('<Q', st[24:32])[0]
+                if st[0]!=0xc0 or (fsize and not st[1]&2):
+                    raise SystemExit("expected contiguous stream")
+                if attr&16 and (not fsize or fsize%bps): raise SystemExit("invalid directory length")
+                claim(fclu,fsize)
                 chars = []
                 for nb in set_[2:]:
                     for k in range(15):
@@ -130,27 +144,34 @@ def main(path):
                         chars.append(cu)
                 name = ''.join(chr(c) for c in chars[:nlen])
                 if tbl is not None:
-                    up = [upcase_char(tbl, c) for c in chars[:nlen]]
+                    up = [tbl[c] for c in chars[:nlen]]
                     ubuf = struct.pack('<%dH' % len(up), *up)
                     h = chk16(ubuf)
                     if h != name_hash: raise SystemExit(f"NAME HASH MISMATCH {name}: {name_hash:#x} != {h:#x}")
                 if attr & 0x0010:  # subdir -> recurse
                     print(f"  dir {name!r} clu={fclu}")
-                    parse_dir(fclu)
+                    parse_dir(fclu,fsize)
                 else:
-                    data = b''.join(img[cluaddr(c):cluaddr(c)+spc*bps] for c in chain_clusters(fclu))
+                    data = b''.join(img[cluaddr(c):cluaddr(c)+spc*bps] for c in range(fclu,fclu+(fsize+spc*bps-1)//(spc*bps)))
                     files.append((name, fsize, data[:fsize]))
                     print(f"  file {name!r} clu={fclu} size={fsize} checksum_ok")
                 j += 1+nsec; continue
             j += 1
 
     parse_dir(root_clu)
-    if bmp_clu is None: raise SystemExit("no bitmap entry")
-    if up_clu is None: raise SystemExit("no upcase entry")
-    utbl = img[cluaddr(up_clu):cluaddr(up_clu)+up_size]
-    if chk32(utbl) != up_csum: raise SystemExit("UPCASE CHECKSUM MISMATCH")
+    if 'bmp_clu' not in meta: raise SystemExit("no bitmap entry")
+    if 'up_clu' not in meta: raise SystemExit("no upcase entry")
+    claim(meta['bmp_clu'],meta['bmp_bytes'])
+    claim(meta['up_clu'],meta['up_size'])
+    bitmap=img[cluaddr(meta['bmp_clu']):cluaddr(meta['bmp_clu'])+meta['bmp_bytes']]
+    if len(bitmap)!=(clu_count+7)//8: raise SystemExit("invalid bitmap length")
+    for i in range(clu_count):
+        if bool(bitmap[i//8]&(1<<(i%8))) != (i+2 in used):
+            raise SystemExit(f"allocation bitmap mismatch at cluster {i+2}")
+    utbl = img[cluaddr(meta['up_clu']):cluaddr(meta['up_clu'])+meta['up_size']]
+    if chk32(utbl) != meta['up_csum']: raise SystemExit("UPCASE CHECKSUM MISMATCH")
     tbl = load_upcase(utbl)
-    print(f"bitmap clu={bmp_clu} bytes={bmp_bytes}, upcase clu={up_clu} size={up_size} checksum OK")
+    print(f"bitmap clu={meta['bmp_clu']} bytes={meta['bmp_bytes']}, upcase clu={meta['up_clu']} size={meta['up_size']} checksum OK")
     print(f"VALID: {len(files)} files verified")
 
 if __name__ == '__main__':

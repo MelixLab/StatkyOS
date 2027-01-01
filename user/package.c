@@ -266,7 +266,7 @@ static void package_cursor_sync(void){
 }
 void app(void){
     target(surface,AW,AH);
-    static WinStyle style={STYLE_FUSED,0xf3f5fa};
+    static WinStyle style={STYLE_FUSED,0xf3f5fa,0};
     call(STYLE,(u32)&style);
     refresh_list();
     for(;;){

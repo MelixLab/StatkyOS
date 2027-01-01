@@ -1,7 +1,8 @@
 #include "drivers.h"
 #include "../drivers/io.h"
-// STX / SKD, Linux ELF and older Statky client images from StatFS.
-
+#include "win32_abi.h"
+// STX / SKD, Linux ELF and older Statky client images from exFAT.
+struct WinLoad win_load;
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
 unsigned loaded_pe32; // 1 when the last loaded module is a 32-bit PE32 image
 unsigned loaded_x64;  // 1 when the last loaded module is a 64-bit STX2 image
@@ -12,7 +13,7 @@ unsigned payload_base(void){
     unsigned b=*(volatile u32*)0x504;
     return b?b:0x4000000u;
 }
-// Linux x86-64 static executable, low 4 MiB window at 0x400000.
+// Linux x86-64 ET_EXEC and position-independent ET_DYN.
 // Parse every program header before writing to the new task.
 unsigned loaded_linux,linux_phdr,linux_phnum;
 typedef struct {
@@ -20,216 +21,320 @@ typedef struct {
     u64 entry,phoff,shoff;u32 flags;u16 ehsize,phsize,count,shsize,shnum,shstr;
 } ElfHeader;
 typedef struct {u32 type,flags;u64 offset,va,pa,file,mem,align;} Segment;
-// ---- In-kernel ELF dynamic linker -----------------------------------------
-// A dynamic executable (ET_DYN/ET_EXEC with PT_DYNAMIC) is loaded together
-// with the shared libraries named by DT_NEEDED. All objects share the task's
-// 4 MiB window at 0x400000, so the linker assigns each library its own base
-// and resolves PLT/GOT relocations without an external ld.so.
+// Map ELF segments through a temporary supervisor mapping. Keep addresses
+// from the file virtual until validated against their own PT_LOAD segment.
+extern unsigned linux_image_begin(unsigned);
+extern int linux_image_segment(unsigned,unsigned,unsigned);
+enum { MAX_OBJECTS=24, MAX_SEGMENTS=48 };
 typedef struct {
-    u32 dst, bias;          // slab base and runtime-base-minus-min-vaddr
-    u32 nsym, symtab, strtab; // physical addresses of .dynsym / .dynstr
-    int loaded;
-} DynLib;
-typedef struct {
-    u32 symtab, strtab, rela, relasz, jmprel, pltrelsz;
-} DynInfo;
-static DynLib dynlib[4];
-static unsigned ndynlib;
-static u32 rd32(u32 a){return *(volatile u32*)(u64)a;}
-static u64 rd64(u32 a){return *(volatile u64*)(u64)a;}
-static void wr64(u32 a,u64 v){*(volatile u64*)(u64)a=v;}
-static int str_eq(u32 a,const char *b){
-    for(;;){char c=*(volatile char*)(u64)a++;if(c!=*b)return 0;if(!c)return 1;b++;}
-}
-// File vaddr -> physical address in the destination window.
-static u32 rv2p(DynLib *l,u64 v){return l->dst+(u32)(v+l->bias-0x400000);}
-// Resolve an external symbol by name across the loaded libraries.
-static u64 sym_lookup(const char *name){
-    for(unsigned k=0;k<ndynlib;k++){
-        DynLib *l=dynlib+k;
-        if(!l->loaded)continue;
-        for(unsigned i=1;i<l->nsym;i++){
-            u32 sym=l->symtab+i*24;
-            u32 nm=rd32(sym);
-            if(!nm)continue;
-            if(!str_eq(l->strtab+nm,name))continue;
-            u16 shndx=(u16)(rd32(sym+4)>>16);
-            if(shndx==0)continue;          // undefined symbol
-            return rd64(sym+8)+l->bias;     // st_value + bias
-        }
+    u32 bias,nsym,dynamic,ndyn,strtab,strsz,symtab,rela,relasz,plt,pltsz;
+    unsigned count;
+    Segment seg[MAX_SEGMENTS];
+    char name[64];
+} Object;
+static Object objects[MAX_OBJECTS];
+static unsigned object_count,alias,image_base,image_limit;
+static u32 checked(Object *obj,u64 addr,u64 size,unsigned flags){
+    if(!size)return 0;
+    for(unsigned i=0;i<obj->count;i++){
+        Segment *s=obj->seg+i;
+        if(s->type!=1 || (s->flags&flags)!=flags || addr<s->va || size>s->mem || addr-s->va>s->mem-size)continue;
+        return alias+(u32)addr+obj->bias-image_base;
     }
     return 0;
 }
-// Write the vaddr of undefined-symbol resolution into each relocation slot.
-static int do_relocs(DynLib *rec,u32 rela,u32 relasz){
-    if(!rela||!relasz)return 1;
-    for(u32 o=0;o+24<=relasz;o+=24){
-        u32 rp=rela+o;
-        u64 off=rd64(rp), info=rd64(rp+8), add=rd64(rp+16);
-        u32 type=(u32)(info&0xffffffff), sym=(u32)(info>>32);
-        u32 target=rv2p(rec,off);
-        if(type==8){                        // R_X86_64_RELATIVE
-            wr64(target,add+rec->bias);
-        }else if(type==7 || type==6){       // JUMP_SLOT / GLOB_DAT
-            u32 nm=rd32(rec->symtab+sym*24);
-            u64 v=sym_lookup((const char*)(u64)(rec->strtab+nm));
-            if(!v)return 0;
-            wr64(target,v);
-        }else return 0;                     // relocation type unsupported
-    }
-    return 1;
-}
-// Count .dynsym entries via section headers (the only reliable count).
-static u32 dynsym_count(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
-    if(!e->shoff||!e->shnum||e->shnum>64||e->shoff>size||(u64)e->shnum*64>size-e->shoff)return 0;
-    static u8 sh[64*64];
-    if(fs_read_at(vol,inode,(u32)e->shoff,(void*)sh,e->shnum*64)<0)return 0;
-    for(unsigned i=0;i<e->shnum;i++){
-        u8 *s=sh+i*64;
-        if(*(u32*)(s+4)==11)return (u32)(*(u64*)(s+32)/24); // SHT_DYNSYM
-    }
+static const char *string_at(Object *obj,u64 index){
+    if(index>=obj->strsz)return 0;
+    const char *p=(const char*)(u64)(obj->strtab+index);
+    for(unsigned j=0;j<obj->strsz-index;j++)if(!p[j])return p;
     return 0;
 }
-// Parse the PT_DYNAMIC table: fill pointers and collect DT_NEEDED names.
-static void parse_dyn(DynLib *rec,u32 dynp,DynInfo *di,char needed[][48],unsigned *nneed){
-    u32 strtab=0;
-    for(u32 p=dynp;p<dynp+4096;p+=16){u64 tag=rd64(p),val=rd64(p+8);if(tag==0)break;if(tag==5)strtab=rv2p(rec,val);}
-    di->symtab=di->strtab=di->rela=di->relasz=di->jmprel=di->pltrelsz=0;
-    rec->strtab=strtab;
-    for(u32 p=dynp;p<dynp+4096;p+=16){
-        u64 tag=rd64(p),val=rd64(p+8);
-        if(tag==0)break;
-        if(tag==6)di->symtab=rv2p(rec,val);
-        else if(tag==5)di->strtab=rv2p(rec,val);
-        else if(tag==7)di->rela=rv2p(rec,val);
-        else if(tag==8)di->relasz=(u32)val;
-        else if(tag==23)di->jmprel=rv2p(rec,val);
-        else if(tag==2)di->pltrelsz=(u32)val;
-        else if(tag==1 && strtab && *nneed<4){
-            char *d=needed[(*nneed)++];
-            u32 sp=strtab+(u32)val;unsigned j=0;
-            while(j<47){char c=*(volatile char*)(u64)(sp+j);d[j]=c;if(!c)break;j++;}
-            d[j]=0;
-        }
+static int needed(const char *name){
+    if(!name || !*name)return 0;
+    unsigned len=0;
+    for(;name[len];len++)if(len>=63 || name[len]=='/' || name[len]==92)return 0;
+    for(unsigned i=1;i<object_count;i++){
+        unsigned k=0;
+        while(name[k] && objects[i].name[k]==name[k])k++;
+        if(!name[k] && !objects[i].name[k])return 1;
     }
-    rec->symtab=di->symtab;
-}
-// Load one ELF's LOAD segments at runtime `base` into the shared window.
-static int load_segments(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 dst,u64 *pt,u32 base,DynLib *rec,u32 *outend){
-    Segment seg[24];
-    if(e->ident[4]!=2||e->ident[5]!=1||e->ident[6]!=1||(e->type!=2&&e->type!=3)||
-       e->machine!=62||e->version!=1||e->ehsize!=64||e->phsize!=56||
-       !e->count||e->count>24||e->phoff>size||e->count*56u>size-e->phoff)return 0;
-    if(fs_read_at(vol,inode,e->phoff,(void*)seg,e->count*56)<0)return 0;
-    u64 minva=~0ull;
-    for(unsigned i=0;i<e->count;i++){Segment *p=seg+i;if(p->type==1&&p->mem&&p->va<minva)minva=p->va;}
-    if(minva==~0ull)return 0;
-    u32 bias=(u32)(base-minva);
-    unsigned end=0;
-    for(unsigned i=0;i<e->count;i++){
-        Segment *p=seg+i;
-        if(p->type!=1||!p->mem)continue;
-        u64 rv=p->va+bias;
-        if(rv<0x400000||rv+p->mem>0x7e0000||p->offset>size||p->file>size-p->offset||
-           p->file>p->mem||((p->va^p->offset)&4095)||(p->flags&3)==3)return 0;
-        unsigned off=(u32)(rv-0x400000);
-        if(off+p->mem>end)end=off+(u32)p->mem;
-    }
-    for(unsigned i=0;i<e->count;i++){
-        Segment *p=seg+i;
-        if(p->type!=1||!p->mem)continue;
-        unsigned off=(u32)(p->va+bias-0x400000);
-        if(p->file&&fs_read_at(vol,inode,p->offset,(void*)(dst+off),p->file)<0)return 0;
-        for(u32 j=0;j<(u32)(p->mem-p->file);j++)*(u8*)(dst+off+p->file+j)=0;
-        if(pt&&!(p->flags&2))for(unsigned j=off&~4095u;j<off+p->mem;j+=4096)pt[j>>12]&=~2ULL;
-    }
-    rec->dst=dst;rec->bias=bias;rec->loaded=1;rec->nsym=0;rec->symtab=0;rec->strtab=0;
-    if(outend)*outend=(end+4095)&~4095u;
+    if(object_count==MAX_OBJECTS)return 0;
+    Object *o=objects+object_count++;
+    for(unsigned k=0;k<=len;k++)o->name[k]=name[k];
     return 1;
 }
-static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e,u32 dst,u64 *pt){
-    DynLib main; u32 end=0;
-    if(!load_segments(vol,inode,size,e,dst,pt,0x400000,&main,&end))return 0;
-    // Entry must lie in an executable LOAD segment.
-    int exec=0;
-    {
-        Segment seg[24];
-        if(fs_read_at(vol,inode,e->phoff,(void*)seg,e->count*56)>=0){
-            u32 bias=main.bias;
-            for(unsigned i=0;i<e->count;i++){
-                Segment *p=seg+i;
-                if(p->type!=1||!p->mem)continue;
-                u64 rv=p->va+bias;
-                if(rv<=e->phoff && e->phoff+56u*e->count<=rv+p->file)linux_phdr=(u32)(rv+e->phoff-p->offset),linux_phnum=e->count;
-                if((p->flags&1)&&e->entry+bias>=rv&&e->entry+bias-rv<p->file)exec=1;
+static int parse_dynamic(Object *o,unsigned vol,unsigned node,unsigned size,const ElfHeader *e){
+    u64 strings=0,symbols=0,rel=0,plt=0,hash=0;
+    u64 *dyn=(u64*)(u64)o->dynamic;
+    unsigned i=0;
+    for(;i<o->ndyn;i++){
+        u64 tag=dyn[2*i],value=dyn[2*i+1];
+        if(!tag)break;
+        switch(tag){
+        case 4:hash=value;break;
+        case 5:strings=value;break;
+        case 6:symbols=value;break;
+        case 7:rel=value;break;
+        case 8:if(value>size)return 0;o->relasz=value;break;
+        case 9:case 11:if(value!=24)return 0;break;
+        case 10:if(value>size)return 0;o->strsz=value;break;
+        case 20:if(value!=7)return 0;break;
+        case 23:plt=value;break;
+        case 2:if(value>size)return 0;o->pltsz=value;break;
+        }
+    }
+    if(i==o->ndyn)return 0;
+    if(o->relasz && (!(o->rela=checked(o,rel,o->relasz,4)) || o->relasz%24))return 0;
+    if(o->pltsz && (!(o->plt=checked(o,plt,o->pltsz,4)) || o->pltsz%24))return 0;
+    if(o->strsz && !(o->strtab=checked(o,strings,o->strsz,4)))return 0;
+    if(symbols){
+        if(hash){
+            u32 p=checked(o,hash,8,4);if(!p)return 0;
+            o->nsym=((u32*)(u64)p)[1];
+        }else if(e->shoff && e->shsize==64 && e->shoff<=size && e->shnum<=512 && e->shnum*64u<=size-e->shoff){
+            for(unsigned j=0;j<e->shnum;j++){
+                u64 sh[8];
+                if(fs_read_at(vol,node,e->shoff+j*64,(u8*)sh,64)<0)return 0;
+                if((sh[0]>>32)==11 && sh[2]==symbols && sh[4]<=size && sh[7]==24){o->nsym=sh[4]/24;break;}
+            }
+        }
+        if(o->nsym && !(o->symtab=checked(o,symbols,24ull*o->nsym,4)))return 0;
+    }
+    for(unsigned j=0;j<i;j++)if(dyn[2*j]==1 && !needed(string_at(o,dyn[2*j+1])))return 0;
+    return 1;
+}
+typedef struct {u32 name;u8 info,other;u16 section;u64 value,size;} Symbol;
+static int resolve_symbol(Object *obj,unsigned index,u64 *value){
+    if(index>=obj->nsym)return 0;
+    Symbol *sym=(Symbol*)(u64)obj->symtab+index;
+    if(sym->section){*value=sym->value+obj->bias;return 1;}
+    const char *name=string_at(obj,sym->name);if(!name)return 0;
+    for(unsigned k=0;k<object_count;k++){
+        Object *lib=objects+k;
+        for(unsigned n=1;n<lib->nsym;n++){
+            Symbol *s=(Symbol*)(u64)lib->symtab+n;
+            if(!s->section || !(s->info>>4))continue;
+            const char *other=string_at(lib,s->name);if(!other)return 0;
+            unsigned j=0;while(name[j] && name[j]==other[j])j++;
+            if(!name[j] && !other[j]){*value=s->value+lib->bias;return 1;}
+        }
+    }
+    *value=0;return (sym->info>>4)==2; // unresolved weak symbol
+}
+static int relocate(Object *o,u32 addr,u32 bytes){
+    for(unsigned i=0;i<bytes;i+=24){
+        u64 *r=(u64*)(u64)(addr+i),v=0;
+        unsigned type=(unsigned)r[1];
+        if(!type)continue;
+        u32 dest=checked(o,r[0],8,2);if(!dest)return 0;
+        if(type==8)v=o->bias+r[2];
+        else if(type==1 || type==6 || type==7){
+            if(!resolve_symbol(o,r[1]>>32,&v))return 0;
+            if(type==1)v+=r[2];
+        }else return 0;
+        *(u64*)(u64)dest=v;
+    }
+    return 1;
+}
+static int load_object(Object *o,unsigned vol,unsigned node,unsigned size,const ElfHeader *e,unsigned *end){
+    if(*(const u32*)e!=0x464c457f || e->ident[4]!=2 || e->ident[5]!=1 || e->ident[6]!=1 ||
+       (e->type!=3 && (o!=objects || e->type!=2)) || e->machine!=62 || e->version!=1 ||
+       e->ehsize!=64 || e->phsize!=56 || !e->count || e->count>MAX_SEGMENTS ||
+       e->phoff>size || e->count*56u>size-e->phoff)return 0;
+    o->count=e->count;
+    if(fs_read_at(vol,node,e->phoff,(u8*)o->seg,e->count*56)<0)return 0;
+    unsigned base=(*end+65535)&~65535u;
+    o->bias=e->type==3?base:0;
+    int exec=0,loaded=0;
+    for(unsigned i=0;i<o->count;i++){
+        Segment *s=o->seg+i;
+        if(s->type!=1)continue;
+        if(s->file>s->mem || s->offset>size || s->file>size-s->offset)return 0;
+        if(!s->mem)continue;
+        if(s->va>=image_limit || (s->flags&3)==3 || ((s->va^s->offset)&4095))return 0;
+        u64 va=s->va+o->bias;
+        if(va<base || va>=image_limit || s->mem>image_limit-va)return 0;
+        if(!linux_image_segment(va-image_base,s->mem,s->flags))return 0;
+        if(s->file && fs_read_at(vol,node,s->offset,(u8*)(u64)(alias+va-image_base),s->file)<0)return 0;
+        if(va+s->mem>*end)*end=va+s->mem;
+        if(o==objects){
+            if(s->offset<=e->phoff && e->phoff+56u*e->count<=s->offset+s->file){
+                linux_phdr=va+e->phoff-s->offset;linux_phnum=e->count;
+            }
+            if((s->flags&1) && e->entry>=s->va && e->entry-s->va<s->file)exec=1;
+        }
+        loaded=1;
+    }
+    if(!loaded || (o==objects && !exec))return 0;
+    for(unsigned i=0;i<o->count;i++){
+        Segment *s=o->seg+i;
+        if(s->type!=2)continue;
+        if(s->file%16 || s->file>size || !(o->dynamic=checked(o,s->va,s->file,4)))return 0;
+        o->ndyn=s->file/16;
+        return parse_dynamic(o,vol,node,size,e);
+    }
+    return 1;
+}
+static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
+    linux_phdr=linux_phnum=0;
+    image_base=e->type==3?0x40000000:0x400000;
+    image_limit=e->type==3?0x42000000:0x1000000;
+    alias=linux_image_begin(image_base);if(!alias)return 0;
+    for(unsigned i=0;i<sizeof objects;i++)((volatile u8*)objects)[i]=0;
+    object_count=1;
+    unsigned end=image_base;
+    if(!load_object(objects,vol,inode,size,e,&end))return 0;
+    for(unsigned i=1;i<object_count;i++){
+        char path[80]="/Linux/lib/";unsigned j=0;
+        do{path[11+j]=objects[i].name[j];}while(objects[i].name[j++]);
+        u32 node;ElfHeader h;
+        if(fs_lookup(0,path,&node)<0 || fs_read_at(0,node,0,(u8*)&h,64)<0 ||
+           !load_object(objects+i,0,node,fs_size(0,node),&h,&end))return 0;
+    }
+    for(unsigned i=0;i<object_count;i++){
+        Object *o=objects+i;
+        if(!relocate(o,o->rela,o->relasz) || !relocate(o,o->plt,o->pltsz))return 0;
+    }
+    loaded_linux=((end+4095)&~4095u)-image_base;
+    loaded_kb=loaded_linux/1024;loaded_pe32=0;loaded_x64=0;load_error=0;win_load.active=0;
+    return e->entry+objects[0].bias;
+}
+// A Windows PE32 image is mapped at the fixed native 32-bit base. Absolute
+// addresses are fixed by base relocations; every import is redirected to a
+// generated stdcall thunk that calls int 0x30 with WIN32CALL and its index.
+static u8 win_hdr[4096];
+static u32 load_win_pe(unsigned vol,unsigned inode,unsigned size,u8 *dst,u32 base,u32 limit,u64 *pt,u8 *hdr,unsigned head,u32 pe){
+    (void)limit;
+    if(pe+24>head)return 0;
+    unsigned opt=pe+24;
+    if(opt+96>head || *(u16*)(hdr+opt)!=0x10b)return 0; // PE32 only
+    u32 imagebase=*(u32*)(hdr+opt+28);
+    u32 sectsize=*(u32*)(hdr+opt+32);
+    u32 sizeImage=*(u32*)(hdr+opt+56);
+    u32 sizeHeaders=*(u32*)(hdr+opt+60);
+    u32 subsystem=*(u16*)(hdr+opt+68);
+    u32 dirs=*(u32*)(hdr+opt+92);
+    u32 entryRva=*(u32*)(hdr+opt+16);
+    if(!sizeImage || sizeImage>WIN_IMAGE_LIMIT || sizeHeaders>head || sizeHeaders>sizeof win_hdr)return 0;
+    if((sectsize&4095) || !sectsize || (subsystem!=2 && subsystem!=3))return 0;
+    if(!entryRva || entryRva>=sizeImage)return 0;
+    u32 impRva=0,impSize=0,relRva=0,relSize=0;
+    if(dirs>1 && opt+112<=head){impRva=*(u32*)(hdr+opt+104);impSize=*(u32*)(hdr+opt+108);}
+    if(dirs>5 && opt+144<=head){relRva=*(u32*)(hdr+opt+136);relSize=*(u32*)(hdr+opt+140);}
+    unsigned nsect=*(u16*)(hdr+pe+6);
+    u32 shoff=opt+*(u16*)(hdr+pe+20);
+    if(!nsect || nsect>32 || shoff>head || nsect*40u>head-shoff)return 0;
+    for(unsigned k=0;k<sizeHeaders;k++)dst[k]=hdr[k];
+    u32 maxend=0;int entryOk=0;
+    for(unsigned i=0;i<nsect;i++){
+        const u8 *sh=hdr+shoff+40*i;
+        u32 vsize=*(u32*)(sh+8),rva=*(u32*)(sh+12),rawsize=*(u32*)(sh+16),rawptr=*(u32*)(sh+20),chars=*(u32*)(sh+36);
+        if(!(chars&0x000000e0))continue; // content sections (code/rdata/data/bss)
+        u32 mem=vsize>rawsize?vsize:rawsize;
+        if(!mem)continue;
+        if((rva&4095) || rva>=WIN_IMAGE_LIMIT || mem>WIN_IMAGE_LIMIT-rva)return 0;
+        if(rawsize>size || rawptr>size-rawsize)return 0;
+        if(rawsize && fs_read_at(vol,inode,rawptr,dst+rva,rawsize)<0)return 0;
+        if(entryRva>=rva && entryRva-rva<mem && (chars&0x20000000))entryOk=1;
+        u32 e=(rva+mem+4095)&~4095u;if(e>maxend)maxend=e;
+    }
+    if(!entryOk || !maxend)return 0;
+    // Apply base relocations (HIGHLOW) when loaded away from ImageBase.
+    u32 delta=base-imagebase;
+    if(delta){
+        if(!relRva || !relSize || relRva>=sizeImage || relSize>sizeImage-relRva || relSize<8)return 0;
+        u32 off=0;
+        while(off+8<=relSize){
+            u32 page=*(u32*)(dst+relRva+off),bs=*(u32*)(dst+relRva+off+4);
+            if(bs<8 || (bs&1) || bs>relSize-off)return 0;
+            for(u32 k=8;k+2<=bs;k+=2){
+                u16 e=*(u16*)(dst+relRva+off+k);
+                if(!e)continue;
+                if((e>>12)!=3)return 0;
+                u32 at=page+(e&4095);
+                if(at+4>sizeImage)return 0;
+                *(u32*)(dst+at)+=delta;
+            }
+            off+=bs;
+        }
+    }
+    u32 thunk_off=(maxend+4095)&~4095u;
+    u32 tva=base+thunk_off,iva=tva+0x1000;
+    u32 heapStart=(iva+0x800+15)&~15u;
+    if(heapStart+0x800>base+WIN_DATA_OFF)return 0;
+    unsigned n=0;
+    if(impRva){
+        if(impRva>=sizeImage || impSize>sizeImage-impRva)return 0;
+        for(u32 d=impRva;;d+=20){
+            if(d+20>sizeImage)return 0;
+            u32 oft=*(u32*)(dst+d),nameRva=*(u32*)(dst+d+12),ft=*(u32*)(dst+d+16);
+            if(!nameRva)break;
+            if(!ft)return 0;
+            u32 ti=oft?oft:ft;
+            for(u32 k=0;;k++){
+                if(ti+4*k+4>sizeImage || ft+4*k+4>sizeImage)return 0;
+                u32 val=*(u32*)(dst+ti+4*k);
+                if(!val)break;
+                if(n>=WIN_MAX_IMPORTS)return 0;
+                u32 nameVa=0,argbytes=0,flags=0;int handler=-1;
+                if(!(val&0x80000000u)){
+                    if(val+2>=sizeImage)return 0;
+                    u32 z=val+2;while(z<sizeImage && dst[z])z++;
+                    if(z>=sizeImage)return 0;
+                    handler=win32_api_lookup((const char*)(dst+val+2),&argbytes,&flags);
+                    nameVa=base+val+2;
+                }
+                u32 tv=tva+n*16;u8 *t=dst+thunk_off+n*16;
+                t[0]=0xB8;*(u32*)(t+1)=WIN32CALL;
+                t[5]=0xB9;*(u32*)(t+6)=n;
+                t[10]=0xCD;t[11]=0x30;
+                t[12]=0xC2;*(u16*)(t+13)=(u16)argbytes;
+                u8 *m=dst+(thunk_off+0x1000+n*16);
+                *(u32*)(m+0)=nameVa;*(u32*)(m+4)=(u32)handler;*(u32*)(m+8)=argbytes;*(u32*)(m+12)=flags;
+                *(u32*)(dst+ft+4*k)=tv;
+                n++;
             }
         }
     }
-    if(!exec)return 0;
-    // Locate PT_DYNAMIC, if any.
-    u32 dynp=0;
+    // Special return thunk: if the PE entry point returns, terminate cleanly.
     {
-        Segment seg[24];
-        if(fs_read_at(vol,inode,e->phoff,(void*)seg,e->count*56)>=0)
-            for(unsigned i=0;i<e->count;i++){
-                Segment *p=seg+i;
-                if(p->type==2){dynp=dst+(u32)(p->va+main.bias-0x400000);break;}
-            }
+        unsigned si=WIN_MAX_IMPORTS;u8 *t=dst+thunk_off+si*16;
+        t[0]=0xB8;*(u32*)(t+1)=WIN32CALL;t[5]=0xB9;*(u32*)(t+6)=si;
+        t[10]=0xCD;t[11]=0x30;t[12]=0xC2;*(u16*)(t+13)=0;
+        u8 *m=dst+(thunk_off+0x1000+si*16);
+        *(u32*)(m+0)=0;*(u32*)(m+4)=0xfffffffeu;*(u32*)(m+8)=0;*(u32*)(m+12)=0;
     }
-    if(!dynp){
-        loaded_linux=end;loaded_kb=end/1024;loaded_pe32=0;load_error=0;
-        return (u32)(e->entry+main.bias);
+    // Read-only sections stay read-only at ring 3 after patching the IAT.
+    for(unsigned i=0;i<nsect;i++){
+        const u8 *sh=hdr+shoff+40*i;
+        u32 vsize=*(u32*)(sh+8),rva=*(u32*)(sh+12),rawsize=*(u32*)(sh+16),chars=*(u32*)(sh+36);
+        if(!(chars&0x000000e0) || (chars&0x80000000))continue;
+        u32 mem=vsize>rawsize?vsize:rawsize;
+        for(u32 j=rva;j<rva+mem;j+=4096)if(pt)pt[j>>12]&=~2ULL;
     }
-    // Resolve DT_NEEDED libraries, then relocate everything.
-    DynInfo di; char needed[4][48]; unsigned nneed=0;
-    main.nsym=0; parse_dyn(&main,dynp,&di,needed,&nneed);
-    ndynlib=0;
-    u32 cursor=0x400000+((end+0xffff)&~0xffffu);
-    for(unsigned n=0;n<nneed;n++){
-        char path[96]="/Linux/lib/"; unsigned j=11;
-        for(unsigned k=0;needed[n][k]&&j<sizeof path-1;k++)path[j++]=needed[n][k];
-        path[j]=0;
-        u32 li; if(fs_lookup(0,path,&li)<0)return 0;
-        u32 lsz=fs_size(0,li); static u8 lhdr[64];
-        if(lsz<64||fs_read_at(0,li,0,lhdr,64)<0)return 0;
-        ElfHeader *le=(ElfHeader*)lhdr;
-        DynLib *lib=dynlib+ndynlib;
-        u32 lend=0;
-        if(!load_segments(0,li,lsz,le,dst,0,cursor,lib,&lend))return 0;
-        lib->nsym=dynsym_count(0,li,lsz,le);
-        // The library's own dynamic table.
-        Segment seg[24]; u32 ldynp=0;
-        if(fs_read_at(0,li,le->phoff,(void*)seg,le->count*56)>=0)
-            for(unsigned i=0;i<le->count;i++){Segment *p=seg+i;if(p->type==2){ldynp=dst+(u32)(p->va+lib->bias-0x400000);break;}}
-        unsigned nn2=0; DynInfo ldi; char lneed[4][48];
-        if(ldynp)parse_dyn(lib,ldynp,&ldi,lneed,&nn2);
-        ndynlib++;
-        if(ldynp && !do_relocs(lib,ldi.rela,ldi.relasz))return 0;
-        cursor=0x400000+((lend+0xffff)&~0xffffu);
-    }
-    main.nsym=dynsym_count(vol,inode,size,e);
-    if(!do_relocs(&main,di.jmprel,di.pltrelsz))return 0;
-    if(!do_relocs(&main,di.rela,di.relasz))return 0;
-    loaded_linux=end;loaded_kb=end/1024;loaded_pe32=0;loaded_x64=0;load_error=0;
-    return (u32)(e->entry+main.bias);
+    win_load.active=1;win_load.image_end=maxend;win_load.thunk_va=tva;win_load.imports_va=iva;
+    win_load.import_count=n;win_load.heap_start=heapStart;win_load.heap_end=base+WIN_DATA_OFF;
+    win_load.data_va=base+WIN_DATA_OFF;
+    loaded_kb=(maxend+1023)/1024;loaded_pe32=1;loaded_x64=0;loaded_linux=0;load_error=0;
+    return base+entryRva;
 }
 u32 load_module(const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
     return load_volume(0,path,dest,base,limit,pt);
 }
 u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
-    loaded_linux=0;loaded_x64=0;load_error=1;
+    loaded_linux=0;loaded_x64=0;loaded_pe32=0;load_error=1;win_load.active=0;
     u32 inode;
     if(fs_lookup(vol,path,&inode)<0)return 0;
     u32 size=fs_size(vol,inode);
     static u8 hdr[64];
     // Existing file with an invalid or unsupported image.
     load_error=2;
-    if(size<64 || size>16u*1024*1024)return 0;
+    if(size<64 || size>32u*1024*1024)return 0;
     if(fs_read_at(vol,inode,0,hdr,64)<0)return 0;
     const u32 *h=(const u32*)hdr;
-    if(h[0]==0x464c457f && pt && limit==0x200000){
+    if(h[0]==0x464c457f && pt && limit==0x3e0000){
         load_error=3;
-        u32 entry=load_elf(vol,inode,size,(void*)hdr,dest,pt);
+        u32 entry=load_elf(vol,inode,size,(void*)hdr);
         if(entry)logline(path);
         return entry;
     }
@@ -244,29 +349,44 @@ u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *p
         if(fs_read_at(vol,inode,4096,(void*)(dest+4096),file-4096)<0)return 0;
         for(unsigned i=file;i<mem;i++)*(u8*)(dest+i)=0;
         if(pt)for(unsigned i=0;i<rw;i+=4096)pt[i>>12]&=~2ULL;
-        loaded_kb=(mem+1023)/1024;loaded_pe32=0;loaded_x64=(h[0]==0x32585453);load_error=0;
+        loaded_kb=(mem+1023)/1024;loaded_pe32=0;loaded_x64=(h[0]==0x32585453);loaded_linux=0;load_error=0;win_load.active=0;
         logline(path);return base+entry;
     }
-    // Compatibility for previously distributed Statky client binaries only.
+    // Statky legacy PE32 clients (ImageBase == base, no imports) and native
+    // Windows PE32 executables (relocated to base, imports routed to thunks).
     if(!pt)return 0;
     u32 pe=*(u32*)(hdr+60);
     if(hdr[0]!='M' || hdr[1]!='Z' || pe>size-24 || (pe&3))return 0;
-    // Header copy: DOS header + PE header + optional header + section table.
-    // 2 KiB is far more than any module here needs and still O(1).
+    u32 head=size<sizeof win_hdr?size:sizeof win_hdr;
+    if(pe+26>head)return 0;
+    if(fs_read_at(vol,inode,0,win_hdr,head)<0)return 0;
+    if(*(u32*)(win_hdr+pe)!=0x4550)return 0;
+    u16 mach=*(u16*)(win_hdr+pe+4);
+    unsigned opt=pe+24,magic=*(u16*)(win_hdr+opt);
+    int pe64=magic==0x20b;
+    unsigned optional=*(u16*)(win_hdr+pe+20);
+    if(optional<(pe64?128u:112u) || optional>head-opt)return 0;
+    if(pe64!=(mach==0x8664) || (mach!=0x14c && mach!=0x8664) || !(magic==0x10b || pe64))return 0;
+    u32 imagebase=*(u32*)(win_hdr+opt+(pe64?24:28));
+    u32 dirN=*(u32*)(win_hdr+opt+(pe64?108:92));
+    u32 impRva=0,impSz=0;
+    if(dirN>1 && opt+(pe64?112:96)+16<=head){
+        u32 db=opt+(pe64?112:96);impRva=*(u32*)(win_hdr+db+8);impSz=*(u32*)(win_hdr+db+12);
+    }
+    if(magic==0x10b && mach==0x14c && (imagebase!=base || (impRva && impSz))){
+        u32 we=load_win_pe(vol,inode,size,(u8*)dest,base,limit,pt,win_hdr,head,pe);
+        if(we){logline(path);return we;}
+        load_error=2;return 0;
+    }
     static u8 buf[2048];
-    u32 head=size<sizeof buf?size:sizeof buf;
+    if(head>sizeof buf)head=sizeof buf;
     if(pe+26>head)return 0;
     if(fs_read_at(vol,inode,0,buf,head)<0)return 0;
     if(*(u32*)(buf+pe)!=0x4550)return 0;
-    u16 mach=*(u16*)(buf+pe+4);
-    unsigned opt=pe+24,magic=*(u16*)(buf+opt);
-    int pe64=magic==0x20b;
-    unsigned optional=*(u16*)(buf+pe+20);
-    if(optional<(pe64?128u:112u) || optional>head-opt)return 0;
-    if(pe64!=(mach==0x8664) || (mach!=0x14c && mach!=0x8664) || !(magic==0x10b || pe64))return 0;
     if(*(u32*)(buf+opt+(pe64?24:28))!=base || *(u32*)(buf+opt+32)!=4096 ||
        *(u32*)(buf+opt+56)>limit || *(u32*)(buf+opt+60)<2 ||
-       *(u32*)(buf+opt+(pe64?108:92))<2 || *(u32*)(buf+opt+(pe64?108:92)+12)!=0)
+       dirN<2 || (*(u32*)(buf+opt+(pe64?108:92))>=2 &&
+       *(u32*)(buf+opt+(pe64?112:96)+12)!=0))
         return 0;
     unsigned entry=*(u32*)(buf+opt+16),n=*(u16*)(buf+pe+6),s=pe+24+*(u16*)(buf+pe+20),end=4096,ok=0;
     if(n>32 || s>head || n*40>head-s)return 0;
