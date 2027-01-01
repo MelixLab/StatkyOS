@@ -1,116 +1,63 @@
-// Desktop.stx — the desktop shell. It owns only the wallpaper and the taskbar
-// and paints them into the shared BACK buffer. Every window, border, dock and
-// flyout is drawn by the render process (Prism.stx), so ending this process
-// never stops application rendering.
+// Desktop.stx — the desktop shell. It paints the wallpaper into the shared
+// BACK buffer. Windows, hairlines, the floating glass dock, status capsule and
+// flyouts are composed by Prism.stx above this layer.
 #include "ui.h"
+#include "wallpaper_data.h"
 static u32 *const back=(void*)BACK;
 static Stats st;
 static int sw=WIDTH,sh=HEIGHT,theme;
-static unsigned lastClk;
-static Clock clk;
-static int clkOk;
-static void blit(u32 *to,const u32 *from,unsigned n){
-    asm volatile("rep movsl":"+D"(to),"+S"(from),"+c"(n)::"memory");
+static u32 rgb565(unsigned short p){
+    unsigned r=(p>>11)&31,g=(p>>5)&63,b=p&31;
+    r=(r<<3)|(r>>2);g=(g<<2)|(g>>4);
+    b=(b<<3)|(b>>2);
+    return (r<<16)|(g<<8)|b;
 }
-static int text_w(const char *s,int zh,int asc){
-    int w=0;
-    for(;*s;s++){u8 c=(u8)*s;if((c&0xc0)==0x80)continue;w+=c>=0x80?zh:asc;}
-    return w;
-}
-// Cache a low-resolution blur while the wallpaper is still unobscured.
-// Clock and network refreshes must never resample the painted taskbar.
-enum { MICA_STEPS=32, BAR_HEIGHT=52 };
-static u32 tint[MICA_STEPS+1];
-static void sample_wallpaper(void){
-    for(int i=0;i<=MICA_STEPS;i++){
-        unsigned r=0,g=0,b=0;
-        for(int j=0;j<8;j++)for(int k=-4;k<4;k++){
-            int x=clamp(i*sw/MICA_STEPS+k*sw/48,0,sw-1);
-            int y=sh-1-j*sh/20;
-            u32 c=back[y*sw+x];
-            r+=c>>16&255;g+=c>>8&255;b+=c&255;
-        }
-        tint[i]=((r/64)<<16)|((g/64)<<8)|(b/64);
-    }
-}
+// Original OpenHarmony-inspired "space light" wallpapers: airy ice prism for
+// the light theme, deep luminous glass loop for the dark theme. Stored as a
+// compact 480x300 RGB565 source and bilinearly upscaled to any panel size.
 static void wallpaper(void){
-    for(int x=0;x<sw;x++){
-        int vx=x*WIDTH/sw,u=vx-870,v=vx-220;
-        int a=108+u*u/1950,b=290*256-(vx-440)*(vx-440)*256/2000;
-        int c=460*256-v*v*256/2360,d=470*256+(vx-1050)*(vx-1050)*256/3100;
-        u32 top=mix(theme?0x267877:0xa5ccff,theme?0xcdf2c4:0xe5f5ff,x*256/sw);
-        for(int y=0;y<sh;y++){
-            int vy=y*HEIGHT/sh;
-            u32 col=mix(top,theme?0xaee9cf:0xddf1ff,y*256/sh);
-            int z=vy-a;
-            if(z>0)col=mix(col,theme?0x72cac1:0x85caff,clamp(z*3,0,240));
-            z=vy*256-b;
-            if(z>0)col=mix(col,mix(theme?0xc2f4d8:0xbeedff,theme?0x36a6a8:0x2184ec,clamp(z/128+vx/12,0,256)),clamp(z,0,256));
-            z=vy*256-c;
-            if(z>0)col=mix(col,mix(theme?0x80ded2:0x4fb8ff,theme?0x11627d:0x0749c6,clamp(z/256+vx/7,0,256)),clamp(z,0,256));
-            z=vy*256-d;
-            if(z>0)col=mix(col,mix(theme?0x32b3ad:0x1479ea,theme?0x12435e:0x07288a,clamp(z/256+vx/8,0,256)),clamp(z,0,256));
-            back[y*sw+x]=col;
+    const unsigned short *src=theme?wall_dark_px:wall_light_px;
+    for(int y=0;y<sh;y++){
+        int fy=y*WALL_H*256/sh;
+        int y0=fy>>8,wy=fy&255;
+        if(y0>=WALL_H-1){y0=WALL_H-1;wy=0;}
+        int y1=y0<WALL_H-1?y0+1:y0;
+        const unsigned short *s0=src+y0*WALL_W,*s1=src+y1*WALL_W;
+        for(int x=0;x<sw;x++){
+            int fx=x*WALL_W*256/sw;
+            int x0=fx>>8,wx=fx&255;
+            if(x0>=WALL_W-1){x0=WALL_W-1;wx=0;}
+            int x1=x0<WALL_W-1?x0+1:x0;
+            u32 c00=rgb565(s0[x0]),c10=rgb565(s0[x1]);
+            u32 c01=rgb565(s1[x0]),c11=rgb565(s1[x1]);
+            int r=((int)(c00>>16&255)*(256-wx)+(int)(c10>>16&255)*wx)>>8;
+            int g=((int)(c00>>8&255)*(256-wx)+(int)(c10>>8&255)*wx)>>8;
+            int b=((int)(c00&255)*(256-wx)+(int)(c10&255)*wx)>>8;
+            int r1=((int)(c01>>16&255)*(256-wx)+(int)(c11>>16&255)*wx)>>8;
+            int g1=((int)(c01>>8&255)*(256-wx)+(int)(c11>>8&255)*wx)>>8;
+            int b1=((int)(c01&255)*(256-wx)+(int)(c11&255)*wx)>>8;
+            r=(r*(256-wy)+r1*wy)>>8;
+            g=(g*(256-wy)+g1*wy)>>8;
+            b=(b*(256-wy)+b1*wy)>>8;
+            back[y*sw+x]=(u32)(r<<16|g<<8|b);
         }
     }
-    sample_wallpaper();
-}
-static void clock_text(char *out){
-    // Prefer the internet clock (NTP) when synced; fall back to the RTC.
-    if(st.netTimeOk){
-        unsigned t=st.netTime,hh=t/3600%24,mm=t/60%60;
-        out[0]='0'+hh/10;out[1]='0'+hh%10;out[2]=':';
-        out[3]='0'+mm/10;out[4]='0'+mm%10;out[5]=0;
-        return;
-    }
-    if(clkOk){
-        out[0]='0'+clk.hour/10;out[1]='0'+clk.hour%10;out[2]=':';
-        out[3]='0'+clk.minute/10;out[4]='0'+clk.minute%10;out[5]=0;
-    }else{
-        unsigned t=st.uptime/100,hh=t/3600,mm=t/60%60;
-        out[0]='0'+hh/10%10;out[1]='0'+hh%10;out[2]=':';
-        out[3]='0'+mm/10;out[4]='0'+mm%10;out[5]=0;
-    }
-}
-static int status_net_rect_x(void){return sw-18-STATUS_W+6;}
-static void taskbar(void){
-    // No full-width taskbar strip: the clock/network tray lives in its own
-    // floating frosted pill at the bottom-right, matching the detached dock.
-    int sx=sw-18-STATUS_W, sy=sh-DOCK_BOTTOM-STATUS_H;
-    ui_border_rect(sx,sy,STATUS_W,STATUS_H,16,0xf8fafc,0xcfdae8);
-    char tb[16];clock_text(tb);
-    // ':' advances 4px, the other glyphs 8px: subtract the 4px overcount.
-    int tw=text_w(tb,14,8)-4;
-    int tx=sx+STATUS_W-14-tw;
-    label(tx+2,sy+(STATUS_H-18)/2,tb,INK,0);
-    int id=19;
-    if(st.netPresent)id=st.netLink?20:18;
-    icon(status_net_rect_x()+12,sy+12,id,20);
-}
-static unsigned net_sig(void){
-    return (st.netPresent?1u:0)|(st.netLink?2u:0)|((unsigned)st.netSpeed<<2)|(st.netTimeOk?0x80000000u:0);
 }
 void app(void){
     call(QUERY,(u32)&st);
     sw=st.screenW?st.screenW:WIDTH;sh=st.screenH?st.screenH:HEIGHT;
     target(back,sw,sh);
     theme=st.theme&1;
-    wallpaper();taskbar();
+    wallpaper();
     call(COMMIT,(u32)BACK);
-    unsigned sig=~1u,netSig=~1u;
-    unsigned lastMin=~0u;
     for(;;){
         call(QUERY,(u32)&st);
         int dirty=0;
-        if((int)(st.theme&1)!=theme){theme=st.theme&1;target(back,sw,sh);wallpaper();dirty=1;}
+        if((int)(st.theme&1)!=theme){theme=st.theme&1;dirty=1;}
         if(st.screenW && ((int)st.screenW!=sw || (int)st.screenH!=sh)){
-            sw=st.screenW;sh=st.screenH;target(back,sw,sh);wallpaper();dirty=1;
+            sw=st.screenW;sh=st.screenH;target(back,sw,sh);dirty=1;
         }
-        unsigned f=((unsigned)st.wm.focus<<1)|(st.netTimeOk?0x80000000u:0);
-        unsigned min=(st.netTimeOk?st.netTime:st.uptime/100)/60;
-        if(!clkOk || st.uptime-lastClk>=100){if(!call(CLOCK,(u32)&clk))clkOk=1;lastClk=st.uptime;dirty=1;}
-        if(f!=sig || net_sig()!=netSig || min!=lastMin){sig=f;netSig=net_sig();lastMin=min;dirty=1;}
-        if(dirty){taskbar();call(COMMIT,(u32)BACK);}
+        if(dirty){wallpaper();call(COMMIT,(u32)BACK);}
         call(WAIT,0);
     }
 }

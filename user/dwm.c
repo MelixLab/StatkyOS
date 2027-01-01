@@ -204,6 +204,8 @@ static void date_text(char *out){
 // frosted app island, both detached from the screen edges like macOS.
 #define DOCK_GAP 14
 #define DOCK_PAD 10
+#define DOCK_RADIUS 24
+#define STATUS_RADIUS 22
 static int dock_top_y(void){return sh-DOCK_BOTTOM-DOCK_H;}
 static int dock_step(void){
     int avail=sw-68-DOCK_GAP-20-24;
@@ -294,8 +296,7 @@ static void render_netmenu(void){
     frameOwner=-1;
 }
 static void render_status(void){
-    // The desktop shell paints the floating status island into BACK; the
-    // compositor adds hover affordances after windows are composed.
+    // Hover affordances are composited after the glass capsule below.
     char tb[16];clock_text(tb,0);
     int tw=text_w(tb,14,8)-4;
     int tx=status_x()+STATUS_W-14-tw;
@@ -305,6 +306,19 @@ static void render_status(void){
     if(h)box(tx,sy+STATUS_H-7,tw,2,1,BLUE);
     int nh=netHot=hit(mx,my,nx,sy+4,nw,36);
     if(nh)box(nx+10,sy+STATUS_H-7,24,2,1,BLUE);
+}
+// Floating frosted status capsule, composed above windows like the dock.
+static void render_status_panel(void){
+    int sx=status_x(),sy=status_y();
+    sk_glass_panel(sx,sy,STATUS_W,STATUS_H,STATUS_RADIUS,154,0xc7d6ea);
+    char tb[16];clock_text(tb,0);
+    int tw=text_w(tb,14,8)-4;
+    int tx=sx+STATUS_W-14-tw;
+    label(tx+2,sy+(STATUS_H-18)/2,tb,INK,0);
+    int id=19;
+    if(st.netPresent)id=st.netLink?20:18;
+    icon(status_net_rect_x()+12,sy+12,id,20);
+    render_status();
 }
 static int cursorOn;
 static void cursor(int draw){
@@ -768,10 +782,10 @@ static void render_desktop(void){
     int sx=dock_sys_x(),swd=dock_sys_w(),ax=dock_app_x(),aw=dock_app_w();
     // Two independent frosted capsules, detached from the bottom edge and
     // separated by a small gap: system launcher island + application island.
-    draw_window_shadow(sx,by,swd,DOCK_H,16,0,170);
-    draw_window_shadow(ax,by,aw,DOCK_H,16,0,160);
-    sk_glass_panel(sx,by,swd,DOCK_H,16,196,0xcfdae8);
-    sk_glass_panel(ax,by,aw,DOCK_H,16,188,0xcfdae8);
+    draw_window_shadow(sx,by,swd,DOCK_H,DOCK_RADIUS,0,170);
+    draw_window_shadow(ax,by,aw,DOCK_H,DOCK_RADIUS,0,160);
+    sk_glass_panel(sx,by,swd,DOCK_H,DOCK_RADIUS,156,0xc7d6ea);
+    sk_glass_panel(ax,by,aw,DOCK_H,DOCK_RADIUS,150,0xc7d6ea);
     int size=clamp(dock_step()-10,24,36),tile=44;
     int cy=by+DOCK_H/2;
     for(int i=0;i<dockCount;i++){
@@ -800,6 +814,7 @@ static void render_desktop(void){
         box(tx,ty,w,33,11,0x17233b);
         label(tx+13,ty+5,title_of(id),WHITE,0);
     }
+    render_status_panel();
 }
 // Control centre flyout. Drawn into `frame` first, then composited onto the
 // canvas with a slide-up + fade animation as it opens and closes.
