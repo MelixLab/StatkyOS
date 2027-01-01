@@ -141,6 +141,12 @@ static void line(int x,int y,int a,int b,u32 c){
         else{blend(u>>8,v>>8,c,256-(u&255));blend((u>>8)+1,v>>8,c,u&255);}
     }
 }
+// Shared caption glyphs: 1px minimise rule and 10px close cross inside the
+// right-hand 92px zone used by DWM and by custom-chrome apps (Browser, Terminal).
+static void caption_controls(int w,int cy,u32 ink){
+    box(w-77,cy,12,1,0,ink);
+    for(int j=-5;j<=5;j++){dot(w-29+j,cy+j,ink);dot(w-29+j,cy-j,ink);}
+}
 static int last_glyph_cp=32;
 static int cjk_find(unsigned cp){
     const u8 *f=fontcjk;int n=*(const int*)f;const u16 *keys=(const u16*)(f+4);
@@ -369,22 +375,27 @@ static void nav_icon(int x,int y,int id,u32 c){
         int ex=id?56:104,mx=id?104:56;
         nav_line(x,y,ex,32,mx,80,c,7);
         nav_line(x,y,mx,80,ex,128,c,7);
-        return;
     }
-    if(id==2){                 // up one level
-        nav_line(x,y,80,136,80,36,c,7);
-        nav_line(x,y,32,84,80,36,c,7);
-        nav_line(x,y,80,36,128,84,c,7);
-        return;
-    }
-    // Refresh: 1.5px open ring with a clockwise arrowhead, same stroke weight.
+}
+// Reload / loading control on the same 20x20 grid as the nav chevrons.
+// spin < 0 draws the idle circular reload arrow; spin >= 0 draws a rotating
+// 270-degree progress arc for an in-flight load.
+static void nav_reload(int x,int y,u32 c,int spin){
     static const short cs[15]={0,-265,-512,-724,-887,-989,-1024,-989,-887,-724,-512,-265,0,265,512};
     static const short sn[15]={1024,989,887,724,512,265,0,-265,-512,-724,-887,-989,-1024,-989,-887};
     int px[15],py[15];
-    for(int k=0;k<15;k++){px[k]=80+((cs[k]*48)>>10);py[k]=80-((sn[k]*48)>>10);}
-    for(int k=0;k<14;k++)nav_line(x,y,px[k],py[k],px[k+1],py[k+1],c,6);
-    nav_line(x,y,116,28,95,17,c,6);
-    nav_line(x,y,116,28,93,41,c,6);
+    if(spin<0){
+        for(int k=0;k<15;k++){px[k]=80+((cs[k]*48)>>10);py[k]=80-((sn[k]*48)>>10);}
+        for(int k=0;k<14;k++)nav_line(x,y,px[k],py[k],px[k+1],py[k+1],c,6);
+        nav_line(x,y,116,28,95,17,c,6);
+        nav_line(x,y,116,28,93,41,c,6);
+        return;
+    }
+    static const short cc[16]={1024,924,707,383,0,-383,-707,-924,-1024,-924,-707,-383,0,383,707,924};
+    static const short ss[16]={0,383,707,924,1024,924,707,383,0,-383,-707,-924,-1024,-924,-707,-383};
+    for(int k=0;k<16;k++){px[k]=80+((cc[k]*46)>>10);py[k]=80-((ss[k]*46)>>10);}
+    int st=spin&15;
+    for(int k=0;k<12;k++)nav_line(x,y,px[(st+k)&15],py[(st+k)&15],px[(st+k+1)&15],py[(st+k+1)&15],c,6);
 }
 
 static inline const char *volume_title(unsigned v){

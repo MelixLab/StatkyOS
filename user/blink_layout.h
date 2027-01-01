@@ -1045,6 +1045,7 @@ extern size_t ns_heap_used(void);extern size_t ns_malloc_live,ns_malloc_total,ns
 static unsigned ns_dbg_h_parse,ns_dbg_h_sheet;
 static int wd_render_blink(WdPage *p,const char *html,const char *css,unsigned csslen){
     if(!html)return 0;
+    p->title[0]=0;
     ns_aux_free();
     ns_js_warn[0]=0;
     ns_arena_used=0;memset(&ns_parse,0,sizeof ns_parse);
@@ -1070,6 +1071,9 @@ static int wd_render_blink(WdPage *p,const char *html,const char *css,unsigned c
     ns_body=ns_find_tag(ns_parse.doc,"body",0);
     NNode *title=ns_find_tag(ns_parse.doc,"title",0);
     if(title){char tb[64];int tl=0;memset(tb,0,sizeof tb);ns_title_collect(title,tb,64,&tl);if(tl){int n=0;for(;n<tl&&n<63;n++)p->title[n]=tb[n];p->title[n]=0;}}
+    if(!p->title[0] && ns_parse.title_set){
+        int n=0;for(;ns_parse.title[n] && n<63;n++)p->title[n]=ns_parse.title[n];p->title[n]=0;
+    }
     ns_handler_ptr=&ns_sel_handler;
     memset(&ns_media,0,sizeof ns_media);ns_media.type=CSS_MEDIA_SCREEN;
     ns_media.width=css_int_to_fixed(NS_VIEW_W);ns_media.height=css_int_to_fixed(NS_VIEW_H);

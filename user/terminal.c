@@ -1122,7 +1122,7 @@ static void submit(void){
     if(exitReq){exitReq=0;out("会话继续运行。",0);}
     prompt_line();
 }
-#define TABH 38
+#define TABH UI_TITLE_H
 #define PADX 16
 #define PADY 10
 static int hist_rows(void){
@@ -1138,16 +1138,15 @@ static void paint(void){
     if(tw>AW-100)tw=AW-100;
     box(tx,0,tw,TABH,0,0x252526);
     box(tx,0,tw,1,0,0x3c3c3c);
-    lib_icon(tx+14,11,IL_TERMINAL,18,0xd4d4d4);
-    mono_text(tx+40,9,"Statky 终端",0xf2f2f2);
+    lib_icon(tx+14,14,IL_TERMINAL,18,0xd4d4d4);
+    mono_text(tx+40,13,"Statky 终端",0xf2f2f2);
     int cx=tx+tw-22,cy=TABH/2;
     for(int j=-4;j<=4;j++){dot(cx+j,cy+j,0xb0b0b0);dot(cx+j,cy-j,0xb0b0b0);}
     box(tx+tw-1,0,1,TABH,0,0x101010);
     box(0,TABH,AW,1,0,0x2b2b2b);
     // Window controls on the right of the strip (dwm maps clicks here to
-    // minimise / close): minimise then close.
-    box(AW-86,TABH/2-1,12,2,0,0xd4d4d4);
-    {int qx=AW-23,qy=TABH/2;for(int j=-5;j<=5;j++){dot(qx+j,qy+j,0xd4d4d4);dot(qx+j,qy-j,0xd4d4d4);}}
+    // minimise / close): same glyph geometry as the standard DWM caption.
+    caption_controls(AW,TABH/2,0xd4d4d4);
 
     // Console: fills the current client width; rows follow the window height.
     int top=TABH+PADY;

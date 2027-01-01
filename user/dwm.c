@@ -792,13 +792,14 @@ static int cursor_role_at(int x,int y){
             // Terminal / browser draw their own top strip instead of a DWM
             // caption.  Their right end keeps the window controls and the
             // empty strip drags the window; everything else is app-defined.
-            if(top==10 && ly<38){
+            if(top==10 && ly<UI_TITLE_H){
                 if(lx>=p->w-50 || lx>=p->w-92)return CF_LINK;
                 return CF_MOVE;
             }
-            if(browser_win(p) && ly<36){
+            if(browser_win(p) && ly<UI_TITLE_H){
                 if(lx>=p->w-50 || lx>=p->w-92)return CF_LINK;
-                if(lx>=676)return CF_MOVE;
+                unsigned dragFrom=st.styleDrag[top];
+                if(dragFrom>0 && lx>=(int)dragFrom && lx<p->w-92)return CF_MOVE;
             }
             int ar=app_cursor_role(top,lx,ly);
             if(ar>=0)return ar;
@@ -1282,10 +1283,7 @@ static void draw_window(int i,Window *cover){
         u32 ink=INK;
         draw_app(16,11,i,24);
         label(49,11,title_of(i),ink,1);
-        box(w-77,23,12,1,0,ink);
-        for(int j=-5;j<=5;j++){
-            dot(w-29+j,23+j,ink);dot(w-29+j,23-j,ink);
-        }
+        caption_controls(w,UI_TITLE_H/2,ink);
         // Keep each application's original title-bar grammar: only fused
         // surfaces and the file viewer ask for a hairline under the title.
         if((fused && i!=5) || i==7)box(0,45,w,1,0,LINE);
@@ -2032,7 +2030,7 @@ static void click(void){
         int ch=chrome_h(p);
         x=x*p->w/win_w(p);y=y*(p->h+ch)/win_h(p);
         open_window(i);
-        if(i==10 && y<38){
+        if(i==10 && y<UI_TITLE_H){
             // The Terminal's tab strip is its title bar: drag, minimise, close.
             if(x>=p->w-50)close_window(i);
             else if(x>=p->w-92)minimize_window(i);
@@ -2042,7 +2040,7 @@ static void click(void){
                 if(dbl)toggle_max(i);
                 else if(!p->max){drag=i;dx=mx-win_x(p);dy=my-win_y(p);}
             }
-        }else if(browser_win(p) && y<36){
+        }else if(browser_win(p) && y<UI_TITLE_H){
             // Edge-style immersive tab strip: the app draws the tabs and its
             // controls itself and reports where the empty strip begins
             // (styleDrag). Everything right of the last tab drags the window.
