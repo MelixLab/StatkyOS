@@ -66,9 +66,19 @@ static u8 device(int vol){return (vol&1)?0xf0:0xe0;}
 // a sequential transfer is limited by per-command overhead, not by the drive.
 static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
     if(iso_mode()){
-        if(vol || write)return 0;
+        if(vol)return 0;
         u32 total=*(volatile u32*)0x508;
         if(lba>=total || count>total-lba)return 0;
+        // The ISO payload is copied into RAM by the boot loader and mapped
+        // writable at ISO_WINDOW, so writes update the in-memory volume for
+        // this boot session instead of failing on the read-only CD image.
+        u8 *disk=(u8*)(ISO_WINDOW+lba*512u);
+        if(write){
+            const u8 *src=(const u8*)buf;
+            for(u32 i=0;i<count*512u;i++)disk[i]=src[i];
+            sectors+=count;
+            return 1;
+        }
         const volatile u8 *src=(const volatile u8*)(ISO_WINDOW+lba*512u);
         u8 *dst=(u8*)buf;
         for(u32 i=0;i<count*512u;i++)dst[i]=src[i];
@@ -182,7 +192,15 @@ static void migrate_attrs(VolumeState *v,int vol){
             n->owner=0;
             n->mode=(u8)FM_DEFAULT;
             n->flags=0;
-            if(vol==0 && i!=0 && under_system(v,i))n->flags=IF_PROTECTED;
+            if(vol==0 && i!=0 && under_system(v,i)){
+                // /System is protected from ordinary users, but administrators
+                // may install new pointer packages into /System/Cursors (the
+                // shipped theme folders inside stay protected).
+                int cursorsDir=n->type==TYPE_DIR && streq(n->name,"Cursors") &&
+                    n->parent<INODES && streq(v->inode[n->parent].name,"System") &&
+                    v->inode[n->parent].parent==0;
+                n->flags=cursorsDir?0:IF_PROTECTED;
+            }
             if(vol==1 && n->type==TYPE_DIR)n->mode|=(FM_WRITE<<4);
         }
     }
@@ -429,6 +447,62 @@ int fs_write(int vol,u32 inode,const void *src,u32 size){
         u32 off=b*512,n2=size-off>512?512:size-off;
         copyb(tmp,(const u8*)src+off,n2);
         if(!vol_write(vol,first+b,tmp))return -1;
+    }
+    if(!write_inode_block(vol,(int)inode))return -1;
+    if(!flush_bitmap(vol))return -1;
+    return (int)size;
+}
+// Write a byte range into a file at an explicit offset, extending the
+// contiguous extent when needed. FSWRITE uses this when offset != 0 so a
+// caller can stream a large file in 4 KiB chunks.
+int fs_write_at(int vol,u32 inode,u32 off,const void *src,u32 size){
+    if(vol<0 || vol>=IDE_SLOTS || !vols[vol].present || inode>=INODES)return -1;
+    if(off>0x7fffffffu || size>0x7fffffffu-off)return -1;
+    VolumeState *v=&vols[vol];
+    Inode *n=&v->inode[inode];
+    if(n->type!=TYPE_FILE)return -1;
+    if(!size)return 0;
+    u32 oldSize=n->size,oldBlocks=n->blocks,oldFirst=n->first;
+    u32 end=off+size,newSize=end>oldSize?end:oldSize;
+    u32 need=(newSize+511)/512;
+    if(need>oldBlocks){
+        int extended=0;
+        if(oldFirst && oldBlocks && oldFirst+need<=v->sb.blocks){
+            int free=1;
+            for(u32 b=oldBlocks;b<need;b++)
+                if(bit_get(v->bitmap,oldFirst+b)){free=0;break;}
+            if(free){
+                mark_run(vol,oldFirst+oldBlocks,need-oldBlocks,1);
+                n->blocks=need;extended=1;
+            }
+        }
+        if(!extended){
+            u32 nf=0;
+            if(!alloc_run(vol,need,&nf))return -1;
+            for(u32 b=0;b<oldBlocks;b++){
+                if(!vol_read(vol,oldFirst+b,secbuf)){mark_run(vol,nf,need,0);return -1;}
+                if(!vol_write(vol,nf+b,secbuf)){mark_run(vol,nf,need,0);return -1;}
+            }
+            if(oldBlocks)mark_run(vol,oldFirst,oldBlocks,0);
+            mark_run(vol,nf,need,1);
+            n->first=nf;n->blocks=need;
+        }
+    }else if(need<oldBlocks){
+        mark_run(vol,oldFirst+need,oldBlocks-need,0);
+        n->blocks=need;
+    }
+    n->size=newSize;
+    u32 done=0;
+    while(done<size){
+        u32 pos=off+done,blk=pos/512,bo=pos%512;
+        u32 chunk=512-bo;if(chunk>size-done)chunk=size-done;
+        u8 tmp[512];
+        if(bo || chunk<512){
+            if(!vol_read(vol,n->first+blk,tmp))return -1;
+        }
+        copyb(tmp+bo,(const u8*)src+done,chunk);
+        if(!vol_write(vol,n->first+blk,tmp))return -1;
+        done+=chunk;
     }
     if(!write_inode_block(vol,(int)inode))return -1;
     if(!flush_bitmap(vol))return -1;

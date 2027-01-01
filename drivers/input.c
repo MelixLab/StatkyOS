@@ -2,8 +2,8 @@
 #include "io.h"
 static Input *self;
 static unsigned sw=WIDTH, sh=HEIGHT;
-static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,wheel;
-static u8 keys[64],head,tail;
+static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,wheel,ctrl,e0;
+static u16 keys[64];static u8 head,tail;
 static int absolute,last;
 static void ready(void){
     for(int n=100000;n && (inb(0x64)&2);n--);
@@ -36,13 +36,30 @@ int SYSV take_wheel(void){
     if(!absolute)return 0;
     int w=wheel;wheel=0;return w;
 }
+static void push_key(unsigned k){
+    if(((tail+1)&63)!=head){keys[tail]=(u16)k;tail=(tail+1)&63;}
+}
 static void keyboard(u8 b){
     static const char map[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     static const char shiftmap[]="\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"\x60\0|ZXCVBNM<>?\0*\0 ";
+    if(b==0xE0){e0=1;return;}
+    int ext=e0;e0=0;
+    if(ext){
+        int k=0;
+        if(b==0x4B)k=0x100;else if(b==0x4D)k=0x101;else if(b==0x48)k=0x102;else if(b==0x50)k=0x103;
+        else if(b==0x53)k=0x104;else if(b==0x47)k=0x105;else if(b==0x4F)k=0x106;
+        if(k)push_key((unsigned)k);
+        return;
+    }
+    if(b==0x1D){ctrl=1;return;}
+    if(b==0x9D){ctrl=0;return;}
     if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
     if(b>=sizeof map || !map[b])return;
     char c=shift?shiftmap[b]:map[b];
-    if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
+    if(ctrl && c==' '){push_key((unsigned)(0x200+32));return;}
+    if(ctrl && c>='a' && c<='z'){push_key((unsigned)(0x200+c));return;}
+    if(ctrl && c>='A' && c<='Z'){push_key((unsigned)(0x200+c+'a'-'A'));return;}
+    push_key((unsigned char)c);
 }
 int SYSV key(void){
     if(head==tail)return 0;

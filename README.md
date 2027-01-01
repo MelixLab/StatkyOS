@@ -15,7 +15,7 @@ Statky 使用自己的 x86-64 内核、StatFS、Prism 合成器和应用 ABI。�
 
 ## 原生模块
 
-使用 `user/layout.ld` 和 `New-StatkyModule` 生成独立的原生二进制。应用使用 STX1、32 位 x86 和 `app` 入口。驱动使用 SKD1、x86-64 System V ABI 和 `DriverEntry`。文件头是八个小端 32 位整数，依次为魔数、格式版本 1、装载基址、入口偏移、代码结束偏移、可写区偏移、文件长度和内存长度。代码从 4096 字节开始。可写区按页对齐，后续零初始化区仅占内存。内核检查模块类型、地址、入口和长度。只有旧版 Statky 客户端保留 PE 兼容加载，未实现 Win32 API。
+使用 `user/layout.ld` 和 `New-StatkyModule` 生成独立的原生二进制。应用使用 STX1（32 位比较模式）或 STX2（原生 x86-64 用户态）和 `app` 入口；Browser.stx（Browser 壳 + WebDeck 引擎）使用 STX2。驱动使用 SKD1、x86-64 System V ABI 和 `DriverEntry`。文件头是八个小端 32 位整数，依次为魔数、格式版本 1、装载基址、入口偏移、代码结束偏移、可写区偏移、文件长度和内存长度。代码从 4096 字节开始。可写区按页对齐，后续零初始化区仅占内存。内核检查模块类型、地址、入口和长度。只有旧版 Statky 客户端保留 PE 兼容加载，未实现 Win32 API。
 
 参考 `user/hello.c` 和 `user/bench.c`。独立应用基址为 0x04000000，映像含静态数据不超过 2 MiB。调用 `create_window("My App",640,420,5)` 可声明窗口，绘制到 `PKGSURF` 后调用 `call(COMMIT,PKGSURF)`。通过 `dialog(title,text,kind)` 调用系统对话框。系统服务和应用共用 32 个槽，其中 17 个用于独立应用。内置系统服务按规范路径识别。无需固定到任务栏，直接在 Atlas 中打开或输入 `run bench`、`run /home/Test.stx`。
 

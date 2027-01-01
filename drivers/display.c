@@ -9,6 +9,7 @@ static unsigned vmware, iobase;
 static u32 fifo_phys;
 static const char *gpu_name;
 static unsigned scrw=WIDTH, scrh=HEIGHT, stride=WIDTH*4;
+static unsigned max_w=2048, max_h=1280;
 static u32 vram_bytes=16*1024*1024;
 static Display *gpuSelf;
 // GPU usage accounting: pixels pushed per interval give the 3D/copy load.
@@ -417,13 +418,24 @@ static int qemu_mode(unsigned w, unsigned h) {
     scrw = w; scrh = h; stride = w * 4;
     return 1;
 }
-static int vmware_mode(unsigned w, unsigned h) {
+static void svga_program_mode(unsigned w, unsigned h) {
     svga_write(1, 0);
     svga_write(2, w);
     svga_write(3, h);
     svga_write(7, 32);
     svga_write(1, 1);
-    if (svga_read(2) != w || svga_read(3) != h) return 0;
+}
+static int vmware_mode(unsigned w, unsigned h) {
+    // VMware clamps modes to svga.maxWidth/maxHeight. Reject out-of-range
+    // requests before touching the registers, otherwise a failed switch can
+    // leave the device in a half-applied mode while the OS believes the old one.
+    if (w > max_w || h > max_h) return 0;
+    unsigned oldw = scrw, oldh = scrh;
+    svga_program_mode(w, h);
+    if (svga_read(2) != w || svga_read(3) != h) {
+        svga_program_mode(oldw, oldh);
+        return 0;
+    }
     u32 bpl = svga_read(12);
     scrw = w; scrh = h;
     stride = (bpl >= w * 4 && bpl <= w * 8) ? bpl : w * 4;
@@ -461,6 +473,7 @@ static int qemu_vga(unsigned dev, unsigned fn, Display *d) {
     d->name = gpu_name;
     d->width = scrw; d->height = scrh; d->stride = stride;
     d->setmode = setmode;
+    d->maxWidth = max_w; d->maxHeight = max_h;
     return 1;
 }
 
@@ -486,6 +499,7 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
     unsigned caps3d = (caps & 0x00004000u ? 1u : 0u) | (caps & 0x08000000u ? 2u : 0u);
     unsigned maxw = svga_read(4), maxh = svga_read(5);
     if (maxw < WIDTH || maxh < HEIGHT) return 0;
+    max_w = maxw; max_h = maxh;
     u32 fb_start = svga_read(13), fb_off = svga_read(14);
     u32 mem_start = svga_read(18), mem_size = svga_read(19);
     if (!fb_start || (fb_start & 0x3fffffu) || mem_size < 0x4000u || !mem_start) return 0;
@@ -520,6 +534,7 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
     d->name = gpu_name;
     d->width = scrw; d->height = scrh; d->stride = stride;
     d->setmode = setmode;
+    d->maxWidth = max_w; d->maxHeight = max_h;
     return 1;
 }
 

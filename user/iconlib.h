@@ -68,5 +68,6 @@ enum {
     IL_PRINTER=64,
     IL_COLUMNS=65,
     IL_GRID=66,
-    IL_COUNT=67
+    IL_MOUSE=67,
+    IL_COUNT=68
 };

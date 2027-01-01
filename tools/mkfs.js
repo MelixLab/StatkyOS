@@ -89,7 +89,11 @@ for(let i=0;i<INODES;i++){
     const n=inodes[i];
     if(!n)continue;
     const off=base+inodeStart*SECTOR+Math.floor(i/10)*SECTOR+(i%10)*INODE_SIZE;
-    img.write(n.name,off,27,'ascii');
+    // StatFS inode names are UTF-8 (the kernel and user fs_create both use
+    // UTF-8); packing with 'ascii' corrupted Chinese file names like 右键安装.inf.
+    const nameBuf=Buffer.from(n.name,'utf8');
+    if(nameBuf.length>27)throw Error('file name too long: '+n.name);
+    nameBuf.copy(img,off,0,Math.min(27,nameBuf.length));
     img[off+27]=0;
     img.writeUInt32LE(n.size,off+28);
     img.writeUInt32LE(n.first,off+32);
