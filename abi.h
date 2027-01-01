@@ -35,7 +35,7 @@ typedef struct {u32 vol,inode,instance;AppArt art;} ArtQuery;
 // (composites icons and hover feedback on top of BACK).
 #define DOCK_BOTTOM 14
 #define DOCK_H 56
-#define STATUS_W 204
+#define STATUS_W 228
 #define STATUS_H 56
 enum { STORE_SOURCE, STORE_INSTALLED, STORE_ADD, STORE_REMOVE, STORE_RUN, STORE_SEND, STORE_RECEIVE, STORE_DOWNLOAD, STORE_STAGE, STORE_PUBLISH, STORE_OPEN, STORE_READ, STORE_DATA, STORE_LIST };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------

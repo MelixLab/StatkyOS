@@ -206,9 +206,6 @@ static void date_text(char *out){
 #define DOCK_PAD 10
 #define DOCK_RADIUS 24
 #define STATUS_RADIUS 24
-#define SLIVER_W 8
-#define SLIVER_H DOCK_H
-#define SLIVER_GAP 12
 static int dock_top_y(void){return sh-DOCK_BOTTOM-DOCK_H;}
 static int dock_step(void){
     int avail=sw-68-DOCK_GAP-20-24;
@@ -233,17 +230,17 @@ static void dock_center(int id,int *cx,int *cy){
     *cx=sw/2;*cy=dock_top_y()+DOCK_H/2;
 }
 static int work_bottom(void){return sh-DOCK_BOTTOM-DOCK_H-10;}
-// Bottom-right status capsule: network, volume and a two-line time/year block.
-// It shares the dock height and baseline; a separate thin show-desktop sliver
-// sits at the far right edge like the Windows 11 tray corner.
+// Bottom-right status capsule: network, volume, a two-line time/year block and
+// an integrated show-desktop button at its right edge. It shares the dock
+// height and baseline with the launch islands.
 static int statusHot,netHot,volHot,sliverHot;
 static int volume=65,muted,volmenu,netmenu,voldrag;
 static unsigned netmenuAt,volmenuAt;
 static int volume_glyph_x(void);
-static int status_x(void){return sw-8-SLIVER_W-SLIVER_GAP-STATUS_W;}
+static int status_x(void){return sw-18-STATUS_W;}
 static int status_y(void){return dock_top_y();}
-static int sliver_x(void){return sw-8-SLIVER_W;}
-static int sliver_y(void){return dock_top_y();}
+static int desktop_btn_x(void){return status_x()+STATUS_W-30;}
+static int desktop_hit_x(void){return status_x()+STATUS_W-38;}
 static void status_net_rect(int *x,int *w){
     *w=38;
     *x=status_x()+6;
@@ -302,7 +299,7 @@ static void year_text(char *out){
     unsigned y=clkOk?clk.year:2026;
     appnum(out,0,y);
 }
-static int status_year_right(void){return status_x()+STATUS_W-16;}
+static int status_year_right(void){return status_x()+STATUS_W-44;}
 // Taskbar right-click menu (control centre / power). Opened by right-clicking
 // the taskbar or the dock; items are laid out vertically at the cursor.
 static int topmenu,menuX,menuY;
@@ -399,7 +396,8 @@ static void render_status(void){
     if(nh)box(nx+9,sy+STATUS_H-8,20,2,1,BLUE);
     int vh=volHot=hit(mx,my,vx,sy+4,vw,STATUS_H-8);
     if(vh)box(vx+9,sy+STATUS_H-8,20,2,1,BLUE);
-    sliverHot=hit(mx,my,sliver_x()-5,sliver_y(),SLIVER_W+11,SLIVER_H);
+    sliverHot=hit(mx,my,desktop_hit_x(),sy+4,34,STATUS_H-8);
+    if(sliverHot)box(desktop_btn_x()+3,sy+STATUS_H-8,18,2,1,BLUE);
 }
 // Floating frosted status capsule, composed above windows like the dock.
 static void render_status_panel(void){
@@ -415,13 +413,12 @@ static void render_status_panel(void){
     label(rx-tw,sy+7,tb,INK,1);
     int yw=label_w(yr,0);
     label(rx-yw,sy+30,yr,DIM,0);
+    // Integrated show-desktop button: hairline separator + small vertical bar.
+    box(sx+STATUS_W-36,sy+14,1,STATUS_H-28,0,0xb9c9dc);
+    int bx=desktop_btn_x();
+    if(sliverHot)box(bx+2,sy+12,20,32,8,0xe4eefb);
+    box(bx+11,sy+21,2,14,1,sliverHot?BLUE:0x24344d);
     render_status();
-}
-static void render_sliver(void){
-    int x=sliver_x(),y=sliver_y();
-    draw_window_shadow(x,y,SLIVER_W,SLIVER_H,4,0,130);
-    sk_glass_panel(x,y,SLIVER_W,SLIVER_H,4,150,0xc7d6ea);
-    box(x+3,y+20,2,16,1,sliverHot?BLUE:WHITE);
 }
 static int cursorOn;
 static void cursor(int draw){
@@ -918,7 +915,6 @@ static void render_desktop(void){
         label(tx+13,ty+5,title_of(id),WHITE,0);
     }
     render_status_panel();
-    render_sliver();
 }
 // Control centre flyout. Drawn into `frame` first, then composited onto the
 // canvas with a slide-up + fade animation as it opens and closes.
@@ -1847,7 +1843,7 @@ void app(void){
             if(clicked){
                 int x,y,w,h;netmenu_metrics(&x,&y,&w,&h);
                 int nx,nw;status_net_rect(&nx,&nw);
-                if(sliverHot){netmenu=0;toggle_desktop();refresh=1;}
+                if(hit(mx,my,desktop_hit_x(),status_y()+4,34,STATUS_H-8)){netmenu=0;toggle_desktop();refresh=1;}
                 else if(!hit(mx,my,x,y,w,h) || hit(mx,my,nx,status_y()+4,nw,STATUS_H-8)){
                     netmenu=0;refresh=1;
                 }
@@ -1865,7 +1861,7 @@ void app(void){
             int ty=y+88;
             int vx,vw;status_vol_rect(&vx,&vw);
             int overIcon=hit(mx,my,vx,status_y()+4,vw,STATUS_H-8);
-            int overSliver=hit(mx,my,sliver_x()-5,sliver_y(),SLIVER_W+11,SLIVER_H);
+            int overSliver=hit(mx,my,desktop_hit_x(),status_y()+4,34,STATUS_H-8);
             if(volHot!=overIcon){volHot=overIcon;refresh=1;}
             if(clicked){
                 if(overSliver){volmenu=0;toggle_desktop();refresh=1;}
@@ -1913,7 +1909,7 @@ void app(void){
             if(statusHot!=hit(mx,my,rx-cw-4,sy+4,cw+12,STATUS_H-8)
                || netHot!=hit(mx,my,nx,sy+4,nw,STATUS_H-8)
                || volHot!=hit(mx,my,vx,sy+4,vw,STATUS_H-8)
-               || sliverHot!=hit(mx,my,sliver_x()-5,sliver_y(),SLIVER_W+11,SLIVER_H))refresh=1;
+               || sliverHot!=hit(mx,my,desktop_hit_x(),sy+4,34,STATUS_H-8))refresh=1;
         }
         for(int i=0;i<dockCount;i++){
             int diff=(i==hover?7:0)-lift[i];
