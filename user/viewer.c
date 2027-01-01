@@ -1,12 +1,14 @@
 #include "ui.h"
 // Viewer 0.5: text editor opened through the file association registry.
-static u32 surface[VW*VH];
+static u32 surface[WIN_MAX_PIXELS];
 static OpenReq pend;
 static FsReq req;
 static char name[28],text[4000];
 static int size,loaded,caret,dirty,scrollLine,savedMsg;
 static unsigned vol,ino;
-static const int LINE_H=22,TOP=70,ROWS_V=14;
+static int AW=VW,AH=VH;
+static const int LINE_H=22,TOP=70;
+static int rows_v(void){int r=(AH-TOP-40)/LINE_H;return r>0?r:1;}
 
 static int text_w(const char *s,int zh,int asc){
     int w=0;
@@ -43,11 +45,12 @@ static void caret_line_col(int *outLine,int *outCol){
 }
 static void follow_caret(void){
     int line,col;caret_line_col(&line,&col);
+    int rows=rows_v();
     int total=1;
     for(int i=0;i<size;i++)if(text[i]=='\n')total++;
-    int max=total-ROWS_V;if(max<0)max=0;
+    int max=total-rows;if(max<0)max=0;
     if(line<scrollLine)scrollLine=line;
-    if(line>=scrollLine+ROWS_V)scrollLine=line-ROWS_V+1;
+    if(line>=scrollLine+rows)scrollLine=line-rows+1;
     if(scrollLine>max)scrollLine=max;
     if(scrollLine<0)scrollLine=0;
     (void)col;
@@ -61,31 +64,32 @@ static void save_file(void){
     dirty=0;savedMsg=1;
 }
 static void paint(void){
-    box(0,0,VW,VH,0,WHITE);
+    int rows=rows_v();
+    box(0,0,AW,AH,0,WHITE);
     if(!loaded){
-        label(250,190,"没有打开的文件",INK,1);
-        label(196,222,"在文件管理器里右键文档并选择“打开方式”",DIM,0);
+        label((AW-text_w("没有打开的文件",16,8))/2,190,"没有打开的文件",INK,1);
+        label((AW-text_w("在文件管理器里右键文档并选择“打开方式”",16,8))/2,222,"在文件管理器里右键文档并选择“打开方式”",DIM,0);
         return;
     }
     label(26,15,name,INK,1);
-    box(VW-136,8,88,30,10,BLUE);
+    box(AW-136,8,88,30,10,BLUE);
     int stw=text_w("保存",16,8);
-    label(VW-136+(88-stw)/2,12,"保存",WHITE,1);
+    label(AW-136+(88-stw)/2,12,"保存",WHITE,1);
     char info[40];int m=0;m=putnum(info,m,(unsigned)size);
     m=putstr(info,m," 字节");
     if(dirty)m=putstr(info,m,"  ·  已修改");
     int iw=text_w(info,14,8);
-    label(VW-150-iw,17,info,DIM,0);
-    box(0,46,VW,1,0,LINE);
+    label(AW-150-iw,17,info,DIM,0);
+    box(0,46,AW,1,0,LINE);
     // Text area: draw each character at its own line and column, plus the caret.
-    int line=0,col=0;
+    int line=0,col=0,maxcol=(AW-60)/8;
     for(int i=0;i<=size;i++){
         int row=line-scrollLine;
-        if(i==caret && row>=0 && row<ROWS_V)
+        if(i==caret && row>=0 && row<rows)
             box(26+col*8,TOP+row*LINE_H+2,2,18,0,BLUE);
         if(i==size)break;
         if(text[i]=='\n'){line++;col=0;continue;}
-        if(row>=0 && row<ROWS_V && col<82){
+        if(row>=0 && row<rows && col<maxcol){
             char s[]={text[i],0};
             label(26+col*8,TOP+row*LINE_H,s,INK,0);
         }
@@ -93,19 +97,20 @@ static void paint(void){
     }
     int total=1;
     for(int i=0;i<size;i++)if(text[i]=='\n')total++;
-    box(0,VH-40,VW,1,0,LINE);
+    box(0,AH-40,AW,1,0,LINE);
     const char *status=savedMsg<0?"写入失败":savedMsg?"已保存到磁盘":dirty?"按回车换行，点击“保存”写入磁盘":"点击正文即可编辑，修改后点击“保存”";
-    label(26,VH-30,status,savedMsg<0?0xc32943:DIM,0);
-    if(total>ROWS_V){
-        int max=total-ROWS_V;
-        box(554,VH-34,34,26,8,0xeff3fa);
-        label(566,VH-30,"上",scrollLine>0?INK:0xa6b1c1,0);
-        box(594,VH-34,34,26,8,0xeff3fa);
-        label(606,VH-30,"下",scrollLine<max?INK:0xa6b1c1,0);
+    label(26,AH-30,status,savedMsg<0?0xc32943:DIM,0);
+    if(total>rows){
+        int max=total-rows;
+        box(AW-146,AH-34,34,26,8,0xeff3fa);
+        label(AW-134,AH-30,"上",scrollLine>0?INK:0xa6b1c1,0);
+        box(AW-106,AH-34,34,26,8,0xeff3fa);
+        label(AW-94,AH-30,"下",scrollLine<max?INK:0xa6b1c1,0);
     }
 }
 static int caret_from_click(int x,int y){
-    if(y<TOP || y>=TOP+ROWS_V*LINE_H)return caret;
+    int rows=rows_v();
+    if(y<TOP || y>=TOP+rows*LINE_H)return caret;
     int row=(y-TOP)/LINE_H;
     int want=scrollLine+row;
     int col=(x-26+4)/8;if(col<0)col=0;
@@ -118,12 +123,33 @@ static int caret_from_click(int x,int y){
     while(i<size && text[i]!='\n' && c<col){i++;c++;}
     return i;
 }
+static void viewer_cursor_sync(void){
+    static CursorZone z[CURSOR_ZONE_MAX];int n=0;
+    int rows=rows_v();
+    if(!loaded){
+        z[n++]=(CursorZone){(AW-text_w("在文件管理器里右键文档并选择“打开方式”",16,8))/2-8,216,text_w("在文件管理器里右键文档并选择“打开方式”",16,8)+16,32,CF_HELP};
+    }else{
+        z[n++]=(CursorZone){AW-136,8,88,30,CF_LINK};
+        z[n++]=(CursorZone){0,TOP,AW,rows*LINE_H,CF_TEXT};
+        z[n++]=(CursorZone){26,AH-30,AW-200,22,CF_HELP};
+        int total=1;
+        for(int i=0;i<size;i++)if(text[i]=='\n')total++;
+        if(total>rows){
+            int max=total-rows;
+            z[n++]=(CursorZone){AW-146,AH-34,34,26,scrollLine>0?CF_LINK:CF_UNAVAIL};
+            z[n++]=(CursorZone){AW-106,AH-34,34,26,scrollLine<max?CF_LINK:CF_UNAVAIL};
+        }
+    }
+    cursor_map(z,(unsigned)n,0);
+}
 void app(void){
     RegReq reg;
     reg.ext[0]='.';reg.ext[1]='t';reg.ext[2]='x';reg.ext[3]='t';reg.ext[4]=0;
     call(REGISTER,(u32)&reg);
-    target(surface,VW,VH);
     for(;;){
+        int changed=client_sync(&AW,&AH);
+        target(surface,AW,AH);
+        if(changed && loaded)follow_caret();
         unsigned e;
         pend.result=0;
         if(!call(GETOPEN,(u32)&pend) && pend.result==0){
@@ -138,13 +164,14 @@ void app(void){
             caret=size;dirty=0;savedMsg=0;loaded=1;
         }
         while((e=call(EVENT,0))){
+            if(e&RESIZED){client_sync(&AW,&AH);target(surface,AW,AH);if(loaded)follow_caret();continue;}
             if(e&CLICK){
                 int x=e&4095,y=(e>>12)&4095;
                 if(!loaded)continue;
-                if(hit(x,y,VW-136,8,88,30)){save_file();continue;}
-                if(hit(x,y,554,VH-34,34,26)){scrollLine--;follow_caret();continue;}
-                if(hit(x,y,594,VH-34,34,26)){scrollLine++;follow_caret();continue;}
-                if(y>=TOP && y<TOP+ROWS_V*LINE_H){caret=caret_from_click(x,y);follow_caret();}
+                if(hit(x,y,AW-136,8,88,30)){save_file();continue;}
+                if(hit(x,y,AW-146,AH-34,34,26)){scrollLine--;follow_caret();continue;}
+                if(hit(x,y,AW-106,AH-34,34,26)){scrollLine++;follow_caret();continue;}
+                if(y>=TOP && y<TOP+rows_v()*LINE_H){caret=caret_from_click(x,y);follow_caret();}
                 continue;
             }
             if(!loaded)continue;
@@ -152,6 +179,6 @@ void app(void){
             else if(e==10){insert_ch('\n');follow_caret();}
             else if(e>=32 && e<127){insert_ch((char)e);follow_caret();}
         }
-        paint();call(COMMIT,(u32)surface);call(WAIT,0);
+        paint();call(COMMIT,(u32)surface);viewer_cursor_sync();call(WAIT,0);
     }
 }

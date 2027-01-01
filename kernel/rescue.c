@@ -6,6 +6,7 @@
 #define memset rescue_memset
 #include "../user/ui.h"
 #include "../user/recovery.h"
+const u8 fontcjk[4]={0,0,0,0};
 int rescue_poll(u32 *buf,int failed,int first){
     static unsigned old;
     static u32 saved[16*20];

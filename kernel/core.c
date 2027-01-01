@@ -31,6 +31,31 @@ static int svc_critical(unsigned i);
 static Task tasks[COUNT] __attribute__((section(".tasks")));
 static inline unsigned taskbit(unsigned i){return i<32?1u<<i:0u;}
 static unsigned tests,paging,instance;
+static CursorMap cursorMaps[COUNT];
+// Current client-area dimensions per fixed slot. The compositor updates these
+// when a window is resized; each application reads its own slot through
+// WINSIZE_GET and re-lays out its surface at the new logical size.
+static unsigned clientW[COUNT],clientH[COUNT];
+// Last logical size an application asked for (WINSIZE_GET) and the size of its
+// most recent COMMIT. The compositor only reads a client surface when the
+// committed dimensions match the window's current client rectangle.
+static unsigned gotW[COUNT],gotH[COUNT],surfPacked[COUNT];
+static void client_defaults(unsigned i,unsigned *w,unsigned *h){
+    *w=0;*h=0;
+    switch(i){
+    case 1:*w=TW;*h=TH;break;
+    case 2:*w=NW;*h=NH;break;
+    case 3:*w=FW;*h=FH;break;
+    case 5:*w=SW;*h=SH;break;
+    case 6:*w=CW;*h=CH;break;
+    case 7:*w=VW;*h=VH;break;
+    case 10:*w=TW;*h=TH;break;
+    case 11:*w=PACKW;*h=PACKH;break;
+    }
+}
+// Client-side logical rectangle for each window slot; installed packages use
+// their own window spec, fixed apps use the last size pushed by the compositor.
+static void client_size(unsigned i,unsigned *w,unsigned *h);
 
 // 64-bit TSS (104 bytes): RSP0 sits at byte offset 4.
 struct tss64 { u32 reserved; u64 rsp0,rsp1,rsp2; u64 reserved2; u64 ist[7]; u64 reserved3; u16 reserved4,iomap; } __attribute__((packed));
@@ -126,6 +151,12 @@ static void copy(void *d,const void *s,unsigned n){
     n&=7;
     asm volatile("rep movsb":"+D"(d),"+S"(s),"+c"(n)::"memory");
 }
+// Struct assignments in syscalls lower to memcpy; the kernel is freestanding.
+void *memcpy(void *d,const void *s,unsigned n){
+    u8 *a=d;const u8 *b=s;
+    while(n--)*a++=*b++;
+    return d;
+}
 static Stats stats;
 extern unsigned load_error;
 // 1 = file missing, 2 = image is not a valid PE module.
@@ -139,6 +170,44 @@ static unsigned memScan,scanTick,scanDone,censusTick;
 // never overlap the x86-64 kernel image, the relocated drivers (0x3c0000..0x480000)
 // or the canvas/back/TM/PAD/ATLAS regions.
 static unsigned slab_base(unsigned i){return 0x4000000u+i*SIZE;}
+// System font store: the kernel loads a packed font family from /System/Fonts
+// into a shared 4 MiB physical window and maps it read-only at FONTMAP for
+// every ring-3 task. Layout fixed by the pack header:
+//   +0x001000 Latin atlas  +0x110000 CJK atlas  +0x200000 mono atlas
+#define FONTMAP 0x0a000000u
+#define FONT_PHYS 0x0f000000u
+#define FONT_BYTES 0x400000u
+typedef struct {u32 magic,version,total,latinOff,latinSize,cjkOff,cjkSize,monoOff,monoSize;char name[24];} FontPack;
+static unsigned fontReady;
+static int font_try(const char *name){
+    char path[48]="/System/Fonts/";unsigned n=14,j=0;
+    while(name[j] && n<47)path[n++]=name[j++];
+    if(name[j])return 0;
+    path[n]=0;
+    u32 inode,sz;
+    if(fs_lookup(0,path,&inode)<0)return 0;
+    sz=fs_size(0,inode);
+    if(sz<64 || sz>FONT_BYTES)return 0;
+    if(fs_read_at(0,inode,0,(u8*)FONT_PHYS,sz)<0)return 0;
+    FontPack *h=(FontPack*)FONT_PHYS;
+    if(h->magic!=0x464B5453u || h->version!=1u)return 0;
+    if(h->total<64 || h->total>sz || h->total>FONT_BYTES)return 0;
+    if(h->latinOff!=0x1000u || h->cjkOff!=0x110000u || h->monoOff!=0x200000u)return 0;
+    if(!h->latinSize || h->latinOff+h->latinSize>h->cjkOff)return 0;
+    if(!h->cjkSize || h->cjkOff+h->cjkSize>h->monoOff)return 0;
+    if(!h->monoSize || h->monoOff+h->monoSize>h->total)return 0;
+    return 1;
+}
+static void fonts_init(void){
+    // Preferred UI font file, then the default font for the current language.
+    if(font_try("ui.fnt")){
+        fontReady=1;logline("Fonts: loaded /System/Fonts/ui.fnt");return;
+    }
+    if(font_try("zh-CN.fnt")){
+        fontReady=1;logline("Fonts: fallback /System/Fonts/zh-CN.fnt");return;
+    }
+    logline("Fonts: no usable font in /System/Fonts");
+}
 // Each dynamic/package slot gets a private 2 MiB window surface above the
 // 32 task slabs (128..192 MiB physical). 64-bit PE images can fill almost
 // the whole 4 MiB user slab, so the surface cannot share the upper half.
@@ -217,9 +286,14 @@ static void svc_init(void){
 // ---- User-mode network service mailbox ------------------------------------
 // Applications may call NETREQ/NETPOLL/NETREPLY. The kernel brokers the request
 // to the NetSvc process (slot SVC_SLOT), which owns the only path to drivers.
-static struct { unsigned active,taken,owner,op,ip; char text[28]; } netReq;
+static struct { unsigned active,taken,owner; NetReq req; } netReq;
 static unsigned netDone;
 static NetReq netReply;
+// Large network payloads (HTTP bodies) travel through this kernel buffer so
+// NetSvc can return multi-kilobyte pages to the owning browser process.
+#define NET_DATA_MAX 524288
+static u8 netData[NET_DATA_MAX];
+static unsigned netDataLen;
 static unsigned heartbeat[COUNT],pending[COUNT],wakeAt[COUNT];
 static unsigned events[COUNT][64],head[COUNT],tail[COUNT],request;
 // Package processes: per-slot grant mask (copied from the store at start).
@@ -510,6 +584,15 @@ static int post_box(unsigned owner,unsigned kind,const char *title,const char *t
 }
 static const char *const systemImages[PKG_SLOT0]={"/System/Apps/Prism.stx","/System/Apps/Pulse.stx","/System/Apps/Memo.stx","/System/Apps/Atlas.stx","/System/Apps/Beacon.stx","/System/Apps/Settings.stx","/System/Apps/Tools.stx","/System/Apps/Viewer.stx","/System/Apps/Desktop.stx","/System/Apps/Unused.stx","/System/Apps/Terminal.stx","/System/Apps/Package.stx"};
 static AppList apps;
+static void client_size(unsigned i,unsigned *w,unsigned *h){
+    if(i>=APP_FIRST){
+        if(i>=COUNT){*w=0;*h=0;return;}
+        *w=apps.slot[i].window.w;*h=apps.slot[i].window.h;
+        if(!*w||!*h){*w=PKGW;*h=PKGH;}return;
+    }
+    if(i<COUNT && clientW[i] && clientH[i]){*w=clientW[i];*h=clientH[i];return;}
+    client_defaults(i,w,h);
+}
 static struct {unsigned vol,debVol,debNode;char path[128],args[160];} images[COUNT];
 extern unsigned loaded_linux;
 #include "linux.h"
@@ -517,6 +600,7 @@ extern unsigned loaded_linux;
 static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     if(i>=LINUX_OWNERS)panic("Task slot has no slab");
     Task *p=tasks+i;
+    if(i<COUNT){cursorMaps[i].count=0;cursorMaps[i].override=0;gotW[i]=0;gotH[i]=0;surfPacked[i]=0;}
     elapsed[i]=0;
     linux_release(i);
     mm_owner[i]=i;linux_fs[i]=0;wait_kind[i]=0;wait_deadline[i]=0;
@@ -547,6 +631,10 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     map_page2m(p,0x200000,0x200000,0x83);
     map_page2m(p,0x600000,0x600000,0x83); // AP mailboxes/stacks (SMP)
     map_page2m(p,0xfee00000u,0xfee00000u,0x9b); // local APIC MMIO (IPI/EOI)
+    if(fontReady){
+        map_page2m(p,FONTMAP,FONT_PHYS,0x85);
+        map_page2m(p,FONTMAP+0x200000,FONT_PHYS+0x200000,0x85);
+    }
     // The 4 MiB user region spans two 2 MiB PDEs; pt[0..511] and pt[512..1023]
     // are the two page tables behind them.
     p->pd[0][BASE>>21]=(u64)&p->pt[0]|7;
@@ -592,6 +680,11 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         map_page2m(p,0x6a00000,0x3a00000,0x87);
         map_page2m(p,TERMBUF,TERMPHYS,0x87); // 终端窗口缓冲区（48MB 空闲区）
         map_page2m(p,TERMBUF+0x200000,TERMPHYS+0x200000,0x87);
+        // Compositor window-frame scratch (4 MiB) lives in the free physical
+        // window just below the font pack, so resized windows are never limited
+        // by Prism's module BSS budget.
+        map_page2m(p,FRAMEBUF,0x0e800000u,0x87);
+        map_page2m(p,FRAMEBUF+0x200000,0x0ea00000u,0x87);
         // Package windows: the compositor reads the tail of each package slab,
         // where the package process drew at PKGSURF inside its own address space.
         for(unsigned j=PACK_SLOT;j<LINUX_OWNERS;j++){
@@ -679,7 +772,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
         }
     }
     apps.slot[i].instance=stats.proc[i].instance;
-    f->cs=27;f->ss=35;f->usp=BASE+SIZE-4;f->flags=0x202;
+    f->cs=loaded_x64?0x3b:27;f->ss=35;f->usp=loaded_x64?BASE+SIZE-8:BASE+SIZE-4;f->flags=0x202;
     if(!image && loaded_linux)linux_start(i,p,f,dst);
     if(!image && win_load.active && f->ip)win32_enter(i,(u8*)(u64)dst,f);
     if(paging)unmap_scratch();
@@ -721,7 +814,7 @@ static void compositor_prompt(void){
     if(!confirmed)return;
     shown=0;
     logline("Prism restart confirmed");
-    create(0,VIDEO|INPUT|MODE|POWER,0,0);
+    create(0,VIDEO|INPUT|MODE|POWER|FILES,0,0);
     if(tasks[0].alive){stats.failed&=~1u;stats.late&=~1u;}
 }
 static int pick_scan(unsigned start,unsigned want){
@@ -975,7 +1068,7 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
             if(images[current].vol || !device_path(images[current].path,"/System/Apps/Store.stx") ||
                !valid(a,sizeof(FsReq),1))return -1;
             return store_action((FsReq*)a);
-        case FSTABLE:case FSATTR:break;
+        case FSTABLE:case FSATTR:case CURSORMAP:case WINSIZE_GET:break;
         case GETOPEN:
             if(current!=BROWSER_SLOT)return -1;
             break;
@@ -1114,17 +1207,36 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         {unsigned e=events[current][head[current]];head[current]=(head[current]+1)&63;return e;}
     case COMMIT:{
         if(!(caps&CLIENT))break;
-        unsigned n=(current==1?TW*TH:current==2?NW*NH:current==5?SW*SH:current==6?CW*CH:current==7?VW*VH:current==8?video.width*video.height:current==10?TW*TH:current==11?PACKW*PACKH:current>=APP_FIRST?apps.slot[current].window.w*apps.slot[current].window.h:current>=PKG_SLOT0?PKGW*PKGH:FW*FH)*4;
-        if(!valid(a,n,0))break;
-        // A package slot draws at PKGSURF, which is already the tail of its own
-        // task slab: the compositor reads those very pages, so nothing to copy.
-        if(current>=PACK_SLOT){
-            if(a!=PKGSURF)break;
+        unsigned cw,chh;
+        if(current==8){
+            unsigned n=video.width*video.height*4;
+            if(!valid(a,n,0))break;
+            copy((void*)BACK,(void*)a,n);
             heartbeat[current]=ticks;pending[current]=0;stats.late&=~taskbit(current);stats.ask&=~taskbit(current);
             stats.proc[current].updates++;tasks[0].sleeping=0;
             return 0;
         }
-        if(current!=8 || a!=(u32)BACK)copy((void*)(current==5?0x2600000u:current==6?0x2900000u:current==7?VIEWBUF:current==8?(u32)BACK:current==10?TERMPHYS:(8+current)*SIZE),(void*)a,n);
+        if(current>=PKG_SLOT0 && current<APP_FIRST){cw=PKGW;chh=PKGH;}
+        else if(current>=APP_FIRST)client_size(current,&cw,&chh);
+        else client_size(current,&cw,&chh);
+        unsigned n=cw*chh*4;
+        if(!n || n>0x200000u || !valid(a,n,0))break;
+        // A package slot draws at PKGSURF, which is already the tail of its own
+        // task slab: the compositor reads those very pages, so nothing to copy.
+        if(current>=PACK_SLOT){
+            if(a!=PKGSURF)break;
+            {unsigned ow=gotW[current]?gotW[current]:cw,oh=gotH[current]?gotH[current]:chh;
+             surfPacked[current]=(ow&4095)|((oh&4095)<<12);}
+            heartbeat[current]=ticks;pending[current]=0;stats.late&=~(1u<<current);stats.ask&=~(1u<<current);
+            stats.proc[current].updates++;tasks[0].sleeping=0;
+            return 0;
+        }
+        {
+            u32 dst=current==5?0x2600000u:current==6?0x2a00000u:current==7?VIEWBUF:current==10?TERMPHYS:(8+current)*SIZE;
+            copy((void*)dst,(void*)a,n);
+        }
+        {unsigned ow=gotW[current]?gotW[current]:cw,oh=gotH[current]?gotH[current]:chh;
+         surfPacked[current]=(ow&4095)|((oh&4095)<<12);}
         if(current==2 && stats.proc[2].updates==1)logline("Notes IPC");
         heartbeat[current]=ticks;pending[current]=0;stats.late&=~taskbit(current);stats.ask&=~taskbit(current);
         stats.proc[current].updates++;tasks[0].sleeping=0;
@@ -1160,6 +1272,7 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         stats.gpuVendor=video.vendor;stats.gpuDevice=video.device;
         stats.gpuVramKB=video.vramKB;stats.gpuAccel=video.accel;
         stats.gpuResize=video.setmode?1:0;stats.screenW=video.width;stats.screenH=video.height;
+        stats.gpuMaxW=video.maxWidth;stats.gpuMaxH=video.maxHeight;
         stats.has3d=gpu_ready;stats.frames3d=gpu_frames;stats.triangles3d=gpu_triangles;
         stats.gpuVramUsedKB=video.vramUsedKB;stats.gpuSharedTotalKB=video.sharedTotalKB;
         stats.gpuSharedUsedKB=video.sharedUsedKB;stats.gpuCmds=video.commands;
@@ -1242,6 +1355,52 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         if(op==QUERY_V1)legacy_stats((u8*)a);
         else copy((void*)a,&stats,sizeof stats);
         return 0;
+    case CURSORMAP:{
+        if(!(caps&CLIENT) || current>=COUNT || !valid(a,sizeof(CursorMap),0))break;
+        CursorMap *in=(CursorMap*)a;
+        if(in->count>CURSOR_ZONE_MAX)break;
+        CursorMap *m=&cursorMaps[current];
+        m->override=in->override;
+        m->count=in->count;
+        for(unsigned k=0;k<in->count;k++)m->zone[k]=in->zone[k];
+        return 0;
+    }
+    case CURSORQUERY:{
+        if(!(caps&VIDEO) || !valid(a,sizeof(CursorQuery),1))break;
+        CursorQuery *q=(CursorQuery*)a;
+        q->role=-1;
+        if(q->slot>=COUNT)return 0;
+        CursorMap *m=&cursorMaps[q->slot];
+        if(m->override){q->role=(int)(m->override-1);return 0;}
+        for(int k=(int)m->count-1;k>=0;k--){
+            CursorZone *z=&m->zone[k];
+            if(z->w>0 && z->h>0 && q->x>=(unsigned)z->x && q->y>=(unsigned)z->y &&
+               q->x<(unsigned)(z->x+z->w) && q->y<(unsigned)(z->y+z->h)){
+                q->role=(int)z->role;break;
+            }
+        }
+        return 0;
+    }
+    case WINSIZE_SET:{
+        if(current || !(caps&VIDEO))break;
+        unsigned slot=(a>>24)&63,w=a&4095,h=(a>>12)&4095;
+        if(slot<1 || slot>=COUNT || w<1 || h<1 || w>WIDTH || h>HEIGHT || w*h>WIN_MAX_PIXELS)return -1;
+        if(slot>=APP_FIRST)apps.slot[slot].window.w=w,apps.slot[slot].window.h=h;
+        else clientW[slot]=w,clientH[slot]=h;
+        return 0;
+    }
+    case WINSIZE_GET:{
+        if(current>=COUNT)break;
+        unsigned w=0,h=0;
+        client_size((unsigned)current,&w,&h);
+        gotW[current]=w;gotH[current]=h;
+        return (int)((w&4095)|((h&4095)<<12));
+    }
+    case SURFSIZE_GET:{
+        if(current || !(caps&VIDEO))break;
+        if(a>=COUNT)return -1;
+        return (int)surfPacked[a];
+    }
     case DISK_LIST:
         if((current==3 || current==5 || current==10) && valid(a,sizeof(DiskList),1)){
             fs_disks((DiskList*)a);return 0;
@@ -1288,14 +1447,17 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         if(!can_perm(r->vol,r->inode,FM_READ)){r->result=-5;logline("Permission denied: FS read");return 0;}
         {
-            u32 total=fs_size((int)r->vol,r->inode);
-            if(r->offset>total)r->offset=total;
-            u32 n=total-r->offset;
-            if(n>sizeof r->data)n=sizeof r->data;
-            if(!n){r->result=0;r->size=0;return 0;}
-            if(fs_read_at((int)r->vol,r->inode,r->offset,(u8*)r->data,n)){r->result=-1;break;}
-            r->result=(int)n;r->size=n;
+            // Optional offset/length (both zero means the legacy 4 KiB read).
+            u32 want=(r->size && r->size<=sizeof r->data)?r->size:(u32)sizeof r->data;
+            u32 off=r->offset;
+            if(off){
+                int rc=fs_read_at(r->vol,r->inode,off,(u8*)r->data,want);
+                r->result=rc<0?rc:(int)want;
+            }else{
+                r->result=fs_read(r->vol,r->inode,r->data,want);
+            }
         }
+        if(r->result>0)r->size=r->result;
         return 0;
     }
     case FSWRITE:{
@@ -1305,7 +1467,8 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         if(!can_write_vol(r->vol)){r->result=-5;logline("Permission denied: FS write");return 0;}
         if(!can_perm(r->vol,r->inode,FM_WRITE)){r->result=-5;logline("Permission denied: FS write");return 0;}
-        r->result=fs_write(r->vol,r->inode,r->data,r->size);
+        if(r->offset)r->result=fs_write_at(r->vol,r->inode,r->offset,r->data,r->size);
+        else r->result=fs_write(r->vol,r->inode,r->data,r->size);
         return 0;
     }
     case FSMKDIR:{
@@ -1740,11 +1903,13 @@ if(current==9)break;
         // Only one request is in flight at a time, like the terminal mailbox.
         if(current==9 || current==SVC_SLOT || !perm_ok(PERM_NET))break;
         if(!valid(a,sizeof(NetReq),0))break;
-        if(netReq.active || netDone)break;
+        if(netReq.active)break;
+        if(netDone)break;
         NetReq *r=(NetReq*)a;
         if(!r->op)break;
-        netReq.active=1;netReq.taken=0;netReq.owner=current;netReq.op=r->op;netReq.ip=r->ip;
-        for(unsigned j=0;j<sizeof netReq.text;j++)netReq.text[j]=r->text[j];
+        netReq.req=*r;
+        netReq.req.result=0;netReq.req.value=0;netReq.req.len=0;
+        netReq.active=1;netReq.taken=0;netReq.owner=current;netDataLen=0;
         if(!tasks[SVC_SLOT].alive)create(SVC_SLOT,CLIENT|FILES,0,0);
         if(tasks[SVC_SLOT].alive)tasks[SVC_SLOT].sleeping=0;
         return 0;
@@ -1756,23 +1921,38 @@ if(current==9)break;
         NetReq *r=(NetReq*)a;
         if(current==SVC_SLOT){
             if(!netReq.active || netReq.taken)return 0;
-            r->op=netReq.op;r->ip=netReq.ip;r->result=0;r->value=0;
-            for(unsigned j=0;j<sizeof r->text;j++)r->text[j]=netReq.text[j];
+            *r=netReq.req;
+            r->result=0;r->value=0;r->len=0;r->buf=0;r->cap=0;
             netReq.taken=1;
             return 1;
         }
         if(netDone && netReq.owner==current){
-            *r=netReply;netDone=0;tasks[SVC_SLOT].sleeping=0;
+            unsigned out=r->buf,cap=r->cap;
+            *r=netReply;r->buf=out;r->cap=cap;
+            unsigned n=netDataLen;if(n>cap)n=cap;
+            if(n && (!out || !valid(out,n,1)))n=0;
+            if(n)copy((void*)out,netData,n);
+            r->len=n;
+            netDataLen=0;netDone=0;tasks[SVC_SLOT].sleeping=0;
             return 1;
         }
         return 0;
     }
     case NETREPLY:{
-        // NetSvc answers the outstanding request.
+        // NetSvc answers the outstanding request. Large bodies are staged in
+        // kernel memory and copied to the owner when it collects the reply.
         if(current!=SVC_SLOT || !valid(a,sizeof(NetReq),0))break;
         if(!netReq.active)break;
+
         NetReq *r=(NetReq*)a;
-        netReply=*r;netReply.op=netReq.op;netReply.ip=netReq.ip;
+        unsigned n=r->len;if(n>NET_DATA_MAX)n=NET_DATA_MAX;
+        if(n){
+            if(!r->buf || !valid(r->buf,n,0))n=0;
+            else copy(netData,(const void*)r->buf,n);
+        }
+        netDataLen=n;
+        netReply=*r;netReply.op=netReq.req.op;netReply.len=n;
+        netReply.buf=0;netReply.cap=0;
         netReq.active=0;netDone=1;
         if(netReq.owner<COUNT)tasks[netReq.owner].sleeping=0;
         return 0;
@@ -1800,7 +1980,18 @@ if(current==9)break;
         if(current!=SVC_SLOT || !valid(a,sizeof(NetReq),1))break;
         NetReq *r=(NetReq*)a;
         r->result=0;
-        if(r->op==NET_OP_TIME && net.ntp && net.link){
+        if(r->op==NET_OP_SEND && net.send){
+            if(r->len>=14 && r->len<=1600 && r->buf && valid(r->buf,r->len,0)){
+                r->result=net.send((const u8*)r->buf,r->len)?1:0;
+                if(r->result)net.tx++;
+            }
+        }else if(r->op==NET_OP_RECV && net.recv){
+            if(r->cap>=14 && r->cap<=1600 && r->buf && valid(r->buf,r->cap,1)){
+                int n=net.recv((u8*)r->buf,r->cap);
+                if(n>0){r->len=(unsigned)n;r->result=1;}
+                else r->len=0;
+            }
+        }else if(r->op==NET_OP_TIME && net.ntp && net.link){
             unsigned utc=0;
             if(net.ntp(&utc)){r->value=utc;r->result=1;logline("NetSvc NTP ok");}
             else logline("NetSvc NTP fail");
@@ -2150,11 +2341,11 @@ void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     for(unsigned i=0;i<COUNT;i++){mm_owner[i]=i;task_owner[i]=0xffu;}
     serial_init();logline("Statky 64-bit protected mode");
-    tables();acct_init();devices_init();svc_init();linux_vm_init();
+    tables();acct_init();devices_init();fonts_init();svc_init();linux_vm_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
     smp_init();
-    create(0,VIDEO|INPUT|MODE|POWER,0,0);
+    create(0,VIDEO|INPUT|MODE|POWER|FILES,0,0);
     create(1,CLIENT|MANAGE,0,0);create(2,CLIENT,0,0);
     // int 48(KEY), require -1, then attempt OUT. Unexpected success hits UD2.
     static const u8 io[]={0xb8,KEY,0,0,0,0xcd,48,0x83,0xf8,0xff,0x74,2,0x0f,0x0b,0xe6,0x80,0x0f,0x0b};
@@ -2162,7 +2353,7 @@ void kmain(void){
     static const u8 peer[]={0x8b,0x04,0x25,0,0,0x40,0,0x0f,0x0b};
     create(3,CLIENT|FILES,0,0);
     create(4,SUPERVISE,0,0);
-    create(5,CLIENT|MODE,0,0);
+    create(5,CLIENT|MODE|FILES,0,0);
     create(6,0,io,sizeof io);create(7,0,ro,sizeof ro);create(9,0,peer,sizeof peer);
     create(8,CLIENT|FILES,0,0);
     create(10,CLIENT|FILES,0,0);

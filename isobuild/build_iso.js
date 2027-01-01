@@ -88,12 +88,12 @@ for (let off = 0; off < rootLen;) {
 if (extent <= 0) throw new Error('未在 ISO 根目录找到 BOOT.IMG');
 if (fileLen !== imgSize) throw new Error('BOOT.IMG 长度不符: ' + fileLen + ' vs ' + imgSize);
 const isoLbaHits = findMarker(iso, LBA_MARK);
-if (isoLbaHits.length !== 1) throw new Error('ISO 中 img_lba 标记数量异常: ' + isoLbaHits.length);
+const bootHits = isoLbaHits.filter(p => p >= extent * 2048 && p < extent * 2048 + 2048); if (bootHits.length !== 1) throw new Error('ISO 中 img_lba 标记数量异常: ' + bootHits.length);
 {
   const tmp = Buffer.alloc(4); tmp.writeUInt32LE(extent, 0);
-  const fd = fs.openSync(isoOut, 'r+'); fs.writeSync(fd, tmp, 0, 4, isoLbaHits[0]); fs.closeSync(fd);
+  const fd = fs.openSync(isoOut, 'r+'); fs.writeSync(fd, tmp, 0, 4, bootHits[0]); fs.closeSync(fd);
   const chk = fs.readFileSync(isoOut);
-  if (chk.readUInt32LE(isoLbaHits[0]) !== extent) throw new Error('img_lba 回填校验失败');
+  if (chk.readUInt32LE(bootHits[0]) !== extent) throw new Error('img_lba 回填校验失败');
   const fd2 = fs.openSync(isoOut, 'r');
   const rb = Buffer.alloc(8); fs.readSync(fd2, rb, 0, 8, extent * 2048 + PAYLOAD_OFFSET + 3); fs.closeSync(fd2);
   const chkPayload = rb.toString('latin1');

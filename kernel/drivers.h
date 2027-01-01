@@ -15,6 +15,7 @@ typedef struct {
     void (SYSV *panic_begin)(void); // switch display to a path panic can draw to
     void (SYSV *panic_flush)(void); // push the panic screen to the display
     unsigned pciSlot; // bus 0, device << 3 | function
+    unsigned maxWidth, maxHeight; // supported mode ceiling reported to Settings
 } Display;
 typedef struct {void (SYSV *irq)(void); unsigned (SYSV *pointer)(void); int (SYSV *key)(void); int (SYSV *wheel)(void); unsigned absolute; unsigned width,height;} Input;
 typedef struct {
@@ -22,13 +23,17 @@ typedef struct {
     u8 mac[6];
     char name[24];
     int (SYSV *ntp)(unsigned *utc);
+    // Raw Ethernet frame I/O for the user-mode network stack (NetSvc). send()
+    // queues one frame; recv() is non-blocking and returns the frame length or 0.
+    int (SYSV *send)(const u8 *frame, unsigned len);
+    int (SYSV *recv)(u8 *frame, unsigned cap);
     u32 mmio; // MMIO BAR physical base (e1000), 0 when port I/O is used
     int (SYSV *dns)(const char *name, unsigned *ip); // resolve IPv4 via the gateway DNS
 } Net;
 extern Display video;
 extern Input input;
 extern Net net;
-extern unsigned ticks,sectors,mem_total_kb,loaded_kb,loaded_pe32;
+extern unsigned ticks,sectors,mem_total_kb,loaded_kb,loaded_pe32,loaded_x64;
 void mem_init(void);
 unsigned payload_base(void);
 void serial_init(void);
@@ -54,6 +59,7 @@ int fs_read(int,u32,void *,u32);
 int fs_deb_key(unsigned,u32 *,u32 *,u32 *);
 u32 fs_size(int,u32);
 int fs_write(int,u32,const void *,u32);
+int fs_write_at(int,u32,u32,const void *,u32);
 int fs_create(int,u32,const char *,u8,unsigned);
 int fs_delete(int,u32);
 int fs_rename(int,u32,const char *);

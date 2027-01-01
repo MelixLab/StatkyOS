@@ -2,8 +2,8 @@
 #include "io.h"
 static Input *self;
 static unsigned sw=WIDTH, sh=HEIGHT;
-static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,alt,win,ext,wheel;
-static int keys[64],head,tail;
+static int x=WIDTH/2,y=HEIGHT/2,buttons,shift,alt,win,wheel,ctrl,e0;
+static u16 keys[64];static u8 head,tail;
 static int absolute,last;
 static void ready(void){
     for(int n=100000;n && (inb(0x64)&2);n--);
@@ -36,31 +36,39 @@ int SYSV take_wheel(void){
     if(!absolute)return 0;
     int w=wheel;wheel=0;return w;
 }
-static void keypush(int c){
-    if(((tail+1)&63)!=head){keys[tail]=c;tail=(tail+1)&63;}
+static void push_key(unsigned k){
+    if(((tail+1)&63)!=head){keys[tail]=(u16)k;tail=(tail+1)&63;}
 }
 static void keyboard(u8 b){
     static const char map[]="\0\0331234567890-=\b\tqwertyuiop[]\n\0asdfghjkl;'\x60\0\\zxcvbnm,./\0*\0 ";
     static const char shiftmap[]="\0\033!@#$%^&*()_+\b\tQWERTYUIOP{}\n\0ASDFGHJKL:\"\x60\0|ZXCVBNM<>?\0*\0 ";
-    if(b==0xe0){ext=1;return;}
+    if(b==0xE0){e0=1;return;}
+    int ext=e0;e0=0;
     if(ext){
-        ext=0;
         if((b&127)==0x5b || (b&127)==0x5c){win=!(b&128);return;}
         if((b&127)==0x38){alt=!(b&128);return;}
+        int k=0;
+        if((b&127)==0x4B)k=0x300;else if((b&127)==0x4D)k=0x301;else if((b&127)==0x48)k=0x302;else if((b&127)==0x50)k=0x303;
+        else if((b&127)==0x53)k=0x304;else if((b&127)==0x47)k=0x305;else if((b&127)==0x4F)k=0x306;
+        if(k && !(b&128))push_key((unsigned)k);
         return;
     }
-    if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
+    if(b==0x1D){ctrl=1;return;}
+    if(b==0x9D){ctrl=0;return;}
     if((b&127)==56){alt=!(b&128);return;}
+    if((b&127)==42 || (b&127)==54){shift=!(b&128);return;}
     if(!(b&128)){
-        // Global shell shortcuts reported as private key codes to Prism.
-        if(alt && (b&127)==0x0f){keypush(shift?0x102:0x101);return;}
-        if(alt && (b&127)==0x3e){keypush(0x105);return;}
-        if(win && (b&127)==0x20){keypush(0x103);return;}
-        if(win && (b&127)==0x26){keypush(0x104);return;}
+        if(alt && (b&127)==0x0f){push_key(shift?0x102:0x101);return;}
+        if(alt && (b&127)==0x3e){push_key(0x105);return;}
+        if(win && (b&127)==0x20){push_key(0x103);return;}
+        if(win && (b&127)==0x26){push_key(0x104);return;}
     }
     if(b>=sizeof map || !map[b])return;
     char c=shift?shiftmap[b]:map[b];
-    keypush((u8)c);
+    if(ctrl && c==' '){push_key((unsigned)(0x200+32));return;}
+    if(ctrl && c>='a' && c<='z'){push_key((unsigned)(0x200+c));return;}
+    if(ctrl && c>='A' && c<='Z'){push_key((unsigned)(0x200+c+'a'-'A'));return;}
+    push_key((unsigned char)c);
 }
 int SYSV key(void){
     if(head==tail)return 0;

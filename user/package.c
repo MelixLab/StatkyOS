@@ -5,6 +5,7 @@
 #include "filedlg.h"
 static u32 *const surface=(void*)PKGSURF;
 static Stats st;
+static int AW=PACKW,AH=PACKH;
 static int listTop,hover,msgTone;
 static char msg[72];
 static struct {char name[28],version[16],id[28];unsigned granted,perms,running;} list[PKG_MAX];
@@ -66,7 +67,7 @@ static void perms_text(char *out,int max,unsigned g){
 
 static void paint_row(int k,int y){
     int on=hover==k;
-    box(24,y,PACKW-48,60,12,on?0xe8f0fe:0xf5f8fd);
+    box(24,y,AW-48,60,12,on?0xe8f0fe:0xf5f8fd);
     lib_icon(40,y+18,IL_PUZZLE,24,BLUE);
     label(76,y+9,list[k].name,INK,1);
     char sub[64];int n=0;
@@ -75,14 +76,14 @@ static void paint_row(int k,int y){
     for(int i=0;pt[i]&&n<60;i++)sub[n++]=pt[i];
     sub[n]=0;
     label(76,y+31,sub,DIM,0);
-    if(list[k].running)label(PACKW-232,y+9,"运行中",0x0f7b32,0);
+    if(list[k].running)label(AW-232,y+9,"运行中",0x0f7b32,0);
     // 卸载按钮
-    box(PACKW-112,y+16,72,30,9,on?0xf0d6dc:0xf7e8ec);
-    mid_label(PACKW-112,y+16,72,30,"卸载",0xa32a3c,0);
+    box(AW-112,y+16,72,30,9,on?0xf0d6dc:0xf7e8ec);
+    mid_label(AW-112,y+16,72,30,"卸载",0xa32a3c,0);
 }
 static const int CF_W=440,CF_H=308;
-static int cf_x(void){return (PACKW-CF_W)/2;}
-static int cf_y(void){return (PACKH-CF_H)/2;}
+static int cf_x(void){return (AW-CF_W)/2;}
+static int cf_y(void){return (AH-CF_H)/2;}
 static int cf_perm0(void){return cf_y()+158;}
 static int cf_btny(void){return cf_y()+CF_H-50;}
 static void paint_confirm(void){
@@ -131,7 +132,7 @@ static void paint_confirm(void){
     mid_label(x+w-124,by,96,34,"安装",WHITE,0);
 }
 static void paint(void){
-    box(0,0,PACKW,PACKH,0,WHITE);
+    box(0,0,AW,AH,0,WHITE);
     label(24,16,"包管理中心",INK,2);
     label(24,50,"已安装的程序（.pkg）",DIM,0);
     int y=82;
@@ -141,14 +142,14 @@ static void paint(void){
         paint_row(k,y);y+=68;
     }
     if(!listN){
-        lib_icon(PACKW/2-24,140,IL_PUZZLE,48,0xc9d5ea);
-        label(PACKW/2-136,200,"还没有安装包。点“安装 .pkg”从个人盘选择。",DIM,0);
+        lib_icon(AW/2-24,140,IL_PUZZLE,48,0xc9d5ea);
+        label(AW/2-136,200,"还没有安装包。点“安装 .pkg”从个人盘选择。",DIM,0);
     }
-    box(0,PACKH-72,PACKW,1,0,LINE);
-    box(24,PACKH-58,150,42,11,BLUE);
-    mid_label(24,PACKH-58,150,42,"安装 .pkg",WHITE,1);
-    if(msg[0])label(190,PACKH-46,msg,msgTone?0xbb274b:0x0f7b32,0);
-    else label(190,PACKH-46,".pkg 文件放在个人卷 /home",DIM,0);
+    box(0,AH-72,AW,1,0,LINE);
+    box(24,AH-58,150,42,11,BLUE);
+    mid_label(24,AH-58,150,42,"安装 .pkg",WHITE,1);
+    if(msg[0])label(190,AH-46,msg,msgTone?0xbb274b:0x0f7b32,0);
+    else label(190,AH-46,".pkg 文件放在个人卷 /home",DIM,0);
     if(confirming)paint_confirm();
 }
 // 确认框里每一行的 y 偏移（最多 5 行，紧凑排布）。
@@ -222,29 +223,64 @@ static void click(int x,int y){
         if(hit(x,y,cx+CF_W-124,by,96,34)){do_install();return;}
         return;
     }
-    if(hit(x,y,24,PACKH-58,150,42)){begin_pick();return;}
+    if(hit(x,y,24,AH-58,150,42)){begin_pick();return;}
     int yy=82;
     for(int k=0;k<listN;k++){
         if(k<listTop)continue;
         if(k-listTop>3)break;
-        if(hit(x,y,PACKW-112,yy+16,72,30)){uninstall(k);return;}
+        if(hit(x,y,AW-112,yy+16,72,30)){uninstall(k);return;}
         yy+=68;
     }
 }
+static CursorZone pcz[CURSOR_ZONE_MAX];
+static void pz_add(int *n,int x,int y,int w,int h,unsigned role){
+    if(*n>=CURSOR_ZONE_MAX)return;
+    CursorZone *z=&pcz[(*n)++];
+    z->x=x;z->y=y;z->w=w;z->h=h;z->role=role;
+}
+static void package_cursor_sync(void){
+    int n=0;
+    if(confirming){
+        int cx=cf_x();
+        const unsigned bits[]={PERM_FILES,PERM_ICONS,PERM_TIME,PERM_NET,PERM_REGISTRY};
+        int shown=0;
+        for(int i=0;i<5;i++){
+            if(!(pendPerms&bits[i]))continue;
+            pz_add(&n,cx+20,cf_perm0()+shown*26-2,CF_W-40,24,CF_LINK);
+            shown++;
+        }
+        int by=cf_btny();
+        pz_add(&n,cx+CF_W-232,by,96,34,CF_LINK);
+        pz_add(&n,cx+CF_W-124,by,96,34,CF_LINK);
+    }else{
+        pz_add(&n,24,AH-58,150,42,CF_LINK);
+        int yy=82;
+        for(int k=0;k<listN;k++){
+            if(k<listTop)continue;
+            if(k-listTop>3)break;
+            pz_add(&n,AW-112,yy+16,72,30,CF_LINK);
+            yy+=68;
+        }
+    }
+    cursor_map(pcz,(unsigned)n,0);
+}
 void app(void){
-    target(surface,PACKW,PACKH);
+    target(surface,AW,AH);
     static WinStyle style={STYLE_FUSED,0xf3f5fa,0};
     call(STYLE,(u32)&style);
     refresh_list();
     for(;;){
+        if(client_sync(&AW,&AH))target(surface,AW,AH);
         call(QUERY,(u32)&st);
         unsigned e;
         while((e=call(EVENT,0))){
+            if(e&RESIZED){if(client_sync(&AW,&AH))target(surface,AW,AH);continue;}
             if(!(e&CLICK))continue;
             click(e&4095,(e>>12)&4095);
         }
         paint();
         call(COMMIT,(u32)surface);
+        package_cursor_sync();
         call(WAIT,0);
     }
 }

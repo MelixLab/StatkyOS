@@ -17,7 +17,7 @@ const ICONS = [
   'color-palette', 'sun', 'moon', 'tasks', 'list', 'home', 'explore',
   'terminal', 'filter', 'sort', 'download', 'upload', 'share', 'cross',
   'checkmark', 'minus', 'resize-diagonal', 'thermometer', 'stopwatch', 'usb',
-  'printer', 'columns', 'grid'
+  'printer', 'columns', 'grid', 'mouse'
 ];
 const SIZES = [36, 24, 20];
 const SS = 4; // supersampling factor

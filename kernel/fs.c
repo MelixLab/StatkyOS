@@ -81,10 +81,17 @@ static int ata_wait(u16 port,int drq){
 static u8 device(int vol){return (vol&1)?0xf0:0xe0;}
 static int ata_sector(int vol,u32 lba,void *buf,int write,u32 count){
     if(iso_mode()){
-        if(vol || write)return 0;
+        if(vol)return 0;
         u32 total=*(volatile u32*)0x508;
         if(lba>=total || count>total-lba)return 0;
-        const volatile u8 *src=(const volatile u8*)(ISO_WINDOW+lba*512u);
+        u8 *disk=(u8*)(ISO_WINDOW+lba*512u);
+        if(write){
+            const u8 *src=(const u8*)buf;
+            for(u32 i=0;i<count*512u;i++)disk[i]=src[i];
+            sectors+=count;
+            return 1;
+        }
+        const volatile u8 *src=disk;
         u8 *dst=(u8*)buf;
         for(u32 i=0;i<count*512u;i++)dst[i]=src[i];
         sectors+=count;
@@ -343,7 +350,14 @@ static void migrate_attrs(VolumeState *v,int vol){
             n->owner=0;
             n->mode=(u8)FM_DEFAULT;
             n->flags=0;
-            if(vol==0 && i!=0 && under_system(v,i))n->flags=IF_PROTECTED;
+            if(vol==0 && i!=0 && under_system(v,i)){
+                // Administrators may install pointer packages into /System/Cursors;
+                // the shipped theme folders inside stay protected.
+                int cursorsDir=n->type==TYPE_DIR && streq(n->name,"Cursors") &&
+                    n->parent<MAX_INODES && streq(v->inode[n->parent].name,"System") &&
+                    v->inode[n->parent].parent==0;
+                n->flags=cursorsDir?0:IF_PROTECTED;
+            }
             if(vol==1 && n->type==TYPE_DIR)n->mode|=(FM_WRITE<<4);
         }
     }
@@ -725,6 +739,73 @@ int fs_write(int vol,u32 inode,const void *src,u32 size){
     return flush_bmp(vol)?(int)size:-1;
 fail:
     mark_extent(v,next.startClu,next.blocks,0);flush_bmp(vol);return -1;
+}
+// Write a byte range at an explicit offset, extending the exFAT contiguous
+// extent when needed. Used by FSWRITE streaming uploads (4 KiB chunks).
+int fs_write_at(int vol,u32 inode,u32 off,const void *src,u32 size){
+    if((unsigned)vol>=IDE_SLOTS || inode>=MAX_INODES || !vols[vol].present)return -1;
+    if(off>0x7fffffffu || size>0x7fffffffu-off)return -1;
+    VolumeState *v=&vols[vol];InodeC *n=&v->inode[inode];
+    if(!n->present || n->type!=TYPE_FILE)return -1;
+    if(!size)return 0;
+    u32 oldSize=n->size,oldBlocks=n->blocks,oldFirst=n->first,oldStart=n->startClu;
+    u32 end=off+size,newSize=end>oldSize?end:oldSize;
+    u32 need=(newSize+511)/512;
+    if(need>v->cluCount)return -1;
+    InodeC next=*n;
+    int moved=0,extra=0;
+    if(need>oldBlocks){
+        int extended=0;
+        if(oldBlocks && oldStart>=2 && oldStart+need-1<=v->cluCount+1){
+            int free=1;
+            for(u32 i=oldBlocks;i<need;i++)
+                if(bit_get(v->bmp,oldStart-2+i)){free=0;break;}
+            if(free){
+                mark_extent(v,oldStart+oldBlocks,need-oldBlocks,1);
+                next.blocks=need;extra=need-oldBlocks;extended=1;
+            }
+        }
+        if(!extended){
+            u32 newClu=reserve(v,need);
+            if(!newClu)return -1;
+            for(u32 b=0;b<oldBlocks;b++){
+                u8 tmp[512];
+                if(!vol_read(vol,oldFirst+b,tmp) ||
+                   !vol_write(vol,clu_sector(v,newClu)+b,tmp)){
+                    mark_extent(v,newClu,need,0);flush_bmp(vol);return -1;
+                }
+            }
+            next.startClu=newClu;next.first=clu_sector(v,newClu);next.blocks=need;moved=1;
+        }
+    }else if(need<oldBlocks){
+        next.blocks=need;
+    }
+    u32 done=0;
+    while(done<size){
+        u32 pos=off+done,blk=pos/512,bo=pos%512;
+        u32 chunk=512-bo;if(chunk>size-done)chunk=size-done;
+        u32 sector=next.first+blk;
+        if(bo || chunk<512){
+            u8 tmp[512];zero(tmp,512);
+            if(blk<oldBlocks && !vol_read(vol,sector,tmp))goto fail;
+            copyb(tmp+bo,(const u8*)src+done,chunk);
+            if(!vol_write(vol,sector,tmp))goto fail;
+        }else{
+            if(!vol_write(vol,sector,(const u8*)src+done))goto fail;
+        }
+        done+=chunk;
+    }
+    next.size=newSize;
+    if(!save_entry(vol,&next,0))goto fail;
+    if(moved)mark_extent(v,oldStart,oldBlocks,0);
+    else if(need<oldBlocks)mark_extent(v,oldStart+need,oldBlocks-need,0);
+    *n=next;
+    return flush_bmp(vol)?(int)size:-1;
+fail:
+    if(moved)mark_extent(v,next.startClu,next.blocks,0);
+    else if(extra)mark_extent(v,oldStart+oldBlocks,extra,0);
+    flush_bmp(vol);
+    return -1;
 }
 int fs_delete(int vol,u32 inode){
     if(linux_pinned(vol,inode))return -1;

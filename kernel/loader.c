@@ -5,6 +5,7 @@
 struct WinLoad win_load;
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
 unsigned loaded_pe32; // 1 when the last loaded module is a 32-bit PE32 image
+unsigned loaded_x64;  // 1 when the last loaded module is a 64-bit STX2 image
 unsigned sectors;
 // Load status: 0 ok, 1 missing, 2 invalid module, 3 unsupported ELF.
 unsigned load_error;
@@ -248,7 +249,7 @@ static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
         if(!relocate(o,o->rela,o->relasz) || !relocate(o,o->plt,o->pltsz))return 0;
     }
     loaded_linux=((end+4095)&~4095u)-image_base;
-    loaded_kb=loaded_linux/1024;loaded_pe32=0;load_error=0;
+    loaded_kb=loaded_linux/1024;loaded_pe32=0;loaded_x64=0;load_error=0;win_load.active=0;
     return e->entry+objects[0].bias;
 }
 // A Windows PE32 image is mapped at the fixed native 32-bit base. Absolute
@@ -367,14 +368,14 @@ static u32 load_win_pe(unsigned vol,unsigned inode,unsigned size,u8 *dst,u32 bas
     win_load.active=1;win_load.image_end=maxend;win_load.thunk_va=tva;win_load.imports_va=iva;
     win_load.import_count=n;win_load.heap_start=heapStart;win_load.heap_end=base+WIN_DATA_OFF;
     win_load.data_va=base+WIN_DATA_OFF;
-    loaded_kb=(maxend+1023)/1024;loaded_pe32=1;load_error=0;
+    loaded_kb=(maxend+1023)/1024;loaded_pe32=1;loaded_x64=0;loaded_linux=0;load_error=0;
     return base+entryRva;
 }
 u32 load_module(const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
     return load_volume(0,path,dest,base,limit,pt);
 }
 u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
-    loaded_linux=0;load_error=1;win_load.active=0;
+    loaded_linux=0;loaded_x64=0;loaded_pe32=0;load_error=1;win_load.active=0;
     u32 inode;
     if(fs_lookup(vol,path,&inode)<0)return 0;
     u32 size=fs_size(vol,inode);
@@ -391,18 +392,19 @@ u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *p
         if(entry)logline(path);
         return entry;
     }
-    if(size>32u*1024*1024)return 0;
-    if(h[0]==0x31585453 || h[0]==0x31444b53){
-        // STX1 user image or SKD1 kernel driver. All offsets are relative to base.
+    if(h[0]!=0x32585453 && size>32u*1024*1024)return 0; // STX2 (64-bit) may be larger
+    if(h[0]==0x31585453 || h[0]==0x32585453 || h[0]==0x31444b53){
+        // STX1/STX2 user image or SKD1 kernel driver. All offsets are relative to base.
         u32 entry=h[3],code=h[4],rw=h[5],file=h[6],mem=h[7];
-        if(h[0]!=(pt?0x31585453u:0x31444b53u) || h[1]!=1 || h[2]!=base)return 0;
+        u32 want=pt?(h[0]==0x32585453?0x32585453u:0x31585453u):0x31444b53u;
+        if(h[0]!=want || h[1]!=1 || h[2]!=base)return 0;
         if(entry<4096 || entry>=code || code>rw || (rw&4095) || rw>file)return 0;
         if(file!=size)return 0;
         if(file>mem || mem>limit)return 0;
         if(fs_read_at(vol,inode,4096,(void*)(dest+4096),file-4096)<0)return 0;
         for(unsigned i=file;i<mem;i++)*(u8*)(dest+i)=0;
         if(pt)for(unsigned i=0;i<rw;i+=4096)pt[i>>12]&=~2ULL;
-        loaded_kb=(mem+1023)/1024;loaded_pe32=0;load_error=0;
+        loaded_kb=(mem+1023)/1024;loaded_pe32=0;loaded_x64=(h[0]==0x32585453);loaded_linux=0;load_error=0;win_load.active=0;
         logline(path);return base+entry;
     }
     // Statky legacy PE32 clients (ImageBase == base, no imports) and native

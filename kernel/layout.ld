@@ -7,7 +7,7 @@ SECTIONS {
  ASSERT(. <= 0x50000, "boot payload exceeds 256 KiB")
  . = 0x100000;
  .bss (NOLOAD) : { bss_start = .; *(.bss*) *(COMMON) . = ALIGN(4); bss_end = .; }
- ASSERT(. <= 0x300000, "kernel memory overflow")
+ ASSERT(. <= 0x400000, "kernel memory overflow")
  .tasks 0x1000000 (NOLOAD) : { *(.tasks) }
  .linuxvm 0x1300000 (NOLOAD) : { *(.linuxvm) }
  ASSERT(SIZEOF(.linuxvm) <= 0x900000, "Linux VM tables overflow")

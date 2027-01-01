@@ -1,17 +1,21 @@
-Add-Type -AssemblyName System.Drawing
+﻿Add-Type -AssemblyName System.Drawing
 $chars=[Collections.Generic.SortedSet[int]]::new()
 32..126 | ForEach-Object { [void]$chars.Add($_) }
-Get-ChildItem user -Include '*.c','*.h' -Recurse | ForEach-Object {
-    foreach($c in ([IO.File]::ReadAllText($_.FullName)).ToCharArray()) {
-        if([int]$c -ge 128){[void]$chars.Add([int]$c)}
+# CJK ideographs and CJK punctuation ship in the separate 16x18 SharedFont
+# atlas (fontcjk.bin). Keep this proportional atlas small enough for the
+# kernel font window (0x1000..0x110000) and include only Latin-1/symbol glyphs.
+function Add-ExtraGlyphs($text){
+    foreach($c in $text.ToCharArray()){
+        $cp=[int]$c
+        if($cp -lt 128){continue}
+        if(($cp -ge 0x2000 -and $cp -le 0x206F) -or ($cp -ge 0x2E80 -and $cp -le 0x9FFF) -or
+           ($cp -ge 0xF900 -and $cp -le 0xFAFF) -or ($cp -ge 0xFF00 -and $cp -le 0xFFEF)){continue}
+        [void]$chars.Add($cp)
     }
 }
+Get-ChildItem user -Include '*.c','*.h' -Recurse | ForEach-Object { Add-ExtraGlyphs ([IO.File]::ReadAllText($_.FullName)) }
 if(Test-Path docs){
-    Get-ChildItem docs -Include '*.html','*.htm' -Recurse | ForEach-Object {
-        foreach($c in ([IO.File]::ReadAllText($_.FullName)).ToCharArray()) {
-            if([int]$c -ge 128){[void]$chars.Add([int]$c)}
-        }
-    }
+    Get-ChildItem docs -Include '*.html','*.htm' -Recurse | ForEach-Object { Add-ExtraGlyphs ([IO.File]::ReadAllText($_.FullName)) }
 }
 $stream=[IO.File]::Create("$PWD\build\font.bin")
 $writer=[IO.BinaryWriter]::new($stream)

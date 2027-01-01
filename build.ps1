@@ -17,6 +17,7 @@ function Invoke-Compiler($tool, [string[]]$options) {
 New-Item -ItemType Directory build -Force | Out-Null
 if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools,docs -Recurse -File -ErrorAction Ignore | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
 if ($RefreshFont -or !(Test-Path build/fontmono.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/fontmono.bin).LastWriteTime)) { & ./tools/fontmono.ps1 }
+if (!(Test-Path build/fontcjk.bin) -or (Get-Item build/fontcjk.bin).LastWriteTime -lt (Get-Item tools/fontcjk.ps1).LastWriteTime) { & ./tools/fontcjk.ps1 }
 $flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
 function New-Binary($name,$sources,$link,[switch]$Kernel64) {
     $objs = foreach($src in $sources){
@@ -38,17 +39,74 @@ function New-StatkyModule($name,$src,$base,$entry) {
     $extra=@()
     $opt=$flags+@('-Wno-unused-function','-Iuser','-fno-builtin')
     if($entry -eq 'app'){
-        $em='elf_i386'; $magic='0x31585453'; $limit='0x3e0000'
-        $opt+='-DUSER'
-        if($name -notin 'Beacon.stx','Hello.stx'){$extra+='build/font.o'}
+        if($name -eq 'Browser.stx'){
+            # Browser host + WebDeck engine run as native x86-64 ring-3.
+            $em='elf_x86_64'; $magic='0x32585453'; $limit='0x3e0000'
+            $opt=@('--target=x86_64-none-elf','-march=x86-64','-mno-mmx','-mno-sse','-mno-red-zone',
+                '-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables',
+                '-mcmodel=small','-Iuser','-fno-builtin','-DUSER','-DSTATKY_LIBC',
+                '-Ithird_party/netsurf/shim','-Ithird_party/netsurf/libwapcaplet/include',
+                '-Ithird_party/netsurf/libparserutils/include','-Ithird_party/netsurf/hubbub/include',
+                '-Ithird_party/netsurf/libcss/include','-Ithird_party/quickjs','-Ithird_party/qjs_shim',
+                '-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast','-Wall','-Wextra','-Werror',
+                '-Wno-unused-function','-c')
+            New-Item -ItemType Directory build/quickjs -Force | Out-Null
+            $qjsSrc=@('quickjs.c','dtoa.c','libregexp.c','libunicode.c','cutils.c')
+            $qjsFlags=@('--target=x86_64-none-elf','-march=x86-64','-msse2','-mno-red-zone',
+                '-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables',
+                '-mcmodel=small','-DUSER','-DSTATKY_LIBC','-DSTATKY_FREESTANDING',
+                '-DCONFIG_VERSION="2026-06-04"','-Ithird_party/quickjs','-Ithird_party/qjs_shim',
+                '-Ithird_party/netsurf/shim','-w','-c')
+            foreach($qf in $qjsSrc){
+                $qo="build/quickjs/$($qf -replace '\.c$','.o')"
+                $qs="third_party/quickjs/$qf"
+                if(!(Test-Path $qo) -or (Get-Item $qs).LastWriteTime -gt (Get-Item $qo).LastWriteTime){
+                    Invoke-Compiler clang ($qjsFlags+@($qs,'-o',$qo))
+                }
+            }
+            Invoke-Compiler clang @('--target=x86_64-none-elf','-c','user/iconlib64_only.S','-o','build/iconlib64.o')
+            $extra+='build/iconlib64.o'
+            $nat=@('--target=x86_64-none-elf','-march=x86-64','-mno-mmx','-mno-sse','-mno-red-zone',
+                '-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables',
+                '-mcmodel=small','-Ithird_party/netsurf/shim','-w','-c')
+            Invoke-Compiler clang ($nat+@('user/netsurf_compat.c','-o','build/netsurf_compat.o'))
+            $extra+='build/netsurf_compat.o'
+            $qmath=@('--target=x86_64-none-elf','-march=x86-64','-msse2','-mno-red-zone',
+                '-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables',
+                '-mcmodel=small','-Ithird_party/qjs_shim','-Ithird_party/netsurf/shim','-w','-c')
+            Invoke-Compiler clang ($qmath+@('user/qjs_math.c','-o','build/qjs_math.o'))
+            $extra+='build/qjs_math.o'
+            $extra+=Get-ChildItem 'build/quickjs' -Filter *.o | ForEach-Object { $_.FullName }
+            $extra+=Get-ChildItem 'build/netsurf' -Filter *.o | ForEach-Object { $_.FullName }
+        }else{
+            $em='elf_i386'; $magic='0x31585453'; $limit='0x3e0000'
+            $opt+='-DUSER'
+            # Fonts come from /System/Fonts (mapped read-only by the kernel);
+            # applications only link the icon assets they actually draw.
+            if($name -notin 'Beacon.stx','Hello.stx'){
+                $extra+='build/icons.o'
+            }
+        }
     }else{
         $em='elf_x86_64'; $magic='0x31444b53'; $limit='0x40000'
         $opt+=@('--target=x86_64-none-elf','-march=x86-64','-mno-red-zone','-Wno-int-to-pointer-cast','-Wno-pointer-to-int-cast')
     }
     Invoke-Compiler clang ($opt+@($src,'-o',$obj))
-    Invoke-Compiler ld.lld (@('-m',$em,'--build-id=none','-T','user/layout.ld','-e',$entry,
+    $linkArgs=@('-m',$em,'--build-id=none','-T','user/layout.ld','-e',$entry,
         "--defsym=image_base=$base","--defsym=entry_point=$entry","--defsym=module_magic=$magic",
-        "--defsym=image_limit=$limit",'-o',"build/$name.elf",$obj)+$extra)
+        "--defsym=image_limit=$limit")
+    if($entry -eq 'app'){
+        # System font pack mapped by the kernel at FONTMAP (see kernel/core.c).
+        $linkArgs+=@('--defsym=font=0xA001000','--defsym=fontcjk=0xA110000','--defsym=fontmono=0xA200000')
+    }
+    if($name -eq 'Browser.stx'){
+        $linkArgs+='--gc-sections'
+        $linkArgs+='-o',"build/$name.elf"
+        [IO.File]::WriteAllLines((Join-Path $PWD 'build/link_Browser.rsp'),($linkArgs+$obj+$extra))
+        Invoke-Compiler ld.lld @('@build/link_Browser.rsp')
+    }else{
+        Invoke-Compiler ld.lld ($linkArgs+@('-o',"build/$name.elf",$obj)+$extra)
+    }
     Invoke-Compiler llvm-objcopy @('-O','binary',"build/$name.elf",$out)
 }
 New-Item -ItemType Directory build/system -Force | Out-Null
@@ -56,9 +114,23 @@ New-Item -ItemType Directory build/system -Force | Out-Null
 if ($LASTEXITCODE) {throw "Icon build failed"}
 & node tools/iconlib.js
 if ($LASTEXITCODE) {throw "Icon library build failed"}
+Invoke-Compiler clang @('--target=i386-none-elf','-c','user/iconlib.S','-o','build/icons.o')
+Invoke-Compiler clang @('--target=x86_64-none-elf','-c','user/iconlib.S','-o','build/icons64.o')
+# System font pack: /System/Fonts/zh-CN.fnt (loaded by the kernel, shared RO).
+$lat=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
+$cjk=[IO.File]::ReadAllBytes("$PWD\build\fontcjk.bin")
+$mono=[IO.File]::ReadAllBytes("$PWD\build\fontmono.bin")
+$pack=[byte[]]::new(0x200000+$mono.Length)
+$packHdr=@([uint32]0x464B5453,[uint32]1,[uint32]$pack.Length,[uint32]0x1000,[uint32]$lat.Length,[uint32]0x110000,[uint32]$cjk.Length,[uint32]0x200000,[uint32]$mono.Length)
+for($i=0;$i -lt $packHdr.Length;$i++){[Array]::Copy([BitConverter]::GetBytes($packHdr[$i]),0,$pack,$i*4,4)}
+$packName=[Text.Encoding]::ASCII.GetBytes('Statky UI (zh-CN)')
+[Array]::Copy($packName,0,$pack,36,$packName.Length)
+[Array]::Copy($lat,0,$pack,0x1000,$lat.Length)
+[Array]::Copy($cjk,0,$pack,0x110000,$cjk.Length)
+[Array]::Copy($mono,0,$pack,0x200000,$mono.Length)
+[IO.File]::WriteAllBytes("$PWD\build\font_zh-CN.fnt",$pack)
 & node tools/build-winpe.js
 if ($LASTEXITCODE) {throw "Win32 test image build failed"}
-Invoke-Compiler clang @('--target=i386-none-elf','-c','user/font.S','-o','build/font.o')
 New-StatkyModule Canvas.skd drivers/display.c 0x300000 DriverEntry
 New-StatkyModule Pointer.skd drivers/input.c 0x340000 DriverEntry
 New-StatkyModule Net.skd drivers/net.c 0x380000 DriverEntry
@@ -75,6 +147,52 @@ New-StatkyModule Terminal.stx user/terminal.c 0x4000000 app
 New-StatkyModule Bench.stx user/bench.c 0x4000000 app
 New-StatkyModule Store.stx user/store.c 0x4000000 app
 New-StatkyModule Package.stx user/package.c 0x4000000 app
+$qjsPre=[IO.File]::ReadAllText((Join-Path $PWD 'user/qjs_prelude.js'))
+$qjsPre=$qjsPre.Replace('\','\\').Replace('"','\"').Replace("`r`n","\n").Replace("`r","\n").Replace("`n","\n")
+[IO.File]::WriteAllText((Join-Path $PWD 'build/qjs_prelude.inc'),"static const char qjs_prelude_js[] = `"$qjsPre`";`n",[Text.Encoding]::ASCII)
+# Build the embedded NetSurf HTML/CSS libraries for WebDeck.
+$nsRoot = Join-Path $PWD 'third_party\netsurf'
+$nsOut = Join-Path $PWD 'build\netsurf'
+New-Item -ItemType Directory $nsOut -Force | Out-Null
+$genExe = Join-Path $PWD 'build\gen_parser.exe'
+$genSrc = Join-Path $PWD 'third_party\netsurf\libcss\src\parse\properties\css_property_parser_gen.c'
+if (!(Test-Path $genExe) -or (Get-Item $genSrc).LastWriteTime -gt (Get-Item $genExe).LastWriteTime) {
+    & "$Bin\clang.exe" @('-O2',$genSrc,'-o',$genExe)
+    if ($LASTEXITCODE) { throw 'libcss parser generator build failed' }
+}
+$autogenDir = Join-Path $PWD 'build\netsurf_autogen'
+New-Item -ItemType Directory $autogenDir -Force | Out-Null
+$propGen = Join-Path $PWD 'third_party\netsurf\libcss\src\parse\properties\properties.gen'
+foreach ($line in Get-Content $propGen) {
+    if ($line -match '^([^#][^:]+):') {
+        $key = $Matches[1]
+        $auto = Join-Path $autogenDir "autogenerated_$key.c"
+        if (!(Test-Path $auto) -or (Get-Item $propGen).LastWriteTime -gt (Get-Item $auto).LastWriteTime) {
+            & $genExe -o $auto $line
+            if ($LASTEXITCODE) { throw "libcss parser generation failed: $key" }
+        }
+    }
+}
+$nsBase = @('--target=x86_64-none-elf','-march=x86-64','-mno-mmx','-mno-sse','-mno-red-zone','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mcmodel=small','-DUSER','-DSTATKY_LIBC','-DSTATKY_FREESTANDING','-DWITHOUT_ICONV_FILTER','-Ithird_party/netsurf/shim','-Ithird_party/netsurf/libwapcaplet/include','-Ithird_party/netsurf/libparserutils/include','-Ithird_party/netsurf/hubbub/include','-Ithird_party/netsurf/libcss/include','-w','-c')
+Get-ChildItem $nsRoot -Recurse -Filter *.c | Where-Object { $_.Name -ne 'css_property_parser_gen.c' } | ForEach-Object {
+    $rel = $_.FullName.Substring($nsRoot.Length+1)
+    $o = Join-Path $nsOut (($rel -replace '[\\/]','_') -replace '\.c$','.o')
+    if (!(Test-Path $o) -or $_.LastWriteTime -gt (Get-Item $o).LastWriteTime) {
+        $nsInc = switch -Wildcard ($rel) {
+            'hubbub*' { @('-Ithird_party/netsurf/hubbub/src','-Ithird_party/netsurf/libparserutils/src') }
+            'libcss*' { @('-Ithird_party/netsurf/libcss/src','-Ithird_party/netsurf/libparserutils/src') }
+            'libparserutils*' { @('-Ithird_party/netsurf/libparserutils/src') }
+            default { @() }
+        }
+        Invoke-Compiler clang ($nsBase+$nsInc+@($_.FullName,'-o',$o))
+    }
+}
+Get-ChildItem $autogenDir -Filter *.c | ForEach-Object {
+    $o = Join-Path $nsOut (($_.BaseName) + '.o')
+    if (!(Test-Path $o) -or $_.LastWriteTime -gt (Get-Item $o).LastWriteTime) {
+        Invoke-Compiler clang ($nsBase+@('-Ithird_party/netsurf/libcss/src','-Ithird_party/netsurf/libparserutils/src',$_.FullName,'-o',$o))
+    }
+}
 New-StatkyModule Browser.stx user/browser.c 0x4000000 app
 New-StatkyModule NetSvc.stx user/netsvc.c 0x4000000 app
 New-StatkyModule Hello.stx user/hello.c 0x4000000 app
@@ -143,6 +261,7 @@ $mods=@(
     @("$PWD\build\system\Package.stx",'/System/Apps/Package.stx'),
     @("$PWD\build\system\Browser.stx",'/System/Apps/Browser.stx'),
     @("$PWD\docs\demo.html",'/System/Docs/demo.html'),
+    @("$PWD\build\font_zh-CN.fnt",'/System/Fonts/zh-CN.fnt'),
     @("$PWD\build\system\NetSvc.stx",'/System/Apps/NetSvc.stx'),
     @("$PWD\build\system\Hello.stx",'/System/Apps/Hello.stx'),
     @("$PWD\user\wallpapers\light.rgb565",'/System/Wallpapers/light.rgb565'),
@@ -180,6 +299,34 @@ Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-e','_start','--build-id=n
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-pie','--dynamic-linker=/lib/ld-probe.so','--build-id=none','-o','build/handoff.elf','build/linux-start.o','build/sparse.o')
 $mods+=,@("$PWD/build/ld-probe.so",'/Linux/lib/ld-probe.so')
 $mods+=,@("$PWD/build/handoff.elf",'/Linux/bin/handoff.elf')
+
+# Windows mouse pointer themes: every .cur/.ani in the sample pack ships as a
+# normal theme folder under /System/Cursors so Settings/Prism can load it.
+$cursorPack = Join-Path $PSScriptRoot 'cursor_src\鼠标指针'
+if (!(Test-Path -LiteralPath $cursorPack)) { $cursorPack = Join-Path (Split-Path $PSScriptRoot -Parent) 'cursor_src\鼠标指针' }
+if (Test-Path -LiteralPath $cursorPack) {
+    # Ship the full Windows 17-role pointer set; Settings/Prism maps every role.
+    foreach ($cf in Get-ChildItem -LiteralPath $cursorPack -File | Where-Object { $_.Extension -match '^\.(ani|cur)$' }) {
+        $mods += ,@($cf.FullName, "/System/Cursors/PandaTomato/$($cf.Name)")
+    }
+    $cursorInf = Join-Path $cursorPack 'here\右键安装.inf'
+    if (Test-Path -LiteralPath $cursorInf) {
+        $mods += ,@($cursorInf, '/System/Cursors/PandaTomato/右键安装.inf')
+    }
+}
+$mods += ,@("$PSScriptRoot\isobuild\cursor_config.txt", '/CursorConfig.txt')
+# Host addresses for the VM file transfer tool. VMware NAT's 10.0.2.2 host
+# loopback is broken on some builds, so Tools also tries the build machine's
+# LAN addresses listed here (the host server binds 0.0.0.0:8765).
+try {
+    $tip = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Ignore | Where-Object {
+        $_.IPAddress -notmatch '^(127\.|169\.254\.)' -and $_.InterfaceAlias -notmatch 'VMware|Loopback|Bluetooth|蓝牙'
+    } | Select-Object -ExpandProperty IPAddress -Unique
+    if ($tip) {
+        [IO.File]::WriteAllText("$PWD\build\transfer_host.txt", (($tip -join "`n") + "`n"), [Text.Encoding]::ASCII)
+        $mods += ,@("$PWD\build\transfer_host.txt", '/TransferHost.txt')
+    }
+} catch {}
 # PIE with a transitive shared-library dependency and a large zero-fill segment.
 Invoke-Compiler clang @('--target=x86_64-linux-gnu','-ffreestanding','-fno-stack-protector','-fPIC','-Os','-Wall','-Werror','-c','linux/bridge.c','-o','build/bridge.o')
 Invoke-Compiler ld.lld @('-m','elf_x86_64','-shared','-soname','libbridge.so','--build-id=none','-o','build/libbridge.so','build/bridge.o','build/libstatky.so')
