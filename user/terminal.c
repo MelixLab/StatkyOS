@@ -1223,16 +1223,28 @@ static int hist_rows(void){
     int maxLines=(AH-top-8)/LINE_H;if(maxLines<2)maxLines=2;
     return maxLines-1;
 }
+static void paint_term_icon(int x,int y,u32 fg,u32 bg){
+    // Rounded terminal prompt: a crisp framed ">_" glyph that stays legible
+    // against both the active and inactive tab surfaces.
+    box(x,y,20,20,5,fg);
+    box(x+1,y+1,18,18,4,bg);
+    for(int j=0;j<12;j++)dot(x+5+j/2,y+5+j,fg);
+    for(int j=0;j<12;j++)dot(x+5+j/2,y+15-j,fg);
+    box(x+11,y+13,5,2,1,fg);
+}
 static void paint_tab_button(int x,int menu,u32 fg){
-    int y=TABH/2-13;
-    box(x,y,28,26,7,tabMenu?0x333333:0x262626);
+    // Borderless flat icons: no hover/background plate, just the glyph centred
+    // on the tab strip's optical midline (TABH/2).
+    int cy=TABH/2;
     if(menu){
-        box(x+8,y+7,12,2,1,fg);
-        box(x+8,y+12,12,2,1,fg);
-        box(x+8,y+17,12,2,1,fg);
+        int on=tabMenu?0xf2f2f2:fg;
+        box(x+8,cy-5,12,2,1,on);
+        box(x+8,cy,12,2,1,on);
+        box(x+8,cy+5,12,2,1,on);
     }else{
-        box(x+8,y+12,12,2,1,fg);
-        box(x+13,y+7,2,12,1,fg);
+        int on=0xe6e6e6;
+        box(x+8,cy,12,2,1,on);
+        box(x+13,cy-5,2,12,1,on);
     }
 }
 static void paint_tabs(void){
@@ -1245,9 +1257,10 @@ static void paint_tabs(void){
             box(tx,TABH-10,TT_W,10,0,0x252526);
         }
         u32 fg=act?0xf2f2f2:0x9aa0a6;
-        lib_icon(tx+10,(TABH-20)/2,IL_TERMINAL,20,fg);
+        u32 bg=act?0x252526:0x161616;
+        paint_term_icon(tx+10,(TABH-20)/2,fg,bg);
         char tb[24];int bn=0;cat(tb,&bn,"终端 ");catn(tb,&bn,i+1);
-        label(tx+38,12,tb,fg,0);
+        label(tx+38,16,tb,fg,0);
         if(ttN>1){
             int cx=tx+TT_W-18,cy=TABH/2;
             for(int j=-3;j<=3;j++){dot(cx+j,cy+j,0x9aa0a6);dot(cx+j,cy-j,0x9aa0a6);}

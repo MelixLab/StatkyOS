@@ -56,8 +56,9 @@ static char net_pending_url[180];
 // reports a page warning when CSS cannot grow any further.
 extern size_t ns_heap_free(void);
 extern void wd_set_css_warning(const char *s);
-#define CSS_NET_MAX (524288u)
-#define CSS_RESERVE (420u * 1024u)
+#define CSS_NET_MAX (192u * 1024u)
+#define CSS_RESERVE (96u * 1024u)
+#define CSS_STEP (32u * 1024u)
 static int net_kind=0; // 0 = HTML, 1 = stylesheet
 static char *css_text=0;
 static unsigned css_text_len=0,css_text_cap=0;
@@ -74,13 +75,19 @@ static void css_free_all(void){
 static int css_reserve_room(unsigned need_extra){
     if(!css_text){css_text_cap=0;css_text_len=0;}
     if(css_text_len+need_extra+1<=css_text_cap)return 1;
+    size_t need=css_text_len+need_extra+1;
+    if(css_text_len>=CSS_NET_MAX){
+        wd_set_css_warning("样式表超出容量上限，后续 CSS 未加载");
+        css_truncated=1;return 0;
+    }
+    if(need>CSS_NET_MAX+1)need=CSS_NET_MAX+1;
     size_t used=css_text?malloc_usable_size(css_text):0;
     size_t freeb=ns_heap_free();
     size_t available=freeb>CSS_RESERVE?freeb-CSS_RESERVE:0;
     size_t want=used+need_extra+1;
-    // First try growing by exactly what this request needs, up to remaining memory.
+    if(want>CSS_NET_MAX+1)want=CSS_NET_MAX+1;
     if(want>used+available)want=used+available;
-    if(want<css_text_len+need_extra+1){
+    if(want<need){
         wd_set_css_warning("样式表过大，超出可用内存，后续 CSS 未加载");
         css_truncated=1;return 0;
     }
@@ -693,6 +700,7 @@ static void parse_css_links(void){
                     int dup=0;
                     for(int i=0;i<css_n;i++)if(ceq(css_reqs[i].host,r.host)&&ceq(css_reqs[i].path,r.path)){dup=1;break;}
                     if(!dup){
+                        if(css_n>=4)break;
                         if(css_n>=css_cap){
                             int nc=css_cap?css_cap*2:8;
                             CssReq *na=(CssReq*)realloc(css_reqs,(size_t)nc*sizeof(CssReq));
@@ -735,13 +743,17 @@ static void finish_css_background(void){
     if(try_pending_nav())return;
     int idx=net_tab;
     if(idx<0 || idx>=tabN || !ceq(tabs[idx].url,net_url))return;
-    if(net_page_shown && css_text_len){
+    if(!net_page_shown){
+        // First paint waits for the external CSS, so the loading page never
+        // flashes an unstyled document; after the deadline partial CSS is used.
+        render_loaded_main(&tabs[idx]);net_page_shown=1;
+    }else if(css_text_len){
         rerender_with_css(&tabs[idx]);
     }
 }
 static void request_css_next(void){
     while(css_cur<css_n && st.uptime<=css_deadline){
-        if(!css_reserve_room(CSS_NET_MAX)){finish_css_background();return;}
+        if(!css_reserve_room(CSS_STEP)){finish_css_background();return;}
         CssReq *r=&css_reqs[css_cur];
         NetReq nr;memset(&nr,0,sizeof nr);
         nr.op=NET_OP_HTTP;
@@ -800,6 +812,10 @@ static void poll_network(void){
     if(!net_abandon && net_kind==1 && css_deadline && st.uptime>css_deadline){
         // Stop waiting for very slow sheets; whatever CSS has arrived is kept.
         net_abandon=1;
+        if(!net_page_shown){
+            int idx=net_tab;
+            if(idx>=0 && idx<tabN && ceq(tabs[idx].url,net_url)){render_loaded_main(&tabs[idx]);net_page_shown=1;}
+        }
         return;
     }
     if(!net_abandon && net_kind==0 && html_deadline && st.uptime>html_deadline){
@@ -844,7 +860,7 @@ static void poll_network(void){
         css_cur++;
         if(css_text_len){
             int idx=net_tab;
-            if(net_page_shown && idx>=0 && idx<tabN && ceq(tabs[idx].url,net_url))
+            if(net_page_shown && idx>=0 && idx<tabN && ceq(tabs[idx].url,net_url) && css_cur+6>=css_n)
                 rerender_with_css(&tabs[idx]);
         }
         if(st.uptime>css_deadline || css_cur>=css_n || css_truncated){
@@ -870,11 +886,16 @@ static void poll_network(void){
             parse_css_links();
             // Render the HTML immediately with whatever CSS is embedded; external
             // sheets are a bounded background enhancement, never a loading gate.
-            render_loaded_main(t);net_page_shown=1;
             if(css_n>0){
-                css_deadline=st.uptime+12000;
+                // Keep the loading surface up while the compact stylesheet set
+                // is fetched; finish_css_background() paints the styled page.
+                net_page_shown=0;t->extState=1;t->animAt=st.uptime;
+                css_deadline=st.uptime+30000;
                 net_loading=1;net_kind=1;net_animAt=st.uptime;
                 request_css_next();
+                if(!net_loading)finish_css_background();
+            }else{
+                render_loaded_main(t);net_page_shown=1;
             }
             return;
         }
@@ -1474,7 +1495,7 @@ void app(void){
         call(QUERY,(u32)&st);
         if(client_sync(&AW,&AH))browser_resize();
         poll_network();
-        if(net_loading && !net_abandon && net_kind==0 && net_tab>=0 && net_tab<tabN && ceq(tabs[net_tab].url,net_url)
+        if(net_loading && !net_abandon && (net_kind==0 || net_kind==1) && net_tab>=0 && net_tab<tabN && ceq(tabs[net_tab].url,net_url)
            && st.uptime-net_animAt>=3){
             net_animAt=st.uptime;
             build_loading(&tabs[net_tab],net_host);

@@ -77,12 +77,17 @@ static int bl_len(const BLen *l,int base){
     return 0;
 }
 static int bl_len_eq(const BLen *a,const BLen *b){return a->u==b->u&&a->v==b->v;}
+static int bl_str_eq(const char *a,const char *b){if(!a||!b)return 0;while(*a&&*a==*b){a++;b++;}return *a==*b;}
 static int bl_tag(const NNode *n,const char *t){return ns_tag_is(n,t);}
 static int bl_replaced_tag(const NNode *n){
     return bl_tag(n,"img")||bl_tag(n,"input")||bl_tag(n,"textarea")||bl_tag(n,"select")||
            bl_tag(n,"svg")||bl_tag(n,"video")||bl_tag(n,"canvas");
 }
 static int bl_skip_tag(const NNode *n){
+    if(bl_tag(n,"input")){
+        const char *ty=ns_attr_value((NNode*)n,"type");
+        if(bl_str_eq(ty,"hidden"))return 1;
+    }
     return bl_tag(n,"head")||bl_tag(n,"script")||bl_tag(n,"style")||bl_tag(n,"title")||
            bl_tag(n,"meta")||bl_tag(n,"link")||bl_tag(n,"base")||bl_tag(n,"noscript")||bl_tag(n,"template");
 }
@@ -1015,12 +1020,38 @@ static void bl_paint(WdPage *p,BNode *b,int depth,const char **lastHref,int *las
     int isHr=bl_tag(b->dom,"hr");
     if(vis && b->w>0 && b->h>0){
         if(isRepl){
-            u32 bg=s->bg!=0xffffffffu?s->bg:0xE9EDF2;
+            int isField=bl_tag(b->dom,"input")||bl_tag(b->dom,"textarea");
+            u32 bg=s->bg!=0xffffffffu?s->bg:(isField?0xFFFFFF:0xE9EDF2);
             wd_add_rect(p,b->x,b->y,b->w,b->h,0,bg);
             wd_add_rect(p,b->x,b->y,b->w,1,0,0xC7CDD6);
             wd_add_rect(p,b->x,b->y+b->h-1,b->w,1,0,0xC7CDD6);
             wd_add_rect(p,b->x,b->y,1,b->h,0,0xC7CDD6);
             wd_add_rect(p,b->x+b->w-1,b->y,1,b->h,0,0xC7CDD6);
+            if(isField){
+                // Render the control's value (or placeholder) inside its box:
+                // search fields and submit buttons would otherwise be blank.
+                const char *v=ns_attr_value(b->dom,"value");
+                const char *ph=ns_attr_value(b->dom,"placeholder");
+                const char *ty=ns_attr_value(b->dom,"type");
+                int isBtn=bl_tag(b->dom,"input")&&ty&&(bl_str_eq(ty,"submit")||bl_str_eq(ty,"button")||bl_str_eq(ty,"reset"));
+                if(v&&v[0]){
+                    int size=s->size;int th=size>=2?22:(size==1?16:14);
+                    if(isBtn){
+                        int tw=wd_measure(v,size);
+                        if(tw<=b->w-4){int tx=b->x+(b->w-tw)/2;if(tx<b->x+2)tx=b->x+2;
+                            int tyy=b->y+(b->h-th)/2;if(tyy<b->y+1)tyy=b->y+1;
+                            wd_add_text(p,tx,tyy,v,s->size?s->color:0x1F1F1F,size);}
+                    }else{
+                        int tx=b->x+6;
+                        int tyy=b->y+(b->h-th)/2;if(tyy<b->y+1)tyy=b->y+1;
+                        wd_add_text(p,tx,tyy,v,s->size?s->color:INK,size);
+                    }
+                }else if(ph&&ph[0]){
+                    int size=s->size;int th=size>=2?22:(size==1?16:14);
+                    int tyy=b->y+(b->h-th)/2;if(tyy<b->y+1)tyy=b->y+1;
+                    wd_add_text(p,b->x+6,tyy,ph,0x767676,size);
+                }
+            }
         }else{
             if(isHr){
                 wd_add_rect(p,b->x,b->y,b->w,b->h,0,s->bg!=0xffffffffu?s->bg:0xD0D4DA);
@@ -1118,7 +1149,7 @@ static int wd_render_blink(WdPage *p,const char *html,const char *css,unsigned c
     p->contentH=bl_max_bottom+20;
     if(p->contentH<NS_VIEW_H)p->contentH=NS_VIEW_H;
     {
-        int wy=0;
+        int wy=0,base=p->count;
         if(ns_css_warn[0]){
             wd_add_rect(p,0,wy,NS_VIEW_W,20,0,0xFFF1B8);
             wd_add_text(p,8,wy+3,ns_css_warn,0x8A4B00,1);
@@ -1128,6 +1159,10 @@ static int wd_render_blink(WdPage *p,const char *html,const char *css,unsigned c
             wd_add_rect(p,0,wy,NS_VIEW_W,20,0,0xFDE2E2);
             wd_add_text(p,8,wy+3,ns_js_warn,0x9B1C1C,1);
             wy+=20;
+        }
+        if(wy){
+            for(int i=0;i<base;i++)p->item[i].y=(short)(p->item[i].y+wy);
+            p->contentH+=wy;
         }
     }
     if(p->count==0){

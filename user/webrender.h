@@ -31,6 +31,7 @@ struct NNode {
     void *lcdata;
     lwc_string *name,*id,**classes;
     char *href,*style,*text;
+    char *value,*placeholder,*itype; // form-control attributes kept for rendering
     u32 len;
     u16 nclass;
     u8 type,skip,refs,pad;
@@ -148,6 +149,14 @@ static void ns_attr_set(NNode *n,const char *name,size_t nl,const char *val,size
     nm[nl]=0;
     if(ns_streq(nm,"href")){
         n->href=ar_copy(val,vl);
+    }else if(ns_streq(nm,"value")){
+        n->value=ar_copy(val,vl<96?vl:96);
+    }else if(ns_streq(nm,"placeholder")){
+        n->placeholder=ar_copy(val,vl<72?vl:72);
+    }else if(ns_streq(nm,"type")){
+        char tb[20];size_t tl=vl<19?vl:19;
+        for(size_t i=0;i<tl;i++){char c=val[i];if(c>='A'&&c<='Z')c+=32;tb[i]=c;}
+        tb[tl]=0;n->itype=ar_copy(tb,tl);
     }else if(ns_streq(nm,"style")){
         n->style=ar_copy(val,vl);
     }else if(ns_streq(nm,"id")){
@@ -468,6 +477,9 @@ static const char *ns_attr_value(NNode *n,const char *name){
     if(ns_streq(name,"class"))return n->nclass?" ":0;
     if(ns_streq(name,"style"))return n->style;
     if(ns_streq(name,"href"))return n->href;
+    if(ns_streq(name,"value"))return n->value;
+    if(ns_streq(name,"placeholder"))return n->placeholder;
+    if(ns_streq(name,"type"))return n->itype;
     return 0;
 }
 static const char *ns_qname_cstr(const css_qname *q){

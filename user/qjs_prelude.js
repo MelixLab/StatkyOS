@@ -521,6 +521,19 @@
     removeEventListener: function (type, fn) { removeListener(document, type, fn); },
     dispatchEvent: function (ev) { fire(document, ev && ev.type ? ev.type : 'event', ev); return true; }
   };
+  var __cookie = '';
+  defProp(document, 'cookie', function () { return __cookie; }, function (v) {
+    v = String(v);
+    var k = v.split('=')[0];
+    var a = __cookie ? __cookie.split(/;\s*/) : [];
+    for (var i = a.length - 1; i >= 0; i--) if (a[i].split('=')[0] === k) a.splice(i, 1);
+    if (v) a.push(v);
+    __cookie = a.join('; ');
+  });
+  document.URL = ''; document.documentURI = ''; document.referrer = ''; document.domain = '';
+  document.inputEncoding = 'UTF-8'; document.charset = 'UTF-8'; document.xmlVersion = null;
+  document.scripts = []; document.forms = []; document.images = []; document.links = [];
+  document.currentScript = null; document.hidden = false; document.visibilityState = 'visible';
   defProp(document, 'body', function () { return wrap(__dom.root('body')); });
   defProp(document, 'head', function () { return wrap(__dom.root('head')); });
   defProp(document, 'documentElement', function () { return wrap(__dom.root('html')); });
@@ -550,13 +563,27 @@
   G.alert = function () {};
   G.confirm = function () { return false; };
   G.prompt = function () { return null; };
-  G.navigator = { userAgent: 'StatkyOS WebDeck/1.0', language: 'zh-CN', languages: ['zh-CN'], platform: 'StatkyOS' };
+  G.navigator = { userAgent: 'Mozilla/5.0 (Linux; U; Android 4.0.3; en-us; Galaxy Nexus Build/IML74K) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30', appName: 'Netscape', appVersion: '5.0', platform: 'Linux armv7l', language: 'zh-CN', languages: ['zh-CN', 'zh'], cookieEnabled: true, onLine: true, doNotTrack: null, vendor: '', maxTouchPoints: 0, hardwareConcurrency: 4 };
+  G.name = ''; G.screenX = 0; G.screenY = 0; G.outerWidth = 840; G.outerHeight = 476;
+  G.devicePixelRatio = 1; G.opener = null; G.closed = false; G.status = '';
   G.location = { href: '', protocol: 'file:', host: '', hostname: '', pathname: '', search: '', hash: '', reload: function () {}, assign: function () {}, replace: function () {} };
   G.screen = { width: 840, height: 476, availWidth: 840, availHeight: 476 };
   G.innerWidth = 840; G.innerHeight = 476; G.outerWidth = 840; G.outerHeight = 476;
   G.pageXOffset = 0; G.pageYOffset = 0; G.scrollX = 0; G.scrollY = 0;
   G.scrollTo = function () {}; G.scrollBy = function () {}; G.scroll = function () {};
-  G.performance = { now: function () { try { return Date.now(); } catch (e) { return 0; } } };
+  var __perfStart = Date.now ? Date.now() : 1798416000000;
+  G.performance = {
+    now: function () { try { return Math.max(0, Date.now() - __perfStart); } catch (e) { return 0; } },
+    timing: { navigationStart: __perfStart, fetchStart: __perfStart, domainLookupStart: __perfStart, domainLookupEnd: __perfStart,
+      connectStart: __perfStart, connectEnd: __perfStart, requestStart: __perfStart, responseStart: __perfStart, responseEnd: __perfStart,
+      domLoading: __perfStart, domInteractive: __perfStart, domContentLoadedEventStart: __perfStart, domContentLoadedEventEnd: __perfStart,
+      domComplete: __perfStart, loadEventStart: __perfStart, loadEventEnd: __perfStart, redirectStart: 0, redirectEnd: 0, unloadEventStart: 0, unloadEventEnd: 0 },
+    navigation: { type: 0, redirectCount: 0, TYPE_NAVIGATE: 0, TYPE_RELOAD: 1 },
+    timeOrigin: __perfStart,
+    getEntries: function () { return []; }, getEntriesByType: function () { return []; }, getEntriesByName: function () { return []; },
+    mark: function () {}, measure: function () {}, clearMarks: function () {}, clearMeasures: function () {}, clearResourceTimings: function () {},
+    setResourceTimingBufferSize: function () {}, toJSON: function () { return {}; }
+  };
   var __storage = {};
   G.localStorage = {
     getItem: function (k) { k = String(k); return Object.prototype.hasOwnProperty.call(__storage, k) ? __storage[k] : null; },

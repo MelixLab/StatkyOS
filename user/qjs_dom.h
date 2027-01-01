@@ -454,6 +454,8 @@ static const JSCFunctionListEntry qjs_dom_funcs[]={
 
 static void qjs_set_exception(JSContext *ctx,const char *prefix){
     JSValue ex=JS_GetException(ctx);
+    // Keep the first failure: later errors are usually fallout from it.
+    if(ns_js_warn[0]){JS_FreeValue(ctx,ex);return;}
     const char *s=JS_ToCString(ctx,ex);
     if(s){
         int i=0;if(prefix)for(;prefix[i]&&i<60;i++)ns_js_warn[i]=prefix[i];

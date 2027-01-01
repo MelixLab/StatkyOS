@@ -515,7 +515,17 @@ static void build_http_req(char *out,int max,const char *host,const char *path,u
         while(tn>0)pb[n++]=tmp[--tn];pb[n]=0;
         scat(out,max,":");scat(out,max,pb);
     }
-    scat(out,max,"\r\nUser-Agent: StatkyOS WebDeck/0.6\r\nAccept: text/html,text/plain,*/*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    // Present as a lightweight mobile WebKit client to Bing so it serves its
+    // compact single-column page (far fewer stylesheets and no desktop-only
+    // scripts) that the built-in StatkyWeb engine can actually lay out.
+    int bing=0;
+    for(const char *q=host;q&&*q;q++){
+        if((q[0]=='b'||q[0]=='B')&&(q[1]=='i'||q[1]=='I')&&(q[2]=='n'||q[2]=='N')&&(q[3]=='g'||q[3]=='G')&&(q[4]=='.'||q[4]=='4')){bing=1;break;}
+    }
+    if(bing)
+        scat(out,max,"\r\nUser-Agent: Mozilla/5.0 (Linux; U; Android 4.0.3; en-us; Galaxy Nexus Build/IML74K) AppleWebKit/534.30 (KHTML, like Gecko) Version/4.0 Mobile Safari/534.30\r\nAccept: text/html,application/xhtml+xml,text/css,*/*;q=0.8\r\nAccept-Language: zh-CN,zh;q=0.9,en;q=0.6\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
+    else
+        scat(out,max,"\r\nUser-Agent: StatkyOS WebDeck/0.6\r\nAccept: text/html,text/plain,*/*\r\nAccept-Language: zh-CN,zh;q=0.9,en;q=0.6\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n");
 }
 static int mem_has_ci(const u8 *p,unsigned n,const char *s){
     int sl=0;while(s[sl])sl++;
@@ -581,7 +591,7 @@ static int http_get_once(const char *host,u32 ip,unsigned port,const char *path,
     }
     if(!connected){tcp_active=0;tls_mode=0;return 0;}
     tcp_snd_nxt=tcp_iss+1u;
-    static char req[512];
+    static char req[768];
     build_http_req(req,sizeof req,host,path,port);
     unsigned rl=(unsigned)sl(req);
     int req_sent=0;
