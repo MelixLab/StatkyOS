@@ -794,7 +794,8 @@ static int cursor_role_at(int x,int y){
             // empty strip drags the window; everything else is app-defined.
             if(top==10 && ly<UI_TITLE_H){
                 if(lx>=p->w-50 || lx>=p->w-92)return CF_LINK;
-                return CF_MOVE;
+                unsigned dragFrom=st.styleDrag[top];
+                if(dragFrom>0 && lx>=(int)dragFrom && lx<p->w-92)return CF_MOVE;
             }
             if(browser_win(p) && ly<UI_TITLE_H){
                 if(lx>=p->w-50 || lx>=p->w-92)return CF_LINK;
@@ -2031,14 +2032,18 @@ static void click(void){
         x=x*p->w/win_w(p);y=y*(p->h+ch)/win_h(p);
         open_window(i);
         if(i==10 && y<UI_TITLE_H){
-            // The Terminal's tab strip is its title bar: drag, minimise, close.
+            // Terminal's tab strip is its title bar: app-drawn tabs/buttons on
+            // the left, standard controls on the right, empty strip drags.
             if(x>=p->w-50)close_window(i);
             else if(x>=p->w-92)minimize_window(i);
             else{
-                int dbl=lastTitleWin==i && st.uptime-lastTitleClick<55;
-                lastTitleWin=i;lastTitleClick=st.uptime;
-                if(dbl)toggle_max(i);
-                else if(!p->max){drag=i;dx=mx-win_x(p);dy=my-win_y(p);}
+                unsigned dragFrom=st.styleDrag[i];
+                if(dragFrom>0 && x>=(int)dragFrom){
+                    int dbl=lastTitleWin==i && st.uptime-lastTitleClick<55;
+                    lastTitleWin=i;lastTitleClick=st.uptime;
+                    if(dbl)toggle_max(i);
+                    else if(!p->max){drag=i;dx=mx-win_x(p);dy=my-win_y(p);}
+                }else post_event(i,(rclick?RIGHT:0)|CLICK|x|(y<<12));
             }
         }else if(browser_win(p) && y<UI_TITLE_H){
             // Edge-style immersive tab strip: the app draws the tabs and its

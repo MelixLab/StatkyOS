@@ -13,16 +13,53 @@ static int AW=TW,AH=TH,termCols=COLS;
 #define LINE_H 20
 #define CELL_W 10
 #define MAXB 200
+#define VARS 16
+#define MAX_TTABS 4
 extern const u8 fontmono[];
-static char scr[LINES][MAXB];
-static u8 scrCol[LINES][MAXB];    // 0 = 用 scrKind 的默认色，否则调色板索引
-static u8 scrKind[LINES];         // 0 output, 1 error, 2 prompt, 3 input echo, 4 heading
-static int scrN, scrScroll;
-static char input[MAXB];
-static int inputN;
-static char cwd[64];
-static int cvol, cinode;
-static int exitReq;
+
+// One independent shell session per terminal tab. The existing command/parser
+// code addresses the active session through the short aliases below.
+typedef struct {
+    char scr[LINES][MAXB];
+    u8 scrCol[LINES][MAXB];       // 0 = 用 scrKind 的默认色，否则调色板索引
+    u8 scrKind[LINES];            // 0 output, 1 error, 2 prompt, 3 input echo, 4 heading
+    int scrN, scrScroll;
+    char input[MAXB];
+    int inputN;
+    char cwd[64];
+    int cvol, cinode;
+    int exitReq;
+    char varName[VARS][20];
+    char varVal[VARS][48];
+    int varCount;
+    int echoOn;
+    int lastError;
+    char script[4000];
+    int scriptLen, scriptPc, scriptActive;
+} TermTab;
+static TermTab termTabs[MAX_TTABS];
+static TermTab *T=&termTabs[0];
+static int ttN=1, ttActive=0;
+#define scr (T->scr)
+#define scrCol (T->scrCol)
+#define scrKind (T->scrKind)
+#define scrN (T->scrN)
+#define scrScroll (T->scrScroll)
+#define input (T->input)
+#define inputN (T->inputN)
+#define cwd (T->cwd)
+#define cvol (T->cvol)
+#define cinode (T->cinode)
+#define exitReq (T->exitReq)
+#define varName (T->varName)
+#define varVal (T->varVal)
+#define varCount (T->varCount)
+#define echoOn (T->echoOn)
+#define lastError (T->lastError)
+#define script (T->script)
+#define scriptLen (T->scriptLen)
+#define scriptPc (T->scriptPc)
+#define scriptActive (T->scriptActive)
 
 // Capture buffer for API replies: when capBuf is set, out_line() mirrors
 // what the console prints into it.
@@ -214,12 +251,6 @@ static int read_file(int vol,int inode,char *buf,int max){
 }
 
 // ---- shell variables ------------------------------------------------------
-#define VARS 16
-static char varName[VARS][20];
-static char varVal[VARS][48];
-static int varCount;
-static int echoOn;
-static int lastError;
 
 static const char *var_get(const char *name,int nlen){
     for(int i=0;i<varCount;i++){
@@ -426,8 +457,6 @@ missing:
 }
 
 // ---- script interpreter ---------------------------------------------------
-static char script[4000];
-static int scriptLen, scriptPc, scriptActive;
 static int runLine(const char *line);
 
 // Fetch the next script line (trimmed). Returns 0 at end of script.
@@ -1125,28 +1154,135 @@ static void submit(void){
 #define TABH UI_TITLE_H
 #define PADX 16
 #define PADY 10
+#define TT_W 136
+#define TT_GAP 4
+#define TT_X0 6
+#define TTMENU_W 190
+#define TTMENU_H 82
+#define TTMENU_ITEM 36
+static int tabMenu;
+static int tt_left(int i){return TT_X0+i*(TT_W+TT_GAP);}
+static void tab_menu_rect(int *x,int *y){
+    int mx=tt_left(ttN)+32;
+    if(mx+TTMENU_W>AW-6)mx=AW-TTMENU_W-6;
+    if(mx<6)mx=6;
+    *x=mx;*y=TABH+6;
+}
+static void tab_sess_init(TermTab *nt){
+    u8 *b=(u8*)nt;for(unsigned i=0;i<sizeof *nt;i++)b[i]=0;
+    T=nt;cwd[0]='/';cwd[1]=0;
+}
+static void tab_banner(void){
+    out("Statky 终端 0.6",0);
+    out("版权所有 (C) Statky OS。保留所有权利。",0);
+    out_line("",0);
+    prompt_line();
+}
+static void tab_new(void){
+    if(ttN>=MAX_TTABS)return;
+    int idx=ttN++;
+    tab_sess_init(&termTabs[idx]);
+    ttActive=idx;T=&termTabs[idx];tabMenu=0;
+    tab_banner();
+}
+static void tab_close(int idx){
+    if(ttN<=1 || idx<0 || idx>=ttN)return;
+    for(int i=idx;i<ttN-1;i++)termTabs[i]=termTabs[i+1];
+    ttN--;
+    if(ttActive>idx)ttActive--;
+    if(ttActive>=ttN)ttActive=ttN-1;
+    T=&termTabs[ttActive];
+    tabMenu=0;
+}
+static void term_click(int x,int y){
+    if(tabMenu){
+        int mx,my;tab_menu_rect(&mx,&my);
+        if(x>=mx && x<mx+TTMENU_W && y>=my && y<my+TTMENU_H){
+            int k=(y-(my+5))/TTMENU_ITEM;
+            if(k==0)tab_new();
+            else if(k==1 && ttN>1)tab_close(ttActive);
+            tabMenu=0;return;
+        }
+        tabMenu=0;return;
+    }
+    if(y>=0 && y<TABH){
+        for(int i=0;i<ttN;i++){
+            int tx=tt_left(i);
+            if(x>=tx && x<tx+TT_W){
+                if(ttN>1 && x>=tx+TT_W-28){tab_close(i);return;}
+                ttActive=i;T=&termTabs[ttActive];tabMenu=0;return;
+            }
+        }
+        int px=tt_left(ttN);
+        if(x>=px && x<px+28){tab_new();return;}
+        if(x>=px+32 && x<px+60){tabMenu=!tabMenu;return;}
+    }
+}
 static int hist_rows(void){
     int top=TABH+PADY;
     int maxLines=(AH-top-8)/LINE_H;if(maxLines<2)maxLines=2;
     return maxLines-1;
 }
+static void paint_tab_button(int x,int menu,u32 fg){
+    int y=TABH/2-13;
+    box(x,y,28,26,7,tabMenu?0x333333:0x262626);
+    if(menu){
+        box(x+8,y+7,12,2,1,fg);
+        box(x+8,y+12,12,2,1,fg);
+        box(x+8,y+17,12,2,1,fg);
+    }else{
+        box(x+8,y+12,12,2,1,fg);
+        box(x+13,y+7,2,12,1,fg);
+    }
+}
+static void paint_tabs(void){
+    box(0,0,AW,TABH,0,0x161616);
+    for(int i=0;i<ttN;i++){
+        int tx=tt_left(i),act=i==ttActive;
+        int ty=6,th=TABH-ty;
+        if(act){
+            box(tx,ty,TT_W,th,8,0x252526);
+            box(tx,TABH-10,TT_W,10,0,0x252526);
+        }
+        u32 fg=act?0xf2f2f2:0x9aa0a6;
+        lib_icon(tx+10,(TABH-20)/2,IL_TERMINAL,20,fg);
+        char tb[24];int bn=0;cat(tb,&bn,"终端 ");catn(tb,&bn,i+1);
+        label(tx+38,12,tb,fg,0);
+        if(ttN>1){
+            int cx=tx+TT_W-18,cy=TABH/2;
+            for(int j=-3;j<=3;j++){dot(cx+j,cy+j,0x9aa0a6);dot(cx+j,cy-j,0x9aa0a6);}
+        }
+    }
+    int px=tt_left(ttN);
+    paint_tab_button(px,0,0xd4d4d4);
+    paint_tab_button(px+32,1,0xd4d4d4);
+    box(0,TABH,AW,1,0,0x2b2b2b);
+    // Same caption glyph geometry as the standard DWM title bar.
+    caption_controls(AW,TABH/2,0xd4d4d4);
+}
+static void paint_tab_menu(void){
+    if(!tabMenu)return;
+    int mx,my;tab_menu_rect(&mx,&my);
+    box(mx-1,my-1,TTMENU_W+2,TTMENU_H+2,11,0x3a3a3a);
+    box(mx,my,TTMENU_W,TTMENU_H,10,0x2b2b2b);
+    for(int k=0;k<2;k++){
+        int iy=my+5+k*TTMENU_ITEM;
+        int dis=(k==1 && ttN<=1);
+        if(k==0){
+            box(mx+14,iy+14,12,2,1,0xc8c8c8);
+            box(mx+19,iy+9,2,12,1,0xc8c8c8);
+        }else{
+            for(int j=0;j<7;j++){
+                dot(mx+15+j,iy+15+j,dis?0x6e6e6e:0xc8c8c8);
+                dot(mx+21-j,iy+15+j,dis?0x6e6e6e:0xc8c8c8);
+            }
+        }
+        label(mx+36,iy+7,k==0?"新建标签页":"关闭当前标签页",dis?0x6e6e6e:0xf2f2f2,0);
+    }
+}
 static void paint(void){
     box(0,0,AW,AH,0,0x0c0c0c);
-    // Tab strip: dark, active tab slightly lighter, 1px bottom rule.
-    box(0,0,AW,TABH,0,0x161616);
-    int tx=0,tw=236;
-    if(tw>AW-100)tw=AW-100;
-    box(tx,0,tw,TABH,0,0x252526);
-    box(tx,0,tw,1,0,0x3c3c3c);
-    lib_icon(tx+14,14,IL_TERMINAL,18,0xd4d4d4);
-    mono_text(tx+40,13,"Statky 终端",0xf2f2f2);
-    int cx=tx+tw-22,cy=TABH/2;
-    for(int j=-4;j<=4;j++){dot(cx+j,cy+j,0xb0b0b0);dot(cx+j,cy-j,0xb0b0b0);}
-    box(tx+tw-1,0,1,TABH,0,0x101010);
-    box(0,TABH,AW,1,0,0x2b2b2b);
-    // Window controls on the right of the strip (dwm maps clicks here to
-    // minimise / close): same glyph geometry as the standard DWM caption.
-    caption_controls(AW,TABH/2,0xd4d4d4);
+    paint_tabs();
 
     // Console: fills the current client width; rows follow the window height.
     int top=TABH+PADY;
@@ -1171,6 +1307,7 @@ static void paint(void){
         box(AW-10,top,5,trackH,2,0x1f1f1f);
         box(AW-10,ty,5,thumbH,2,0x5a6572);
     }
+    paint_tab_menu();
 }
 
 // ---- inter-program API: serve TERMSUBMIT / TERMGET / TERMREAD -------------
@@ -1193,9 +1330,21 @@ static void api_serve(void){
 }
 
 static void term_cursor_sync(void){
-    CursorZone z[1];
-    z[0].x=0;z[0].y=TABH;z[0].w=AW;z[0].h=AH-TABH;z[0].role=CF_TEXT;
-    cursor_map(z,1,0);
+    CursorZone z[12];int n=0;
+    if(tabMenu){
+        int mx,my;tab_menu_rect(&mx,&my);
+        for(int k=0;k<2;k++){
+            z[n].x=mx+4;z[n].y=my+4+k*TTMENU_ITEM;z[n].w=TTMENU_W-8;z[n].h=TTMENU_ITEM-2;z[n].role=CF_LINK;n++;
+        }
+    }
+    for(int i=0;i<ttN && n<11;i++){
+        z[n].x=tt_left(i);z[n].y=0;z[n].w=TT_W;z[n].h=TABH;z[n].role=CF_LINK;n++;
+    }
+    int px=tt_left(ttN);
+    if(n<11){z[n].x=px;z[n].y=TABH/2-13;z[n].w=28;z[n].h=26;z[n].role=CF_LINK;n++;}
+    if(n<11){z[n].x=px+32;z[n].y=TABH/2-13;z[n].w=28;z[n].h=26;z[n].role=CF_LINK;n++;}
+    if(n<12){z[n].x=0;z[n].y=TABH;z[n].w=AW;z[n].h=AH-TABH;z[n].role=CF_TEXT;n++;}
+    cursor_map(z,n,0);
 }
 static void term_layout(void){
     target(surface,AW,AH);
@@ -1206,12 +1355,11 @@ void app(void){
     term_layout();
     static WinStyle style={STYLE_FUSED,0x202020,0};
     call(STYLE,(u32)&style);
-    cvol=0;cinode=0;cwd[0]='/';cwd[1]=0;inputN=0;scrN=0;scrScroll=0;
     call(QUERY,(u32)&st);
-    out("Statky 终端 0.6",0);
-    out("版权所有 (C) Statky OS。保留所有权利。",0);
-    out_line("",0);
-    prompt_line();
+    ttN=1;ttActive=0;T=&termTabs[0];tabMenu=0;
+    tab_sess_init(T);
+    tab_banner();
+    unsigned lastDrag=0;
     for(;;){
         if(client_sync(&AW,&AH))term_layout();
         call(QUERY,(u32)&st);
@@ -1224,12 +1372,12 @@ void app(void){
                 else{if(scrScroll>0)scrScroll--;}
                 continue;
             }
-            if(e&CLICK)continue;
+            if(e&CLICK){term_click((int)(e&4095),(int)((e>>12)&4095));continue;}
             // Plain key codes arrive as POST events (slot 10 uses no flags).
             int c=(int)(e&0xffff);
             if(c==10 || c==13){submit();continue;}
             if(c==8 || c==127){if(inputN>0){do{inputN--;}while(inputN>0 && (((u8)input[inputN]&0xC0)==0x80));}input[inputN]=0;continue;}
-            if(c==27)continue;
+            if(c==27){if(tabMenu)tabMenu=0;continue;}
             if(c>=32 && c<=255 && inputN<MAXB-2){
                 char pb[180];int pn=0;prompt_text(pb,&pn);
                 if(dispw(pb)+dispw(input)+1<=termCols){input[inputN++]=(char)c;input[inputN]=0;}
@@ -1241,6 +1389,8 @@ void app(void){
         paint();
         call(COMMIT,(u32)surface);
         term_cursor_sync();
+        unsigned drag=(unsigned)(tt_left(ttN)+68);
+        if(drag!=lastDrag){lastDrag=drag;style.dragFrom=drag;call(STYLE,(u32)&style);}
         call(WAIT,0);
     }
 }
