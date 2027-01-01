@@ -203,18 +203,23 @@ static void performance(void){
         if(n>SMP_MAX)n=SMP_MAX;
         int cols=n<=2?(int)n:(n<=4?2:4);
         int rows=((int)n+cols-1)/cols;
-        int gap=10,pw=(565-gap*(cols-1))/cols,ph=(146-gap*(rows-1))/rows;
+        int x=246,y=158,w=565,h=150;
+        // One quiet, continuous surface with hairline separators instead of
+        // four heavy bordered cards floating in the page.
+        box(x,y,w,h,9,0xf3f7fc);
+        if(cols>1)box(x+w/2,y+16,1,h-32,0,0xdbe4ef);
+        if(rows>1)box(x+16,y+h/2,w-32,1,0,0xdbe4ef);
+        int cw=w/cols,ch=h/rows;
         for(unsigned i=0;i<n;i++){
-            int x=246+(int)(i%cols)*(pw+gap),y=158+(int)(i/cols)*(ph+gap);
-            box(x,y,pw,ph,4,0xfbfcfd);
-            box(x,y,pw,1,0,LINE);box(x,y+ph-1,pw,1,0,LINE);
-            box(x,y,1,ph,0,LINE);box(x+pw-1,y,1,ph,0,LINE);
+            int cx=x+(int)(i%cols)*cw,cy=y+(int)(i/cols)*ch;
+            u32 accent=st.cpuKind[i]?0x008f86:BLUE;
+            box(cx+11,cy+11,3,11,1,accent);
             char b[28],ps[12];
             int p=put(b,0,st.cpuKind[i]?"E-Core ":"P-Core ");putnum(b,p,i,"");
-            label(x+8,y+5,b,DIM,0);
+            label(cx+20,cy+9,b,INK,0);
             putnum(ps,0,st.coreLoad[i],"%");
-            rlabel(x+pw-8,y+5,ps,INK,1);
-            core_chart(x+8,y+28,pw-16,ph-34,(int)i);
+            rlabel(cx+cw-16,cy+6,ps,INK,1);
+            core_chart(cx+13,cy+32,cw-26,ch-41,(int)i);
         }
     }else chart(246,162,565,158,k,1);
     if(k==1)num1(760,130,peak,units[k],DIM,0);

@@ -144,7 +144,12 @@ $mods=@(
     @("$PWD\build\system\Browser.stx",'/System/Apps/Browser.stx'),
     @("$PWD\docs\demo.html",'/System/Docs/demo.html'),
     @("$PWD\build\system\NetSvc.stx",'/System/Apps/NetSvc.stx'),
-    @("$PWD\build\system\Hello.stx",'/System/Apps/Hello.stx')
+    @("$PWD\build\system\Hello.stx",'/System/Apps/Hello.stx'),
+    @("$PWD\user\wallpapers\light.rgb565",'/System/Wallpapers/light.rgb565'),
+    @("$PWD\user\wallpapers\dark.rgb565",'/System/Wallpapers/dark.rgb565'),
+    @("$PWD\user\wallpapers\light.jpg",'/System/Wallpapers/light.jpg'),
+    @("$PWD\user\wallpapers\dark.jpg",'/System/Wallpapers/dark.jpg'),
+    @("$PWD\user\wallpapers\README.txt",'/System/Wallpapers/README.txt')
 )
 # Icon library source files shipped with the system: C:\System\Icons
 $icons = Get-ChildItem "$PWD\icon\svg\dark" -Filter *.svg | Where-Object { $_.Name.Length -le 27 }

@@ -53,7 +53,7 @@ static unsigned toastAt,toastUntil;
 static int toast_on(void){return toastText[0] && (int)(st.uptime-toastAt)<220;}
 static int swActive,swTarget;
 static unsigned swAt;
-static unsigned topmenuAt,netmenuAt,lockAt;
+static unsigned topmenuAt,lockAt;
 static int lockWas,desktopShown;static unsigned desktopMask;
 static unsigned lastTitleClick;static int lastTitleWin;
 static int ease_out(int,int);
@@ -205,7 +205,10 @@ static void date_text(char *out){
 #define DOCK_GAP 14
 #define DOCK_PAD 10
 #define DOCK_RADIUS 24
-#define STATUS_RADIUS 22
+#define STATUS_RADIUS 24
+#define SLIVER_W 8
+#define SLIVER_H DOCK_H
+#define SLIVER_GAP 12
 static int dock_top_y(void){return sh-DOCK_BOTTOM-DOCK_H;}
 static int dock_step(void){
     int avail=sw-68-DOCK_GAP-20-24;
@@ -230,9 +233,76 @@ static void dock_center(int id,int *cx,int *cy){
     *cx=sw/2;*cy=dock_top_y()+DOCK_H/2;
 }
 static int work_bottom(void){return sh-DOCK_BOTTOM-DOCK_H-10;}
-// Windows 11 style bottom-right tray: network line icon, then the clock. The
-// control centre and power menu moved to the taskbar right-click menu.
-static int statusHot,netHot;
+// Bottom-right status capsule: network, volume and a two-line time/year block.
+// It shares the dock height and baseline; a separate thin show-desktop sliver
+// sits at the far right edge like the Windows 11 tray corner.
+static int statusHot,netHot,volHot,sliverHot;
+static int volume=65,muted,volmenu,netmenu,voldrag;
+static unsigned netmenuAt,volmenuAt;
+static int volume_glyph_x(void);
+static int status_x(void){return sw-8-SLIVER_W-SLIVER_GAP-STATUS_W;}
+static int status_y(void){return dock_top_y();}
+static int sliver_x(void){return sw-8-SLIVER_W;}
+static int sliver_y(void){return dock_top_y();}
+static void status_net_rect(int *x,int *w){
+    *w=38;
+    *x=status_x()+6;
+}
+static int status_net_rect_x(void){int x,w;status_net_rect(&x,&w);return x;}
+static void status_vol_rect(int *x,int *w){
+    *w=38;
+    *x=status_x()+44;
+}
+static int status_vol_rect_x(void){int x,w;status_vol_rect(&x,&w);return x;}
+// Small vector speaker glyph (kept in code so the shared icon atlas does not
+// grow; Prism's module region is tight).
+static void volume_glyph(int x,int y,int mute,u32 col){
+    box(x+2,y+7,4,6,1,col);
+    for(int j=2;j<18;j++){
+        int l=6;
+        if(j<7)l=6+(7-j)*6/5;
+        else if(j>13)l=6+(j-13)*6/5;
+        if(l<12)box(x+l,y+j,12-l,1,0,col);
+    }
+    if(mute){
+        for(int k=0;k<2;k++){
+            line(x+14,y+6+k,x+19,y+11+k,col);
+            line(x+19,y+6+k,x+14,y+11+k,col);
+        }
+    }else{
+        for(int k=0;k<2;k++){
+            int rad=4+k*3;
+            for(int j=-rad;j<=rad;j++){
+                int dx=isqrt(rad*rad-j*j);
+                box(x+12+dx,y+10+j,1,1,0,col);
+            }
+        }
+    }
+}
+static int volume_glyph_x(void){
+    int vx,vw;status_vol_rect(&vx,&vw);
+    return vx+9;
+}
+static void volmenu_metrics(int *x,int *y,int *w,int *h){
+    *w=252;*h=132;
+    int vx,vw;status_vol_rect(&vx,&vw);
+    *x=clamp(vx+vw/2-*w/2,6,sw-*w-6);
+    *y=status_y()-*h-10;
+}
+static void volmenu_slider(int *x,int *w){
+    int wx,wy,ww,wh;volmenu_metrics(&wx,&wy,&ww,&wh);
+    *x=wx+56;*w=ww-56-24;
+}
+static void apply_volume_at(int mouseX){
+    int tx,tw;volmenu_slider(&tx,&tw);
+    int nv=clamp(mouseX-tx,0,tw)*100/(tw>0?tw:1);
+    if(nv!=volume || muted){volume=nv;muted=0;refresh=1;}
+}
+static void year_text(char *out){
+    unsigned y=clkOk?clk.year:2026;
+    appnum(out,0,y);
+}
+static int status_year_right(void){return status_x()+STATUS_W-16;}
 // Taskbar right-click menu (control centre / power). Opened by right-clicking
 // the taskbar or the dock; items are laid out vertically at the cursor.
 static int topmenu,menuX,menuY;
@@ -246,20 +316,7 @@ static void menu_metrics(int *x,int *y,int *w,int *h){
     *x=clamp(menuX,6,sw-MENU_W-6);
     *y=clamp(menuY,6,sh-mh-6);
 }
-// Top-right tray: network glyph + clock. Control centre / power are now on the
-// taskbar right-click menu.
-// Tray layout: clock right-aligned at sw-20 (width 36), network glyph sits
-// directly to its left with a 4px gap.
-static int status_x(void){return sw-18-STATUS_W;}
-static int status_y(void){return sh-DOCK_BOTTOM-STATUS_H;}
-static void status_net_rect(int *x,int *w){
-    *w=44;
-    *x=status_x()+6;
-}
-static int status_net_rect_x(void){int x,w;status_net_rect(&x,&w);return x;}
 // Network flyout opened by clicking the network icon in the tray.
-static int netmenu;
-static unsigned netmenuAt;
 static void netmenu_metrics(int *x,int *y,int *w,int *h){
     *w=268;*h=172;
     int nx,nw;status_net_rect(&nx,&nw);
@@ -295,30 +352,76 @@ static void render_netmenu(void){
     scaled_window(x,y+off,w,h,alpha,w,h);
     frameOwner=-1;
 }
+// Volume flyout: speaker mute button + live slider. The OS still has no audio
+// driver on the QEMU target, so the device line is explicit about that while
+// the tray control and state are fully wired for when audio arrives.
+static void render_volmenu(void){
+    int x,y,w,h;volmenu_metrics(&x,&y,&w,&h);
+    unsigned dt=st.uptime-volmenuAt;if(dt>12)dt=12;
+    int e=ease_out(dt,12),alpha=e,off=(256-e)*12/256;
+    if(alpha<=0)return;
+    target(frame,w,h);
+    box(0,0,w,h,0,WHITE);
+    label(18,12,"声音",INK,1);
+    char pc[16];
+    if(muted)sapp(pc,0,"静音");
+    else{int n=appnum(pc,0,volume);sapp(pc,n,"%");}
+    label(w-18-label_w(pc,0),15,pc,muted?0xc32943:DIM,0);
+    label(18,40,"未检测到音频设备",DIM,0);
+    box(18,64,w-36,1,0,LINE);
+    volume_glyph(20,80,muted,muted?0x8a94a6:BLUE);
+    int tx,tw;volmenu_slider(&tx,&tw);
+    int ltx=tx-x,ly=88;
+    box(ltx,ly,tw,4,2,0xe3e9f2);
+    int fill=muted?0:volume*tw/100;
+    if(fill>0)box(ltx,ly,fill,4,2,muted?0x9aa6b8:BLUE);
+    int kx=ltx+fill;if(kx<ltx+2)kx=ltx+2;if(kx>ltx+tw-2)kx=ltx+tw-2;
+    box(kx-7,ly-5,14,14,7,muted?0x9aa6b8:BLUE);
+    box(kx-5,ly-3,10,10,5,WHITE);
+    label(18,h-24,"点击或拖动滑块调节音量",DIM,0);
+    target(canvas,sw,sh);
+    scaled_window(x,y+off,w,h,alpha,w,h);
+    frameOwner=-1;
+}
 static void render_status(void){
     // Hover affordances are composited after the glass capsule below.
-    char tb[16];clock_text(tb,0);
-    int tw=text_w(tb,14,8)-4;
-    int tx=status_x()+STATUS_W-14-tw;
+    char tb[16],yr[8];clock_text(tb,0);year_text(yr);
+    int tw=label_w(tb,1),yw=label_w(yr,0);
+    int cw=tw>yw?tw:yw;
+    int rx=status_year_right();
+    int tx=rx-tw;
     int nx,nw;status_net_rect(&nx,&nw);
+    int vx,vw;status_vol_rect(&vx,&vw);
     int sy=status_y();
-    int h=statusHot=hit(mx,my,tx-4,sy+4,tw+12,36);
-    if(h)box(tx,sy+STATUS_H-7,tw,2,1,BLUE);
-    int nh=netHot=hit(mx,my,nx,sy+4,nw,36);
-    if(nh)box(nx+10,sy+STATUS_H-7,24,2,1,BLUE);
+    int h=statusHot=hit(mx,my,rx-cw-4,sy+4,cw+12,STATUS_H-8);
+    if(h)box(tx,sy+STATUS_H-8,tw,2,1,BLUE);
+    int nh=netHot=hit(mx,my,nx,sy+4,nw,STATUS_H-8);
+    if(nh)box(nx+9,sy+STATUS_H-8,20,2,1,BLUE);
+    int vh=volHot=hit(mx,my,vx,sy+4,vw,STATUS_H-8);
+    if(vh)box(vx+9,sy+STATUS_H-8,20,2,1,BLUE);
+    sliverHot=hit(mx,my,sliver_x()-5,sliver_y(),SLIVER_W+11,SLIVER_H);
 }
 // Floating frosted status capsule, composed above windows like the dock.
 static void render_status_panel(void){
     int sx=status_x(),sy=status_y();
     sk_glass_panel(sx,sy,STATUS_W,STATUS_H,STATUS_RADIUS,154,0xc7d6ea);
-    char tb[16];clock_text(tb,0);
-    int tw=text_w(tb,14,8)-4;
-    int tx=sx+STATUS_W-14-tw;
-    label(tx+2,sy+(STATUS_H-18)/2,tb,INK,0);
     int id=19;
     if(st.netPresent)id=st.netLink?20:18;
-    icon(status_net_rect_x()+12,sy+12,id,20);
+    int ix=status_net_rect_x();icon(ix+9,sy+(STATUS_H-20)/2,id,20);
+    volume_glyph(volume_glyph_x(),sy+(STATUS_H-20)/2,muted,volmenu||volHot?BLUE:0x24344d);
+    char tb[16],yr[8];clock_text(tb,0);year_text(yr);
+    int rx=status_year_right();
+    int tw=label_w(tb,1);
+    label(rx-tw,sy+7,tb,INK,1);
+    int yw=label_w(yr,0);
+    label(rx-yw,sy+30,yr,DIM,0);
     render_status();
+}
+static void render_sliver(void){
+    int x=sliver_x(),y=sliver_y();
+    draw_window_shadow(x,y,SLIVER_W,SLIVER_H,4,0,130);
+    sk_glass_panel(x,y,SLIVER_W,SLIVER_H,4,150,0xc7d6ea);
+    box(x+3,y+20,2,16,1,sliverHot?BLUE:WHITE);
 }
 static int cursorOn;
 static void cursor(int draw){
@@ -815,6 +918,7 @@ static void render_desktop(void){
         label(tx+13,ty+5,title_of(id),WHITE,0);
     }
     render_status_panel();
+    render_sliver();
 }
 // Control centre flyout. Drawn into `frame` first, then composited onto the
 // canvas with a slide-up + fade animation as it opens and closes.
@@ -1245,6 +1349,7 @@ static void render(void){
     if(powerMenu)render_power();
     if(topmenu)render_menu();
     if(netmenu)render_netmenu();
+    if(volmenu)render_volmenu();
     if(toast_on())render_toast();
     if(swActive)render_switcher();
     if(askFor)render_ask();
@@ -1686,6 +1791,7 @@ void app(void){
             if(topmenu){if(key==27)topmenu=0;refresh=1;continue;}
             if(powerMenu){if(key==27)powerMenu=0;refresh=1;continue;}
             if(netmenu){if(key==27)netmenu=0;refresh=1;continue;}
+            if(volmenu){if(key==27)volmenu=0;refresh=1;continue;}
             if(panel){if(key==27)close_cc();refresh=1;continue;}
             if(startOpen){
                 if(key==27){startPw=0;close_start();refresh=1;}
@@ -1740,12 +1846,38 @@ void app(void){
         if(netmenu){
             if(clicked){
                 int x,y,w,h;netmenu_metrics(&x,&y,&w,&h);
-                if(!hit(mx,my,x,y,w,h) || hit(mx,my,status_net_rect_x(),status_y()+4,44,36)){
+                int nx,nw;status_net_rect(&nx,&nw);
+                if(sliverHot){netmenu=0;toggle_desktop();refresh=1;}
+                else if(!hit(mx,my,x,y,w,h) || hit(mx,my,nx,status_y()+4,nw,STATUS_H-8)){
                     netmenu=0;refresh=1;
                 }
             }
             else if(rclicked){netmenu=0;refresh=1;}
             if(netmenu && st.uptime-netmenuAt<13)refresh=1;
+            if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
+            old=m;call(WAIT,0);
+            continue;
+        }
+        if(volmenu){
+            int x,y,w,h;volmenu_metrics(&x,&y,&w,&h);
+            int tx,tw;volmenu_slider(&tx,&tw);
+            int ty=y+88;
+            int vx,vw;status_vol_rect(&vx,&vw);
+            int overIcon=hit(mx,my,vx,status_y()+4,vw,STATUS_H-8);
+            int overSliver=hit(mx,my,sliver_x()-5,sliver_y(),SLIVER_W+11,SLIVER_H);
+            if(volHot!=overIcon){volHot=overIcon;refresh=1;}
+            if(clicked){
+                if(overSliver){volmenu=0;toggle_desktop();refresh=1;}
+                else if(overIcon){volmenu=0;refresh=1;}
+                else if(!hit(mx,my,x,y,w,h)){volmenu=0;refresh=1;}
+                else if(hit(mx,my,x+8,y+70,44,40)){muted=!muted;refresh=1;}
+                else if(hit(mx,my,tx,ty-14,tw,30)){voldrag=1;apply_volume_at(mx);}
+            }
+            else if(rclicked){volmenu=0;voldrag=0;refresh=1;}
+            if(!(m&0x1000000))voldrag=0;
+            if(voldrag && (m&0x1000000))apply_volume_at(mx);
+            if(volmenu && st.uptime-volmenuAt<13)refresh=1;
             if(refresh){dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;}
             else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
             old=m;call(WAIT,0);
@@ -1772,9 +1904,16 @@ void app(void){
         if(hover!=h){hover=h;refresh=1;}
         if(start_hover(mx,my)!=start_hover(px,py))refresh=1;
         {
-            char tb[16];clock_text(tb,0);int tw=text_w(tb,14,8)-4;
-            int tx=status_x()+STATUS_W-14-tw,nx,nw;status_net_rect(&nx,&nw);
-            if(statusHot!=hit(mx,my,tx-4,status_y()+4,tw+12,36) || netHot!=hit(mx,my,nx,status_y()+4,nw,36))refresh=1;
+            char tb[16],yr[8];clock_text(tb,0);year_text(yr);
+            int rx=status_year_right();
+            int tw=label_w(tb,1),yw=label_w(yr,0);
+            int cw=tw>yw?tw:yw;
+            int nx,nw,vx,vw;status_net_rect(&nx,&nw);status_vol_rect(&vx,&vw);
+            int sy=status_y();
+            if(statusHot!=hit(mx,my,rx-cw-4,sy+4,cw+12,STATUS_H-8)
+               || netHot!=hit(mx,my,nx,sy+4,nw,STATUS_H-8)
+               || volHot!=hit(mx,my,vx,sy+4,vw,STATUS_H-8)
+               || sliverHot!=hit(mx,my,sliver_x()-5,sliver_y(),SLIVER_W+11,SLIVER_H))refresh=1;
         }
         for(int i=0;i<dockCount;i++){
             int diff=(i==hover?7:0)-lift[i];
@@ -1804,8 +1943,15 @@ void app(void){
                 rclick=0;
             }else if(start_hover(mx,my)){
                 open_start();refresh=1;rclick=0;
-            }else if(my>=status_y() && netHot){netmenu=!netmenu;if(netmenu)netmenuAt=st.uptime;refresh=1;}
-            else click();
+            }else if(sliverHot){
+                netmenu=volmenu=0;toggle_desktop();refresh=1;
+            }else if(my>=status_y() && netHot){
+                netmenu=!netmenu;volmenu=0;if(netmenu)netmenuAt=st.uptime;refresh=1;
+            }else if(my>=status_y() && volHot){
+                volmenu=!volmenu;netmenu=0;if(volmenu)volmenuAt=st.uptime;refresh=1;
+            }else if(my>=status_y() && statusHot){
+                open_cc();refresh=1;
+            }else click();
             rclick=0;
         }
         if(!(m&0x1000000) && drag){
@@ -1837,7 +1983,7 @@ void app(void){
             int full=locked || viewer || askFor || msgOpen || powerMenu || swActive;
             if(full)dam_clear();
             int active=0;
-            if(!full && !drag && !startOpen && !panel && !topmenu && !netmenu && hover<0 && !toast_on()){
+            if(!full && !drag && !startOpen && !panel && !topmenu && !netmenu && !volmenu && hover<0 && !toast_on()){
                 active=order[ORDER_N-1];
                 if(!animKind[active])active=0;
                 for(int k=0;k<ORDER_N-1 && active;k++)if(animKind[order[k]])active=0;

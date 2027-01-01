@@ -35,8 +35,8 @@ typedef struct {u32 vol,inode,instance;AppArt art;} ArtQuery;
 // (composites icons and hover feedback on top of BACK).
 #define DOCK_BOTTOM 14
 #define DOCK_H 56
-#define STATUS_W 148
-#define STATUS_H 44
+#define STATUS_W 204
+#define STATUS_H 56
 enum { STORE_SOURCE, STORE_INSTALLED, STORE_ADD, STORE_REMOVE, STORE_RUN, STORE_SEND, STORE_RECEIVE, STORE_DOWNLOAD, STORE_STAGE, STORE_PUBLISH, STORE_OPEN, STORE_READ, STORE_DATA, STORE_LIST };
 // ---- 文件浏览对话框（进程间服务） ------------------------------------------
 // 文件管理器 Atlas（slot 3）自己实现浏览窗口；其它进程不重写一套，而是通过
@@ -344,6 +344,7 @@ typedef struct {
     FsEntry entries[256];
     u32 ownerUid,ownerRole,mode,flags,first,blocks;
     char ownerName[16];
+    u32 offset;        // FSREAD byte offset, for streaming files in 4 KiB chunks
 } FsReq;
 #ifdef USER
 static inline unsigned call(unsigned op, unsigned arg){

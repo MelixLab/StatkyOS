@@ -1287,8 +1287,15 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         if(r->vol>=IDE_SLOTS)break;
         if(!fs_ok((int)r->vol,(int)r->inode)){r->result=-7;break;}
         if(!can_perm(r->vol,r->inode,FM_READ)){r->result=-5;logline("Permission denied: FS read");return 0;}
-        r->result=fs_read(r->vol,r->inode,r->data,sizeof r->data);
-        if(r->result>0)r->size=r->result;
+        {
+            u32 total=fs_size((int)r->vol,r->inode);
+            if(r->offset>total)r->offset=total;
+            u32 n=total-r->offset;
+            if(n>sizeof r->data)n=sizeof r->data;
+            if(!n){r->result=0;r->size=0;return 0;}
+            if(fs_read_at((int)r->vol,r->inode,r->offset,(u8*)r->data,n)){r->result=-1;break;}
+            r->result=(int)n;r->size=n;
+        }
         return 0;
     }
     case FSWRITE:{
@@ -2157,7 +2164,7 @@ void kmain(void){
     create(4,SUPERVISE,0,0);
     create(5,CLIENT|MODE,0,0);
     create(6,0,io,sizeof io);create(7,0,ro,sizeof ro);create(9,0,peer,sizeof peer);
-    create(8,CLIENT,0,0);
+    create(8,CLIENT|FILES,0,0);
     create(10,CLIENT|FILES,0,0);
     // The package manager (store + installer) is a system application.
     create(PACK_SLOT,CLIENT|FILES,0,0);
