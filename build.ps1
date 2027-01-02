@@ -1,6 +1,7 @@
-param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang,[switch]$TestCrash,[switch]$Glibc,[switch]$ChromeRuntime)
-if($ChromeRuntime -or (Test-Path "$PSScriptRoot/build/glibc/libc.so.6") -or (Test-Path 'D:/Statky-build-archive/build-live/glibc/libc.so.6')){$Glibc=$true}
-$diskMiB=if($ChromeRuntime){160}else{64}
+param([string]$Bin=$env:STATKY_LLVM,[switch]$RefreshFont,[switch]$TestHang,[switch]$TestCrash,[switch]$Glibc,[switch]$ChromeRuntime,[switch]$QQRuntime)
+if($QQRuntime -or $ChromeRuntime -or (Test-Path "$PSScriptRoot/build/glibc/libc.so.6") -or (Test-Path 'D:/Statky-build-archive/build-live/glibc/libc.so.6')){$Glibc=$true}
+$diskMiB=if($QQRuntime){768}elseif($ChromeRuntime){160}else{64}
+$qqOutDir='E:\Statky-qq-build'
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 if (!$Bin) {
@@ -15,7 +16,12 @@ function Invoke-Compiler($tool, [string[]]$options) {
     if ($LASTEXITCODE) { throw "$tool failed" }
 }
 New-Item -ItemType Directory build -Force | Out-Null
-if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,tools,docs -Recurse -File -ErrorAction Ignore | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+# Ensure the local CA/TSA trust anchor exists before the kernel compiles the
+# embedded public keys. Existing keys/trust_anchor.h are never regenerated.
+& python tools/stksign.py ensure
+if ($LASTEXITCODE) { throw "Signature trust anchor setup failed" }
+if ($RefreshFont -or !(Test-Path build/font.bin) -or (Get-ChildItem user,sdk,kernel,common,tools,docs -Recurse -File -ErrorAction Ignore | Where-Object LastWriteTime -gt (Get-Item build/font.bin).LastWriteTime)) { & ./tools/font.ps1 }
+if (!(Test-Path build/font_rescue.bin) -or (Get-Item tools/font_legacy.ps1).LastWriteTime -gt (Get-Item build/font_rescue.bin).LastWriteTime) { & ./tools/font_legacy.ps1 }
 if ($RefreshFont -or !(Test-Path build/fontmono.bin) -or (Get-ChildItem user,tools -Recurse -File | Where-Object LastWriteTime -gt (Get-Item build/fontmono.bin).LastWriteTime)) { & ./tools/fontmono.ps1 }
 if (!(Test-Path build/fontcjk.bin) -or (Get-Item build/fontcjk.bin).LastWriteTime -lt (Get-Item tools/fontcjk.ps1).LastWriteTime) { & ./tools/fontcjk.ps1 }
 $flags = '--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-stack-protector','-fno-asynchronous-unwind-tables','-mno-sse','-mno-mmx','-mstack-alignment=4','-Wall','-Wextra','-Werror','-c'
@@ -37,7 +43,7 @@ function New-StatkyModule($name,$src,$base,$entry) {
     $out="build/system/$name"
     $obj="build/$name.o"
     $extra=@()
-    $opt=$flags+@('-Wno-unused-function','-Iuser','-fno-builtin')
+    $opt=$flags+@('-Wno-unused-function','-Iuser','-Isdk','-fno-builtin')
     if($entry -eq 'app'){
         if($name -eq 'Browser.stx'){
             # Browser host + WebDeck engine run as native x86-64 ring-3.
@@ -83,8 +89,10 @@ function New-StatkyModule($name,$src,$base,$entry) {
             $opt+='-DUSER'
             # Fonts come from /System/Fonts (mapped read-only by the kernel);
             # applications only link the icon assets they actually draw.
-            if($name -notin 'Beacon.stx','Hello.stx'){
+            if($name -notin 'Beacon.stx','Hello.stx','SkRuntime.stx','SkRawRuntime.stx','SkDesignRuntime.stx','Studio.stx','SkConsole.stx','SkProcess.stx'){
                 $extra+='build/icons.o'
+            }elseif($name -in 'SkRuntime.stx','SkRawRuntime.stx','SkDesignRuntime.stx','Studio.stx','SkConsole.stx','SkProcess.stx'){
+                $extra+='build/sdkrt.o'
             }
         }
     }else{
@@ -116,6 +124,16 @@ if ($LASTEXITCODE) {throw "Icon build failed"}
 if ($LASTEXITCODE) {throw "Icon library build failed"}
 Invoke-Compiler clang @('--target=i386-none-elf','-c','user/iconlib.S','-o','build/icons.o')
 Invoke-Compiler clang @('--target=x86_64-none-elf','-c','user/iconlib.S','-o','build/icons64.o')
+# Shared native SDK library: one fixed-address image loaded once by the kernel
+# and mapped into every process (RO code/rodata + RW data).
+Invoke-Compiler clang @('--target=i386-none-elf','-march=i586','-Os','-ffreestanding','-fno-pic','-fno-builtin','-c','sdk/sdkrt.c','-o','build/sdkrt.o')
+Invoke-Compiler clang ($flags+@('-Wno-unused-function','-Wno-unused-variable','-Wno-unused-but-set-variable',
+    '-Wno-pointer-to-int-cast','-Wno-int-to-pointer-cast','-Iuser','-Isdk','-fno-builtin','-DUSER',
+    '-ffunction-sections','-fdata-sections','sdk/statky.c','-o','build/statky.o'))
+Invoke-Compiler ld.lld @('-m','elf_i386','--build-id=none','-T','sdk/slib.ld','-e','_start',
+    '--defsym=font=0xA001000','--defsym=fontcjk=0xA200000','--defsym=fontmono=0xA300000',
+    '-o','build/statky.elf','build/statky.o','build/icons.o')
+Invoke-Compiler llvm-objcopy @('-O','binary','build/statky.elf','build/statky.slib')
 # System font pack: /System/Fonts/zh-CN.fnt (loaded by the kernel, shared RO).
 $lat=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
 $cjk=[IO.File]::ReadAllBytes("$PWD\build\fontcjk.bin")
@@ -126,12 +144,15 @@ if($mono.Length -gt 0x100000){throw 'fontmono.bin exceeds the 1 MiB monospace at
 $pack=[byte[]]::new(0x300000+$mono.Length)
 $packHdr=@([uint32]0x464B5453,[uint32]1,[uint32]$pack.Length,[uint32]0x1000,[uint32]$lat.Length,[uint32]0x200000,[uint32]$cjk.Length,[uint32]0x300000,[uint32]$mono.Length)
 for($i=0;$i -lt $packHdr.Length;$i++){[Array]::Copy([BitConverter]::GetBytes($packHdr[$i]),0,$pack,$i*4,4)}
-$packName=[Text.Encoding]::ASCII.GetBytes('Statky UI (zh-CN)')
+$packName=[Text.Encoding]::ASCII.GetBytes('HarmonyOS Sans SC')
 [Array]::Copy($packName,0,$pack,36,$packName.Length)
 [Array]::Copy($lat,0,$pack,0x1000,$lat.Length)
 [Array]::Copy($cjk,0,$pack,0x200000,$cjk.Length)
 [Array]::Copy($mono,0,$pack,0x300000,$mono.Length)
-[IO.File]::WriteAllBytes("$PWD\build\font_zh-CN.fnt",$pack)
+# User-selectable system font pack: the kernel loads /System/Fonts/HarmonyOS.fnt
+# first, with zh-CN.fnt kept as the built-in fallback.
+[IO.File]::WriteAllBytes("$PWD\build\font_HarmonyOS.fnt",$pack)
+[IO.File]::Copy("$PWD\build\font_HarmonyOS.fnt","$PWD\build\font_zh-CN.fnt",$true)
 & node tools/build-winpe.js
 if ($LASTEXITCODE) {throw "Win32 test image build failed"}
 New-StatkyModule Canvas.skd drivers/display.c 0x300000 DriverEntry
@@ -200,9 +221,40 @@ New-StatkyModule Browser.stx user/browser.c 0x4000000 app
 New-StatkyModule NetSvc.stx user/netsvc.c 0x4000000 app
 New-StatkyModule Hello.stx user/hello.c 0x4000000 app
 New-StatkyModule ClickLab.stx user/clicklab.c 0x4000000 app
-$atlas=[IO.File]::ReadAllBytes("$PWD\build\font.bin")
+New-StatkyModule SigView.stx user/sigview.c 0x4000000 app
+New-StatkyModule SkRuntime.stx sdk/runtime.c 0x4000000 app
+New-StatkyModule SkRawRuntime.stx sdk/runtime_raw.c 0x4000000 app
+New-StatkyModule SkDesignRuntime.stx sdk/runtime_design.c 0x4000000 app
+New-StatkyModule SkConsole.stx sdk/runtime_console.c 0x4000000 app
+New-StatkyModule SkProcess.stx sdk/runtime_process.c 0x4000000 app
+New-StatkyModule Studio.stx sdk/studio.c 0x4000000 app
+# Native SDK examples: GUI / console / headless built by the host SDK compiler.
+& node tools/stkstudio.js build sdk/examples/hello-gui --out build/system/HelloSdk.stx --bin $Bin
+if ($LASTEXITCODE) { throw "SDK GUI example build failed" }
+& node tools/stkstudio.js build sdk/examples/hello-console --out build/system/ConsoleSdk.stx --bin $Bin
+if ($LASTEXITCODE) { throw "SDK console example build failed" }
+& node tools/stkstudio.js build sdk/examples/hello-process --out build/system/PlainSdk.stx --bin $Bin
+if ($LASTEXITCODE) { throw "SDK process example build failed" }
+# Sign every system application with the local Statky CA/TSA. Administrator
+# apps declare req_priv=admin (UAC consent on every open); other apps run as
+# ordinary user programs. Core kernel services stay pinned SYSTEM.
+$sigAdmin = @('Settings.stx','Tools.stx','Viewer.stx','Terminal.stx','Package.stx','Pulse.stx')
+$sigUser = @('Prism.stx','Desktop.stx','Memo.stx','Atlas.stx','Beacon.stx',
+    'Bench.stx','Store.stx','Browser.stx','NetSvc.stx','Hello.stx','ClickLab.stx','SigView.stx','Studio.stx')
+foreach ($sf in $sigAdmin) {
+    & python tools/stksign.py sign "build/system/$sf" --priv admin
+    if ($LASTEXITCODE) { throw "Signing $sf failed" }
+}
+foreach ($sf in $sigUser) {
+    & python tools/stksign.py sign "build/system/$sf" --priv user
+    if ($LASTEXITCODE) { throw "Signing $sf failed" }
+}
+# Panic/blue-screen font: dedicated antialiased HarmonyOS ASCII atlases,
+# compressed to fit the 256 KiB boot payload.
+& python "$PWD\tools\font_panic.py" "$PWD\build\emergency.bin" "$PWD\resources\fonts\HarmonyOS_Sans_SC_Regular.ttf" "$PWD\resources\fonts\HarmonyOS_Sans_SC_Medium.ttf"
+if ($LASTEXITCODE) { throw "Panic font generation failed" }
+$atlas=[IO.File]::ReadAllBytes("$PWD\build\font_rescue.bin")
 $offset=4+2*[BitConverter]::ToInt32($atlas,0)
-[IO.File]::WriteAllBytes("$PWD\build\emergency.bin",[byte[]]$atlas[$offset..($offset+18904)])
 # Only include the 14px glyphs used by the independent recovery dialog.
 $glyphs = [IO.File]::ReadAllText("$PWD/user/recovery.h") + '窗口管理器 (Prism.stx)'
 $keys = [Collections.Generic.List[byte]]::new()
@@ -222,22 +274,56 @@ New-Binary kernel @('kernel/rescue.c','kernel/entry32.S','kernel/entry.S','kerne
 # MBR partition entry inside sector 0 pointing at the StatFS volume at LBA 1024.
 $boot=[IO.File]::ReadAllBytes("$PWD\build\boot.bin")
 $payload=[IO.File]::ReadAllBytes("$PWD\build\kernel.bin")
-if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 262144) {throw 'Invalid image layout'}
+if ($boot.Length -ne 512 -or $boot[510] -ne 85 -or $boot[511] -ne 170 -or $payload.Length -gt 327680) {throw 'Invalid image layout'}
 function New-Volume($offsetSectors,$mods){
-    $vol="$PWD/build/Statky-tmp-vol.img"
     $rel=@($mods | ForEach-Object {
         $p=$_[0]
         if($p.StartsWith($PWD.Path+'\')){$p=$p.Substring($PWD.Path.Length+1)}
         "$p=$($_[1])"
     })
-    & node tools/mkfs.js $vol ($diskMiB-1) "--mbr=1024" @rel 2>&1 | Out-Host
-    if ($LASTEXITCODE) {throw "mkfs failed"}
-    $bytes=[IO.File]::ReadAllBytes($vol)
-    $off=$offsetSectors*512
-    [Array]::Copy($bytes,$off,$image,$off,$bytes.Length-$off)
-    [Array]::Copy($bytes,446,$image,446,16)
+    if($QQRuntime){
+        New-Item -ItemType Directory -Force -Path $qqOutDir | Out-Null
+        $vol="$qqOutDir\Statky-tmp-vol.img"
+        $argFile="$qqOutDir\mkfs-args.json"
+        $mkArgs=@($vol, [string]($diskMiB-1), "--mbr=1024") + $rel
+        [IO.File]::WriteAllText($argFile, ($mkArgs | ConvertTo-Json -Depth 3), [Text.UTF8Encoding]::new($false))
+        & node tools/mkfs-argfile.js $argFile 2>&1 | Out-Host
+        if($LASTEXITCODE){throw "mkfs failed"}
+        $off=[int64]$offsetSectors*512
+        $src=[IO.File]::OpenRead($vol)
+        $dst=[IO.File]::Open("$PWD/build/Statky-QQ.img",'Open','ReadWrite')
+        try {
+            $dst.SetLength([int64]$diskMiB*1MB)
+            $src.Position=$off; $dst.Position=$off
+            $src.CopyTo($dst,4MB)
+            $src.Position=446; $mbr=[byte[]]::new(16); [void]$src.Read($mbr,0,16)
+            $dst.Position=446; $dst.Write($mbr,0,16)
+        } finally { $src.Close(); $dst.Close() }
+        Remove-Item -LiteralPath $vol -Force -ErrorAction SilentlyContinue
+    } else {
+        $vol="$PWD/build/Statky-tmp-vol.img"
+        & node tools/mkfs.js $vol ($diskMiB-1) "--mbr=1024" @rel 2>&1 | Out-Host
+        if($LASTEXITCODE){throw "mkfs failed"}
+        $bytes=[IO.File]::ReadAllBytes($vol)
+        $off=$offsetSectors*512
+        [Array]::Copy($bytes,$off,$image,$off,$bytes.Length-$off)
+        [Array]::Copy($bytes,446,$image,446,16)
+    }
 }
 function New-DiskImage($mods){
+    if($QQRuntime){
+        $fs=[IO.File]::Open("$PWD/build/Statky-QQ.img",'Create','ReadWrite')
+        try {
+            $fs.SetLength([int64]$diskMiB*1MB)
+            $fs.Position=0; $fs.Write($boot,0,$boot.Length)
+            $fs.Position=512; $fs.Write($payload,0,$payload.Length)
+        } finally { $fs.Close() }
+        New-Volume 1024 $mods
+        $link="$qqOutDir\Statky-QQ.img"
+        if(Test-Path -LiteralPath $link){Remove-Item -LiteralPath $link -Force}
+        Move-Item -LiteralPath "$PWD/build/Statky-QQ.img" -Destination $link -Force
+        return @{QQ=$true;Path=$link}
+    }
     $img=[byte[]]::new($diskMiB*1MB)
     $boot.CopyTo($img,0)
     $payload.CopyTo($img,512)
@@ -264,9 +350,21 @@ $mods=@(
     @("$PWD\build\system\Package.stx",'/System/Apps/Package.stx'),
     @("$PWD\build\system\Browser.stx",'/System/Apps/Browser.stx'),
     @("$PWD\docs\demo.html",'/System/Docs/demo.html'),
+    @("$PWD\build\font_HarmonyOS.fnt",'/System/Fonts/HarmonyOS.fnt'),
     @("$PWD\build\font_zh-CN.fnt",'/System/Fonts/zh-CN.fnt'),
     @("$PWD\build\system\NetSvc.stx",'/System/Apps/NetSvc.stx'),
     @("$PWD\build\system\Hello.stx",'/System/Apps/Hello.stx'),
+    @("$PWD\build\system\SigView.stx",'/System/Apps/SigView.stx'),
+    @("$PWD\build\system\Studio.stx",'/System/Apps/Studio.stx'),
+    @("$PWD\build\system\SkRuntime.stx",'/System/SDK/SkRuntime.stx'),
+    @("$PWD\build\system\SkRawRuntime.stx",'/System/SDK/SkRawRuntime.stx'),
+    @("$PWD\build\system\SkDesignRuntime.stx",'/System/SDK/SkDesignRuntime.stx'),
+    @("$PWD\build\system\SkConsole.stx",'/System/SDK/SkConsole.stx'),
+    @("$PWD\build\system\SkProcess.stx",'/System/SDK/SkProcess.stx'),
+    @("$PWD\build\statky.slib",'/System/Lib/statky.slib'),
+    @("$PWD\build\system\HelloSdk.stx",'/System/Apps/HelloSdk.stx'),
+    @("$PWD\build\system\ConsoleSdk.stx",'/System/Apps/ConsoleSdk.stx'),
+    @("$PWD\build\system\PlainSdk.stx",'/System/Apps/PlainSdk.stx'),
     @("$PWD\user\wallpapers\light.rgb565",'/System/Wallpapers/light.rgb565'),
     @("$PWD\user\wallpapers\dark.rgb565",'/System/Wallpapers/dark.rgb565'),
     @("$PWD\user\wallpapers\light.jpg",'/System/Wallpapers/light.jpg'),
@@ -354,8 +452,15 @@ function Find-LinuxDeps([string]$folder){
     if(Test-Path -LiteralPath $archive){return $archive}
     throw "Missing Linux dependencies in $local"
 }
-if($Glibc){
+$glibcDir=$null
+if($Glibc){ $glibcDir=Find-LinuxDeps 'glibc' }
+elseif((Test-Path -LiteralPath "$PWD/build/glibc") -or (Test-Path -LiteralPath 'D:/Statky-build-archive/build-live/glibc')) {
+    # The store installs dynamically linked amd64 console programs; include the
+    # base glibc runtime by default whenever the vetted archive is available so
+    # those packages can actually launch from the normal image.
     $glibcDir=Find-LinuxDeps 'glibc'
+}
+if($glibcDir){
     $mods+=,@("$glibcDir/ld-linux-x86-64.so.2",'/Linux/lib64/ld-linux-x86-64.so.2')
     $mods+=,@("$glibcDir/hello.elf",'/Linux/bin/hello.elf')
     $mods+=,@("$glibcDir/hello.elf",'/Catalog/hello.elf')
@@ -397,11 +502,36 @@ if($ChromeRuntime){
         $mods+=,@($rt.FullName,"/Linux$rel")
     }
 }
+if($QQRuntime){
+    $mods+=,@("$PWD/linux/fonts.conf",'/Linux/etc/fonts/fonts.conf')
+    $mods+=,@("$PWD/resources/fonts/HarmonyOS_Sans_SC_Regular.ttf",'/Linux/usr/share/fonts/HarmonyOS_Sans_SC_Regular.ttf')
+    $seen=@{}
+    $libDir=Find-LinuxDeps 'chrome-libs'
+    foreach($lib in (Get-Content -LiteralPath "$libDir/libraries.txt")){
+        if($lib -notmatch '^[a-zA-Z0-9_+.-]+[.]so([.][a-zA-Z0-9_.-]+)?$'){throw 'Invalid shared library name'}
+        $dest="/Linux/lib/x86_64-linux-gnu/$lib"
+        $mods+=,@("$libDir/$lib",$dest); $seen[$dest]=1
+    }
+    $extra='D:\Statky-build-archive\qq\extra-libs'
+    foreach($f in (Get-ChildItem -LiteralPath $extra -File -Filter '*.so*' -ErrorAction Stop)){
+        $dest="/Linux/lib/x86_64-linux-gnu/$($f.Name)"
+        if(!$seen.ContainsKey($dest)){$mods+=,@($f.FullName,$dest); $seen[$dest]=1}
+    }
+    $qqRoot='D:\Statky-build-archive\qq\root\opt\QQ'
+    foreach($f in (Get-ChildItem -LiteralPath $qqRoot -Recurse -File)){
+        $rel=$f.FullName.Substring($qqRoot.Length).Replace('\','/')
+        $mods+=,@($f.FullName,"/Linux/opt/QQ$rel")
+    }
+}
 $image=$null
 $image=New-DiskImage $mods
-$imageName=if($ChromeRuntime){'Statky-Chrome.img'}else{'Statky.img'}
-[IO.File]::WriteAllBytes("$PWD/build/$imageName",$image)
-Write-Host "$imageName ready ($($payload.Length) bytes in boot payload)"
+if($QQRuntime){
+    Write-Host "Statky-QQ.img ready at $($image.Path) ($($payload.Length) bytes in boot payload)"
+} else {
+    $imageName=if($ChromeRuntime){'Statky-Chrome.img'}else{'Statky.img'}
+    [IO.File]::WriteAllBytes("$PWD/build/$imageName",$image)
+    Write-Host "$imageName ready ($($payload.Length) bytes in boot payload)"
+}
 New-Binary rom @('tools/rom.S') @('-Ttext=0xf0000')
 $rom=[byte[]]::new(512KB)
 $payload.CopyTo($rom,0)

@@ -10,3 +10,5 @@ Documents.img
 .env
 .env.*
 .veyra-worker/
+# Local signing CA/TSA private keys never leave this computer or enter git.
+resources/ca/*.json

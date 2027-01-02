@@ -1046,11 +1046,13 @@ static void bl_paint(WdPage *p,BNode *b,int depth,const char **lastHref,int *las
             int hasB=s->bt>0||s->br>0||s->bb>0||s->bl>0;
             u32 bc=s->borderColor;
             if(!hasB)bc=0xC7CDD6;
-            if(bl_has_class(b->dom,"b_searchbox")){
+            int isPill=bl_has_class(b->dom,"b_searchbox")||bl_has_class(b->dom,"sb_form_q");
+            if(isPill){
                 // Rounded pill input drawn as its own outline so it stays
                 // intact regardless of the parent form's background.
-                wd_add_rect(p,b->x,b->y,b->w,b->h,20,0xD5DAE0);
-                wd_add_rect(p,b->x+1,b->y+1,b->w-2,b->h-2,19,0xFFFFFF);
+                int rr=b->h/2-1;if(rr>20)rr=20;
+                wd_add_rect(p,b->x,b->y,b->w,b->h,rr,0xD5DAE0);
+                wd_add_rect(p,b->x+1,b->y+1,b->w-2,b->h-2,rr-1,0xFFFFFF);
             }else{
                 wd_add_rect(p,b->x,b->y,b->w,b->h,0,bg);
                 if(s->bt>0||!hasB)wd_add_rect(p,b->x,b->y,b->w,(s->bt>0?s->bt:1),0,bc);
@@ -1073,14 +1075,14 @@ static void bl_paint(WdPage *p,BNode *b,int depth,const char **lastHref,int *las
                             int tyy=b->y+(b->h-th)/2;if(tyy<b->y+1)tyy=b->y+1;
                             wd_add_text(p,tx,tyy,v,s->size?s->color:0x1F1F1F,size);}
                     }else{
-                        int tx=b->x+6;
+                        int tx=b->x+(isPill?18:6);
                         int tyy=b->y+(b->h-th)/2;if(tyy<b->y+1)tyy=b->y+1;
                         wd_add_text(p,tx,tyy,v,s->size?s->color:INK,size);
                     }
                 }else if(ph&&ph[0]){
                     int size=s->size;int th=size>=2?22:(size==1?16:14);
                     int tyy=b->y+(b->h-th)/2;if(tyy<b->y+1)tyy=b->y+1;
-                    wd_add_text(p,b->x+6,tyy,ph,0x767676,size);
+                    wd_add_text(p,b->x+(isPill?18:6),tyy,ph,0x767676,size);
                 }
             }
             }
@@ -1107,6 +1109,18 @@ static void bl_paint(WdPage *p,BNode *b,int depth,const char **lastHref,int *las
                 if(s->bl>0)wd_add_rect(p,b->x,b->y,s->bl,b->h,0,s->borderColor);
                 if(s->br>0)wd_add_rect(p,b->x+b->w-s->br,b->y,s->br,b->h,0,s->borderColor);
             }
+        }
+        if(bl_has_class(b->dom,"logo_cont")){
+            // Bing homepage wordmark: four-colour square mark + "Bing".
+            int tw=wd_measure("Bing",2);
+            int totw=24+6+tw;
+            int sx=b->x+(b->w-totw)/2;if(sx<b->x+2)sx=b->x+2;
+            int sy=b->y+(b->h-24)/2;if(sy<b->y)sy=b->y;
+            wd_add_rect(p,sx,sy+1,10,10,0,0xF26522);
+            wd_add_rect(p,sx+12,sy+1,10,10,0,0x8DC63F);
+            wd_add_rect(p,sx,sy+13,10,10,0,0x00AEEF);
+            wd_add_rect(p,sx+12,sy+13,10,10,0,0xFFC20E);
+            wd_add_text(p,sx+28,sy,"Bing",0x5F6368,2);
         }
         if(bl_tag(b->dom,"a")&&b->dom->href)wd_add_link_rect(p,b->x,b->y,b->w,b->h,b->dom->href);
     }

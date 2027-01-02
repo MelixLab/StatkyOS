@@ -29,6 +29,22 @@ static int contains(char *s,int n,const char *p){
 int main(int argc,char **argv){
     char *cmd=argv[0];for(char *p=cmd;*p;p++)if(*p=='/')cmd=p+1;
     const char *arg=argc>1?argv[1]:"";
+    if(match(arg,"net")){
+        static char rb[2048];
+        I s=sys(41,2,1,0);line("NETSOCKET");
+        if(s<0){line("socket failed");return 1;}
+        unsigned char sa[16]={2,0,0x46,0xa0,10,0,2,2,0,0,0,0,0,0,0,0};
+        I r=sys(42,s,(I)sa,16);
+        if(r<0){line("connect failed");return 1;}
+        line("NETCONNECTED");
+        const char *q="GET / HTTP/1.0\r\nHost: test\r\n\r\n";
+        sys(1,s,(I)q,31);
+        I n=sys(0,s,(I)rb,sizeof rb);
+        if(n<=0){line("recv failed");return 1;}
+        line("NETREPLY");
+        writebuf(rb,(int)(n>900?900:n));
+        return 0;
+    }
     if(match(cmd,"statbox")){
         if(argc<2){line("arch basename cat dirname echo false grep head hostname id ls nl pwd rev seq stat true uname uptime wc");return 0;}
         argv++;argc--;cmd=argv[0];arg=argc>1?argv[1]:"";

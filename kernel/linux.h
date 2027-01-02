@@ -16,7 +16,7 @@ typedef struct { unsigned slot,have,start,end,ready,seq,win,gc,w,h,mapped,mask,q
 typedef struct { unsigned userns,sid,pgid,nullstdio,nnp; XClient x[X_CLIENTS]; XWin wins[12]; u8 nwin,pointer_inside; u16 pointer_x,pointer_y; u32 input_win; u64 mask,ignored; unsigned brk,heap,map,fs,base,click,remaining,closed_stdio; LinuxFile files[LINUX_FILES]; u8 cloexec[LINUX_FILES]; u64 sigact[65]; LinuxShm shm[16]; unsigned shm_seq; u32 efd[EFD_COUNT]; u8 efd_used[EFD_COUNT]; LinuxEpoll ep[EPOLL_COUNT]; unsigned bundle,libs,libTable; } LinuxState;
 static LinuxState linux_state[COUNT] __attribute__((section(".linuxvm")));
 enum { SHM_SLOTS=16, SHM_MAX_PAGES=1024 };
-static u32 shm_pages[SHM_SLOTS][SHM_MAX_PAGES] __attribute__((section(".linuxvm")));
+static u64 shm_pages[SHM_SLOTS][SHM_MAX_PAGES] __attribute__((section(".linuxvm")));
 static int linux_epoll_eval(LinuxState*,unsigned,u64,unsigned);
 // Per-thread scheduler wait state. kind: 0 runnable, 1 futex, 2 nanosleep,
 // 3 sched_yield. Futex words belong to the thread's address-space owner.
@@ -25,6 +25,7 @@ static u32 wait_bits[COUNT];
 static unsigned wait_deadline[COUNT];
 static unsigned poll_deadline[COUNT],ep_deadline[COUNT],retry_nr[COUNT];
 static void socket_collect(void);
+static void ln_service(void);
 static u8 wait_kind[COUNT];
 #include "linux_vm.h"
 static char console[16384];
@@ -122,7 +123,8 @@ static void linux_start(unsigned i,Task *p,Frame *f,u32 dst){
     }
     proc_args[i].size=size;
     stack[a++]=0; // envp terminator
-    extern unsigned linux_phdr,linux_phnum,linux_entry_va,linux_at_base;
+    extern u64 linux_phdr,linux_entry_va;
+    extern unsigned linux_phnum,linux_at_base;
     if(linux_phdr){
         stack[a++]=3;stack[a++]=linux_phdr;stack[a++]=4;stack[a++]=56;
         stack[a++]=5;stack[a++]=linux_phnum;
@@ -730,6 +732,7 @@ static void linux_expire_waits(void){
     }
 }
 static void linux_poll_expire(void){
+    ln_service();
     for(unsigned t=0;t<COUNT;t++){
         if(!tasks[t].alive || !tasks[t].sleeping)continue;
         if(wait_kind[t]==4){
@@ -824,6 +827,7 @@ static int linux_fd_install(unsigned m,LinuxFile f){
     }
     return -24;
 }
+#include "linux_net.h"
 static int linux_poll_eval(LinuxState *l,u64 a,u64 b){
     int ready=0;
     for(u64 k=0;k<b;k++){
@@ -833,6 +837,7 @@ static int linux_poll_eval(LinuxState *l,u64 a,u64 b){
         if(num>=3 && num<3+LINUX_FILES && l->files[num-3].open)q=&l->files[num-3];
         if(!q && num>=3)rev=0x20;
         else if(num<3)rev=ev&0x5;
+        else if(q->device==11){LnSock *ns=ln_get(q->inode);if(ns){if(ln_readable(ns))rev|=1;if(ln_writable(ns))rev|=4;if(ns->eof||ns->state==LN_FAIL)rev|=0x18;}}
         else if(q->device==4 && q->inode<SOCK_COUNT && sockets[q->inode].used){
             LinuxSock *s=&sockets[q->inode];
             if(s->peer==SOCK_COUNT)rev|=0x10;
@@ -852,6 +857,7 @@ static u32 linux_ep_revents(LinuxState *l,int fd,u32 ev){
     LinuxFile *q=0;
     if(fd>=3 && fd<3+LINUX_FILES && l->files[fd-3].open)q=&l->files[fd-3];
     if(!q)return 0x8; // EPOLLERR
+    if(q->device==11){LnSock *ns=ln_get(q->inode);if(!ns)return 0x8;if(ln_readable(ns))rev|=0x1;if(ln_writable(ns))rev|=0x4;if(ns->eof||ns->state==LN_FAIL)rev|=0x18;return rev&(ev|0x2008u);}
     if(q->device==4 && q->inode<SOCK_COUNT && sockets[q->inode].used){
         LinuxSock *s=&sockets[q->inode];
         if(s->peer==SOCK_COUNT)rev|=0x10;
@@ -1024,6 +1030,7 @@ static s64 linux_call(Frame *f){
             u64 v;copy(&v,(void*)b,8);if(v==~0ull||l->efd[fd->inode]+v<l->efd[fd->inode])return -11;
             l->efd[fd->inode]+=(u32)v;linux_poll_retry();return 8;
         }
+        if(fd && fd->device==11)return ln_sendto(fd,b,c,0,0,0);
         if(fd && fd->device==4)return linux_sock_send(l,fd,b,c);
         return linux_write(a,b,c);
     case 32:case 33:case 292:{
@@ -1052,7 +1059,8 @@ static s64 linux_call(Frame *f){
         ((u32*)f->r10)[0]=(u32)(r&0xffff);((u32*)f->r10)[1]=(u32)(r>>16);
         return 0;
     }
-    case 41:{ // socket: unconnected AF_UNIX stream endpoint
+    case 41:{ // socket: AF_UNIX or IPv4 TCP/UDP
+        if(a==2){if(c && c!=6 && c!=17)return -93;return ln_socket((unsigned)b);}
         if(a!=1 || (b&0xf)<1 || (b&0xf)>5)return -97;
         socket_collect();
         unsigned k=SOCK_COUNT;for(unsigned j=0;j<SOCK_COUNT;j++)if(!sockets[j].used){k=j;break;}
@@ -1085,10 +1093,15 @@ static s64 linux_call(Frame *f){
         *(u16*)(a+80)=16;*(u32*)(a+104)=1;
         return 0;
     }
-    case 49:{ // bind: create an AF_UNIX socket node in ramfs
+    case 49:{ // bind: AF_UNIX path node or AF_INET local port
         loghex("BIND fd/addr/len",a,b,c);
-        if(!fd || fd->device!=4)return -9;
+        if(!fd || (fd->device!=4 && fd->device!=11))return -9;
         if(c<3 || c>110 || !linux_range(b,c,0))return -22;
+        if(*(u16*)b==2 && fd->device==11){
+            LnSock *ns=ln_get(fd->inode);if(!ns)return -9;
+            if(c<16)return -22;u16 p=ln_be16((u8*)b+2);if(p)ns->lport=p;return 0;
+        }
+        if(fd->device!=4)return -97;
         if(*(u16*)b!=1)return -97;
         char path[96];unsigned n=0;
         while(n+2<c && n<95){char ch=((char*)b)[2+n];path[n]=ch;if(!ch)break;n++;}
@@ -1103,21 +1116,43 @@ static s64 linux_call(Frame *f){
         rc=ramfs_path(path,1,4,&idx);if(rc)return rc;
         return 0;
     }
-    case 50:return (fd && fd->device==4)?0:-9; // listen
+    case 50:return (fd && fd->device==4)?0:(fd && fd->device==11?-95:-9); // listen
     case 52:case 51:{ // getpeername / getsockname
-        if(!fd || fd->device!=4)return -9;
+        if(!fd)return -9;
+        if(fd->device==11){
+            LnSock *ns=ln_get(fd->inode);if(!ns)return -9;
+            if(!linux_range(c,4,1) || *(u32*)c<16 || !linux_range(b,16,1))return -22;
+            u8 *p=(u8*)b;for(unsigned i=0;i<16;i++)p[i]=0;
+            ln_put16(p,2);ln_put16(p+2,f->rax==52?ns->rport:ns->lport);ln_put32(p+4,f->rax==52?ns->rip:LN_IP);*(u32*)c=16;return 0;
+        }
+        if(fd->device!=4)return -9;
         if(!linux_range(c,4,1) || *(u32*)c<2 || !linux_range(b,2,1))return -22;
         *(u16*)b=1;*(u32*)c=2;return 0;
     }
-    case 42:return x_connect(l,fd,b,c);
-    case 48:return 0; // shutdown
+    case 42:{if(fd && fd->device==11)return ln_connect(fd,b,c);return x_connect(l,fd,b,c);}
+    case 48:{ // shutdown
+        if(fd && fd->device==11){LnSock *ns=ln_get(fd->inode);if(ns && ns->type==1 && ns->state==LN_EST){ln_tcp_out(ns,0x11,0,0);ns->seq++;ns->state=LN_SHUT;ln_wake();}return 0;}
+        return 0; // unused/ENOTCONN is harmless for local sockets
+    }
     case 54:case 55:{ // setsockopt/getsockopt
         if(!fd)return -9;
-        if(f->rax==55 && f->r10 && linux_range(f->r10,4,1))*(u32*)f->r10=0;
+        if(fd->device==11 && f->rax==55 && f->r10 && linux_range(f->r10,4,1)){
+            LnSock *ns=ln_get(fd->inode);u32 v=0;
+            if(b==1 && c==4)v=ns?ns->err:0;        // SO_ERROR
+            else if(b==1 && c==3)v=ns?ns->type:0;  // SO_TYPE
+            else if(b==1 && c==7)v=16;             // SO_SNDBUF
+            else if(b==1 && c==8)v=32;             // SO_RCVBUF
+            *(u32*)f->r10=v;
+        }
+        if(fd->device==4 && f->rax==55 && f->r10 && linux_range(f->r10,4,1))*(u32*)f->r10=0;
         return 0;
     }
-    case 44:case 45:{ // connected stream sendto / recvfrom
+    case 44:case 45:{ // stream/datagram send/recv
         if(!fd)return -9;
+        if(fd->device==11){
+            if(f->rax==44)return ln_sendto(fd,b,c,f->r10,f->r8,f->r9);
+            return ln_recv(fd,b,c,f->r10,f->r8,f->r9,f->rax);
+        }
         if(fd->device!=4)return -88;
         if(f->rax==44){
             if(f->r8)return -106;
@@ -1132,7 +1167,24 @@ static s64 linux_call(Frame *f){
         return linux_sock_recv(l,fd,b,c);
     }
     case 46:case 47:{ // sendmsg/recvmsg over AF_UNIX stream buffers
-        if(!fd || fd->device!=4)return -9;
+        if(!fd)return -9;
+        if(fd->device==11){
+            if(!linux_range(b,56,f->rax==47))return -14;
+            if(f->rax==47){((u64*)b)[5]=0;*(u32*)(b+48)=0;}
+            u64 *h=(u64*)b;u64 iov=h[2],niov=h[3];if(!niov)return 0;
+            if(niov>64 || !linux_range(iov,niov*16,0))return -22;
+            s64 total=0;
+            for(u64 i=0;i<niov;i++){
+                u64 ptr=((u64*)iov)[2*i],len=((u64*)iov)[2*i+1];
+                s64 n=f->rax==46?ln_sendto(fd,ptr,len,c&0x40,0,0):ln_recv(fd,ptr,len,c&0x40,0,0,47);
+                if(n==0 && wait_kind[current]==9 && !total)return 0;
+                if(n<0){if(total)break;return n;}
+                total+=n;if(f->rax==46 && (u64)n<len)break;
+                if(f->rax==47)break;
+            }
+            return total;
+        }
+        if(fd->device!=4)return -9;
         if(f->rax==47 && !(c&0x40) && !fd->nonblock && !x_lookup(l,fd->inode) &&
            sockets[fd->inode].peer!=SOCK_COUNT && sockets[fd->inode].head==sockets[fd->inode].tail){
             retry_nr[current]=47;wait_kind[current]=6;tasks[current].sleeping=1;return 0;
@@ -1155,7 +1207,7 @@ static s64 linux_call(Frame *f){
         if(c>64 || !linux_range(b,c*16,0))return -14;
         u64 *vec=(void*)b;s64 sum=0;
         for(unsigned i=0;i<c;i++){
-            s64 n=fd && fd->device==4?linux_sock_send(l,fd,vec[2*i],vec[2*i+1]):linux_write(a,vec[2*i],vec[2*i+1]);
+            s64 n=fd && fd->device==11?ln_sendto(fd,vec[2*i],vec[2*i+1],0,0,0):fd && fd->device==4?linux_sock_send(l,fd,vec[2*i],vec[2*i+1]):linux_write(a,vec[2*i],vec[2*i+1]);
             if(n<0)return sum?sum:n;
             sum+=n;if((u64)n<vec[2*i+1])break;
         }
@@ -1377,6 +1429,14 @@ static s64 linux_call(Frame *f){
                 if(!still && !sh->maps){shm_free_pages(k);sh->used=0;sh->fdless=0;sh->size=0;sh->seals=0;sh->unlinked=0;sh->anon=0;sh->hash=0;}
             }
         }
+        if(fd->device==11 && fd->inode<LN_SOCKS){
+            unsigned k=fd->inode,still=0;
+            for(unsigned m=0;m<COUNT;m++)for(int j=0;j<LINUX_FILES;j++){
+                LinuxFile *q=&linux_state[m].files[j];
+                if(q->open && q->device==11 && q->inode==k)still=1;
+            }
+            if(!still)ln_socks[k].used=0;
+        }
         if(fd->device==4 && fd->inode<SOCK_COUNT){
             unsigned k=fd->inode,still=0;
             for(int j=0;j<LINUX_FILES;j++)if(l->files[j].open && l->files[j].device==4 && l->files[j].inode==k){still=1;break;}
@@ -1403,6 +1463,7 @@ static s64 linux_call(Frame *f){
         int positioned=f->rax==17 || f->rax==295;
         if(!a)return positioned?-29:0; // stdin has no seekable backing
         if(!fd)return -9;
+        if(fd->device==11){if(positioned)return -29;return ln_recv(fd,b,c,0,0,0,f->rax);}
         if(fd->device==2 && !f->rax)return pointer_read(f,fd,b,c);
         if(fd->device==6){
             if(fd->dir)return -21;
@@ -1929,6 +1990,14 @@ static s64 linux_call(Frame *f){
         (void)c;return 0;
     }
     case 16:return fd && fd->device==1?fb_ioctl(b,c):-25;
-    default:return -38;
+    default:{
+        static u64 seen[8];
+        unsigned nr=(unsigned)f->rax;
+        if(nr<512 && !(seen[nr>>6]&(1ull<<(nr&63)))){
+            seen[nr>>6]|=1ull<<(nr&63);
+            loghex("LINUX ENOSYS nr/a/b",nr,a,b);
+        }
+        return -38;
+    }
     }
 }

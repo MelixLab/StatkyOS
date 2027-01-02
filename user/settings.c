@@ -43,19 +43,7 @@ static int hex4(char *d,int n,unsigned v){
     for(int i=12;i>=0;i-=4)d[n++]=h[(v>>i)&15];
     d[n]=0;return n;
 }
-static int mtext(const char *s,int size){
-    const int sizes[]={14,16,22,30};
-    int count=*(const int*)font,w=sizes[size]+4,h=w+4,x=0;
-    const u8 *start=font+4+count*2;
-    for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
-    while(*s){
-        int gi=glyph(&s);
-        if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){x+=cjk_adv(size);continue;}
-        const u8 *p=start+gi*(1+w*h/2);
-        x+=*p;
-    }
-    return x;
-}
+static int mtext(const char *s,int size){return label_w(s,size);}
 static int res_text(char *d,unsigned w,unsigned h){
     int n=putnum(d,0,w," × ");
     return putnum(d,n,h,"");

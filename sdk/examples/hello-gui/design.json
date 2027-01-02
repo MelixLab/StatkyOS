@@ -1,0 +1,15 @@
+{
+  "width": 440,
+  "height": 320,
+  "bg": 16777215,
+  "widgets": [
+    { "type": "label",    "x": 24,  "y": 18,  "w": 260, "h": 28, "text": "Statky SDK 原生窗口" },
+    { "type": "input",    "x": 24,  "y": 60,  "w": 190, "h": 36, "text": "输入文本" },
+    { "type": "button",   "x": 24,  "y": 112, "w": 124, "h": 40, "text": "弹窗提示", "primary": true, "action": "message" },
+    { "type": "button",   "x": 160, "y": 112, "w": 124, "h": 40, "text": "递增进度", "action": "increment" },
+    { "type": "progress", "x": 24,  "y": 170, "w": 260, "h": 24, "value": 40 },
+    { "type": "check",    "x": 24,  "y": 208, "w": 180, "h": 30, "text": "启用选项" },
+    { "type": "slider",   "x": 24,  "y": 252, "w": 260, "h": 32, "value": 35 },
+    { "type": "list",     "x": 300, "y": 60,  "w": 116, "h": 224, "text": "列表项一\n列表项二\n列表项三" }
+  ]
+}

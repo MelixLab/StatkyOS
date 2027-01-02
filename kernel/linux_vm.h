@@ -1,15 +1,16 @@
 // Linux private mappings. Page tables are supervisor-only in every address
-// space. A task sees its own frames through a separate 64 MiB user window.
-// Single-CPU syscall/exit paths run with interrupts masked.
-enum { VM_BASE=0x60000000, VM_PAGES=16384, VM_END=VM_BASE+VM_PAGES*4096,
-       FRAME_BASE=0x10000000, FRAME_COUNT=65536 };
+// space. Small fixed 32-bit mappings use a 128 MiB window; ordinary anonymous
+// mmap requests use the sparse 64-bit branch, so no artificial per-process
+// memory ceiling is imposed by the compositor/loader window.
+enum { VM_BASE=0x60000000, VM_PAGES=32768, VM_END=VM_BASE+VM_PAGES*4096 };
 #define VM_DATA __attribute__((section(".linuxvm"),aligned(4096)))
+#define VM_BIG __attribute__((section(".bigmem"),aligned(4096)))
 // ET_EXEC uses low addresses up to the supervisor tables at 16 MiB.
 // Small PIEs use private tables. A large PIE and its children share segment metadata, never page tables. The loader only
 // sees a temporary supervisor alias while constructing the new task.
 enum { IMAGE_PAGES=8192, WIDE_PAGES=131072, IMAGE_ALIAS=0x20000000, PIE_BASE=0x40000000,
        SLAB_PAGES=768, STACK_BOTTOM=BASE+(SLAB_PAGES+1)*4096 };
-enum { LINUX_OWNERS=27 };
+enum { LINUX_OWNERS=32 };
 enum { WIDE_TABLES=3 };
 static u64 small_pt[LINUX_OWNERS-APP_FIRST][IMAGE_PAGES] VM_DATA;
 static u64 wide_pt[WIDE_TABLES][WIDE_PAGES] VM_DATA;
@@ -36,7 +37,7 @@ int linux_pinned(unsigned vol,unsigned node){
     return 0;
 }
 static unsigned linux_build_slot;
-static u64 vm_store[LINUX_OWNERS-APP_FIRST][VM_PAGES] VM_DATA;
+static u64 vm_store[LINUX_OWNERS-APP_FIRST][VM_PAGES] VM_BIG;
 static u64 *vm_pt[COUNT];
 static void wide_drop(unsigned i){
     wide_slot[i]=0;
@@ -45,29 +46,80 @@ static void wide_drop(unsigned i){
         for(unsigned j=APP_FIRST;j<LINUX_OWNERS;j++)if(wide_slot[j]){wide_owner=j;break;}
     }
 }
-static u32 free_frame[FRAME_COUNT] VM_DATA;
-static unsigned available;
+// Dynamic 64-bit physical frame pool. Every E820-usable range above the
+// kernel's reserved blocks feeds a bump cursor; returned pages are chained in
+// place (their first 8 bytes hold the next physical address), so capacity is
+// the firmware-reported RAM instead of a compiled-in page array or 2 GiB cap.
+typedef struct { u64 lo,hi; } PoolRange;
+enum { POOL_RANGES=64 };
+static PoolRange pool_ranges[POOL_RANGES];
+static unsigned pool_range_n,pool_range_cur;
+static u64 pool_bump,pool_head,available;
+static void pool_add_range(u64 lo,u64 hi,u64 frame_base,u64 iso){
+    if(lo<frame_base)lo=frame_base;
+    lo=(lo+4095)&~4095ull;hi&=~4095ull;
+    if(hi<=lo)return;
+    if(iso && lo<iso+0x4000000 && hi>iso){
+        if(lo<iso && pool_range_n<POOL_RANGES){
+            pool_ranges[pool_range_n].lo=lo;pool_ranges[pool_range_n].hi=iso;
+            available+=(iso-lo)>>12;pool_range_n++;
+        }
+        lo=iso+0x4000000;
+        if(hi<=lo)return;
+    }
+    if(pool_range_n<POOL_RANGES){
+        pool_ranges[pool_range_n].lo=lo;pool_ranges[pool_range_n].hi=hi;
+        available+=(hi-lo)>>12;pool_range_n++;
+    }
+}
+static u64 frame_alloc(void){
+    if(!available)return 0;
+    if(pool_head){
+        u64 pa=pool_head;
+        void *p=kmap_phys64(pa);
+        pool_head=*(volatile u64*)p;
+        unmap_scratch();
+        available--;return pa;
+    }
+    while(pool_range_cur<pool_range_n){
+        PoolRange *r=&pool_ranges[pool_range_cur];
+        if(!pool_bump || pool_bump<r->lo || pool_bump>=r->hi)pool_bump=r->lo;
+        if(pool_bump+4096<=r->hi){
+            u64 pa=pool_bump;pool_bump+=4096;available--;return pa;
+        }
+        pool_range_cur++;pool_bump=0;
+    }
+    available=0;return 0;
+}
+static void frame_free(u64 pa){
+    if(!pa)return;
+    void *p=kmap_phys64(pa);
+    *(volatile u64*)p=pool_head;
+    unmap_scratch();
+    pool_head=pa;available++;
+}
 static u64 vm_nx;
 static void linux_vm_init(void){
     for(unsigned i=APP_FIRST;i<LINUX_OWNERS;i++)vm_pt[i]=vm_store[i-APP_FIRST];
     unsigned count=*(volatile u32*)0x600;
     if(!count || count>64)return;
-    // The lower 256 MiB contain the kernel, DMA, native slabs and surfaces.
+    // Lower addresses hold the kernel, DMA and the original native slabs.
+    // The 36 MiB block at high_base adds five more native slots and their
+    // surfaces. Every remaining firmware-usable 4 KiB page (including RAM
+    // above 4 GiB) is managed by the 64-bit range/free-list allocator above.
     // Never recycle reserved firmware ranges or a RAM-backed ISO image.
     u64 iso=*(volatile u32*)0x500==0x314f5349u?*(volatile u32*)0x504:0;
-    for(unsigned i=0;i<FRAME_COUNT;i++){
-        u64 pa=FRAME_BASE+4096*i;
-        if(iso && pa>=iso && pa<iso+0x4000000)continue;
-        int usable=0;
-        for(unsigned j=0;j<count;j++){
-            volatile u64 *r=(volatile u64*)(0x610UL+24*j);
-            u64 start=r[0],size=r[1];
-            if(!size || start>pa+4095 || (start<=pa && pa-start>=size))continue;
-            if((u32)r[2]!=1){usable=0;break;}
-            if(start<=pa && size-(pa-start)>=4096)usable=1;
-        }
-        if(usable)free_frame[available++]=pa;
+    high_base=iso?0x14000000u:0x10000000u;
+    u64 frame_base=(u64)high_base+0x2400000u;
+    pool_range_n=pool_range_cur=0;pool_bump=pool_head=0;available=0;
+    for(unsigned j=0;j<count && pool_range_n<POOL_RANGES;j++){
+        volatile u64 *r=(volatile u64*)(0x610UL+24*j);
+        if((u32)r[2]!=1 || !r[1])continue;
+        u64 lo=r[0],hi=r[0]+r[1];
+        if(hi<frame_base || lo>=hi)continue;
+        pool_add_range(lo,hi,frame_base,iso);
     }
+    loghex("Linux frames/owners/windowKB",(u32)(available>0xffffffffu?0xffffffffu:available),LINUX_OWNERS,VM_PAGES*4/1024);
     unsigned a,b,c,d;
     asm volatile("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"a"(0x80000001u));
     if(d&(1u<<20)){
@@ -86,7 +138,7 @@ static void image_flush(u64 addr){
 static void image_free(unsigned i,unsigned first,unsigned end){
     for(unsigned j=first;j<end;j++){
         u64 *pte=&image_pt[i][j];
-        if(*pte && j>=SLAB_PAGES)free_frame[available++]=(u32)*pte&~4095u;
+        if(*pte && j>=SLAB_PAGES)frame_free(*pte&~4095ull);
         *pte=0;
     }
 }
@@ -126,7 +178,7 @@ static int image_allocate(unsigned i,unsigned first,unsigned end,unsigned alias)
     if(need>available)return 0;
     for(unsigned j=first;j<end;j++){
         if(image_pt[i][j])continue;
-        unsigned pa=j<SLAB_PAGES?slab_base(i)+4096*j:free_frame[--available];
+        u64 pa=j<SLAB_PAGES?slab_base(i)+4096ull*j:frame_alloc();
         image_pt[i][j]=pa|7ull|vm_nx;
         u64 ptr=alias+4096*j;image_flush(ptr);
         unsigned n=512;
@@ -256,7 +308,7 @@ static void linux_release(unsigned i){
     for(unsigned j=0;j<VM_PAGES;j++){
         u64 *pte=&vm_pt[i][j];
         if(!*pte)continue;
-        free_frame[available++]=(u32)*pte&~4095u;
+        frame_free(*pte&~4095ull);
         *pte=0;
         if(MM(current)==i)vm_flush(j);
     }
@@ -296,9 +348,9 @@ static s64 vm_change(u64 addr,u64 len,u64 prot,int release){
     }
     for(unsigned j=first;j<end;j++){
         if(!tab[j])continue;
-        unsigned pa=(u32)tab[j]&~4095u;
+        u64 pa=tab[j]&~4095ull;
         if(release){
-            free_frame[available++]=pa;tab[j]=0;
+            frame_free(pa);tab[j]=0;
             stats.proc[m].privateKB-=4;
         }else tab[j]=pa|(tab[j]&0x200)|(prot==5?0:vm_nx)|(prot==3?7:prot?5:0);
         vm_flush(j);
@@ -310,7 +362,10 @@ static s64 linux_map(Frame *f){
     // MAP_PRIVATE with optional FIXED, ANONYMOUS and legacy DENYWRITE.
     if(!length || (prot!=0 && prot!=1 && prot!=3 && prot!=5) ||
        !(flags&3) || (flags&~0x2c833ull) || (f->r9&4095))return -22;
-    if((flags&32) && ((flags&16)?f->rdi>=HIGH_LO:(prot==0 || length>=VM_END-VM_BASE || (flags&0x4000))))
+    // Ordinary anonymous mmap uses the 64-bit sparse branch without a 128 MiB
+    // aggregate ceiling. Fixed low mappings stay in the 32-bit compatibility
+    // window (JITs and legacy MAP_FIXED users); fixed high mappings go high.
+    if((flags&32) && ((flags&16)?f->rdi>=HIGH_LO:1))
         return high_map(f->rdi,length,prot,flags&16);
     if(length>VM_END-VM_BASE)return -12;
     unsigned pages=(length+4095)/4096,bytes=0,node=0;
@@ -412,7 +467,8 @@ static s64 linux_map(Frame *f){
         if(run!=pages)return -12;
     }
     for(unsigned j=first;j<first+pages;j++){
-        tab[j]=free_frame[--available]|vm_nx|7|((flags&32)?0x200:0);vm_flush(j);
+        u64 pa=frame_alloc();if(!pa){for(unsigned k=first;k<j;k++)if(tab[k]){frame_free(tab[k]&~4095ull);tab[k]=0;vm_flush(k);}return -12;}
+        tab[j]=pa|vm_nx|7|((flags&32)?0x200:0);vm_flush(j);
     }
     stats.proc[MM(current)].privateKB+=pages*4;
     u64 start=VM_BASE+4096*first;
@@ -440,7 +496,7 @@ static s64 linux_advise(u64 addr,u64 len,u64 advice){
             if(r->hi>pos)pos=r->hi;
         }
         if(pos<end)return -12;
-        if(advice==4)high_walk(m,&tasks[m].pml4[64],30,HIGH_LO,addr,end,1,0);
+        if(advice==4)high_walk_range(m,addr,end,1,0);
         return 0;
     }
     if(addr<VM_BASE || addr>=VM_END || len>VM_END-addr)return -12;

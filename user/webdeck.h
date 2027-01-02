@@ -29,15 +29,7 @@ typedef struct {
     u32 bgColor;
 } WdPage;
 
-static int wd_measure(const char *s,int size){
-    static const int heights[]={14,16,22,30};
-    unsigned count=*(const u32*)font,n=0;
-    const u8 *p=font+4+2*count;
-    for(int i=0;i<size;i++)p+=count*(1+(heights[i]+4)*(heights[i]+8)/2);
-    unsigned stride=1+(heights[size]+4)*(heights[size]+8)/2;
-    while(*s){int gi=glyph(&s);if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){n+=cjk_adv(size);continue;}n+=p[gi*stride];}
-    return (int)n;
-}
+static int wd_measure(const char *s,int size){return label_w(s,size);}
 static void wd_reset(WdPage *p,const char *title){
     p->count=0;p->poolUsed=0;p->contentH=0;p->pool[0]=0;p->poolUsed=1;
     p->title[0]=0;p->bgColor=0xffffff;

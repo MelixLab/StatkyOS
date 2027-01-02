@@ -1,6 +1,6 @@
 // Original filled app icons (0..9) and Lucide system symbols (10..19).
 // Lucide (ISC, https://lucide.dev). Rasterize each size independently.
-const fs=require('fs');
+const fs=require('fs'),zlib=require('zlib');
 const COUNT=22,TINT=0x2563eb,STROKE=1.75,SCALE=2;
 // Filled symbols in a common 24-unit view box. The small system glyphs
 // below stay monochrome so they can sit next to labels.
@@ -236,6 +236,39 @@ function segments(def){
   segs.push([p[k-1][0]*SCALE,p[k-1][1]*SCALE,p[k][0]*SCALE,p[k][1]*SCALE]);
  return segs;
 }
+
+// Decode the project logo (icon.png, 8-bit RGBA non-interlaced) so icon 0 in
+// the app sheet is always the current Statky brand mark from the repo root.
+function loadBrandPng(file){
+ if(!fs.existsSync(file))return null;
+ const b=fs.readFileSync(file),sig='89504e470d0a1a0a';
+ if(b.subarray(0,8).toString('hex')!==sig)return null;
+ let off=8,w=0,h=0,color=0,depth=0,idat=[];
+ while(off+8<=b.length){
+  const len=b.readUInt32BE(off),type=b.toString('ascii',off+4,off+8);
+  const data=b.subarray(off+8,off+8+len);off+=12+len;
+  if(type==='IHDR'){w=data.readUInt32BE(0);h=data.readUInt32BE(4);depth=data[8];color=data[9];if(data[12])return null;}
+  else if(type==='IDAT')idat.push(data);
+  else if(type==='IEND')break;
+ }
+ if(!w||!h||depth!==8||color!==6)return null;
+ const raw=zlib.inflateSync(Buffer.concat(idat)),stride=w*4,px=Buffer.alloc(stride*h);
+ let prev=Buffer.alloc(stride);
+ for(let y=0;y<h;y++){
+  const ft=raw[y*(stride+1)],line=raw.subarray(y*(stride+1)+1,(y+1)*(stride+1)),cur=px.subarray(y*stride,(y+1)*stride);
+  for(let i=0;i<stride;i++){
+   const a=i>=4?cur[i-4]:0,up=prev[i],ul=i>=4?prev[i-4]:0;let v=line[i];
+   if(ft===1)v=(v+a)&255;
+   else if(ft===2)v=(v+up)&255;
+   else if(ft===3)v=(v+((a+up)>>1))&255;
+   else if(ft===4){const p=a+up-ul,pa=Math.abs(p-a),pb=Math.abs(p-up),pc=Math.abs(p-ul);v=(v+(pa<=pb&&pa<=pc?a:pb<=pc?up:ul))&255;}
+   cur[i]=v;
+  }
+  prev=cur;
+ }
+ return {w,h,px};
+}
+const BRAND=loadBrandPng('icon.png');
 const SEGS=LUCIDE.map(segments);
 const HALF=STROKE*SCALE/2;
 function lineSample(segments,x,y,aa){
@@ -256,7 +289,17 @@ const out=[];
 for(const size of [48,36,24,20]){
  for(let id=0;id<COUNT;id++){
   for(let y=0;y<size;y++)for(let x=0;x<size;x++){
-   if(id<11||id==21){
+   if(id===0 && BRAND){
+    let r=0,g=0,b=0,a=0;
+    for(let j=0;j<8;j++)for(let i=0;i<8;i++){
+     const sx=Math.min(BRAND.w-1,Math.floor((x+(i+.5)/8)*BRAND.w/size));
+     const sy=Math.min(BRAND.h-1,Math.floor((y+(j+.5)/8)*BRAND.h/size));
+     const k=(sy*BRAND.w+sx)*4,p=BRAND.px,al=p[k+3];
+     r+=p[k]*al;g+=p[k+1]*al;b+=p[k+2]*al;a+=al;
+    }
+    if(a>0)out.push(Math.round(b/a),Math.round(g/a),Math.round(r/a),Math.round(a/64));
+    else out.push(0,0,0,0);
+   }else if(id<11||id==21){
     let r=0,g=0,b=0,n=0;
     for(let j=0;j<4;j++)for(let i=0;i<4;i++){
      const c=artwork(id,(x+(i+.5)/4)*24/size,(y+(j+.5)/4)*24/size);

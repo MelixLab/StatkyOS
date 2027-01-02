@@ -14,10 +14,9 @@ static int dialog_hit(int x,int y,int mode){
 static void dialog_line(int x,int y,const char **text,int limit,int last,u32 color){
     char part[260];int n=0,w=0;
     const char *p=*text;
-    const u8 *atlas=font+4+2*(*(const int*)font);
     while(*p && n<255){
         const char *next=p;
-        int advance=atlas[199*glyph(&next)];
+        int advance=font_next_adv(&next,0);
         if(w+advance>limit-(last?16:0))break;
         w+=advance;
         while(p<next)part[n++]=*p++;

@@ -324,15 +324,7 @@ static void disk_panel(void){
     label(283,378,"4K 随机在 1 MiB 文件内按 4 KiB 对齐跳转；总读写固定 40 MiB。",DIM,0);
     label(283,398,diskVol==0?"测试位置：系统卷 /（测完删除临时文件）":diskVol==1?"测试位置：个人卷 /home":"正在创建临时文件",DIM,0);
 }
-static int measure(const char *s,int size){
-    static const int heights[]={14,16,22,30};
-    unsigned count=*(const u32*)font,n=0;
-    const u8 *p=font+4+2*count;
-    for(int i=0;i<size;i++)p+=count*(1+(heights[i]+4)*(heights[i]+8)/2);
-    unsigned stride=1+(heights[size]+4)*(heights[size]+8)/2;
-    while(*s)n+=p[glyph(&s)*stride];
-    return n;
-}
+static int measure(const char *s,int size){return label_w(s,size);}
 static int catstr(char *b,int n,const char *s){while(*s)b[n++]=*s++;b[n]=0;return n;}
 static int catnum(char *b,int n,unsigned v){
     char t[11];int k=11;t[k]=0;

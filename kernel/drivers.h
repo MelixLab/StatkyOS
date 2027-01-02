@@ -16,6 +16,9 @@ typedef struct {
     void (SYSV *panic_flush)(void); // push the panic screen to the display
     unsigned pciSlot; // bus 0, device << 3 | function
     unsigned maxWidth, maxHeight; // supported mode ceiling reported to Settings
+    void (SYSV *flush)(unsigned,unsigned,unsigned,unsigned); // flush a rect written directly to the framebuffer
+    void (SYSV *bootFlush)(unsigned,unsigned,unsigned,unsigned); // boot splash flush via identity-mapped SVGA FIFO
+    u32 fifoPhys; // SVGA FIFO physical page, mapped supervisor-only in every task
 } Display;
 typedef struct {void (SYSV *irq)(void); unsigned (SYSV *pointer)(void); int (SYSV *key)(void); int (SYSV *wheel)(void); unsigned absolute; unsigned width,height;} Input;
 typedef struct {
@@ -106,6 +109,8 @@ void fatal(const char*, unsigned,unsigned,unsigned,unsigned,unsigned) __attribut
 extern unsigned gpu_mmio,gpu_ready,gpu_frames,gpu_triangles;
 void gpu_init(void);
 int gpu_draw(const Scene3D *scene,u32 *out);
+int gpu_comp(const GpuComp *g);
+int gpu_comp_ready(void);
 
 extern char gpu_model[65];
 void hw_init(Stats *s);

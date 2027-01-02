@@ -1,0 +1,12 @@
+{
+  "id": "sdk.hello.gui",
+  "name": "Hello SDK GUI",
+  "version": "1.0.0",
+  "type": "gui",
+  "icon": 3,
+  "privilege": "user",
+  "permissions": ["time"],
+  "window": { "width": 440, "height": 320, "title": "Statky SDK 示例" },
+  "design": "design.json",
+  "entry": "src/main.c"
+}

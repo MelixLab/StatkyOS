@@ -30,8 +30,10 @@ if (!$Qemu -or !(Test-Path -LiteralPath $Qemu)) {
 # do NOT enable the HypervisorPlatform Windows feature, it conflicts with
 # VMware Workstation on this machine.
 if (!$Accel) { $Accel='tcg' }
+$accelOpt=$Accel
+if ($Accel -eq 'tcg') { $accelOpt='tcg,thread=multi,tb-size=512' }
 $cpu='qemu64,+rdrand'
-$opts=@('-machine','pc,vmport=on','-accel',$Accel,'-cpu',$cpu,'-smp','4','-m','512','-vga','vmware','-netdev','user,id=n0','-device','rtl8139,netdev=n0')
+$opts=@('-machine','pc,vmport=on','-accel',$accelOpt,'-cpu',$cpu,'-smp','8','-m','512','-vga','vmware','-netdev','user,id=n0','-device','rtl8139,netdev=n0')
 $firmware=Join-Path (Split-Path -Parent $Qemu) "share"
 if (Test-Path "$firmware\bios-256k.bin") { $opts+=@("-L",$firmware) }
 if ($Rom) { $opts+=@('-bios','build/test.rom') }

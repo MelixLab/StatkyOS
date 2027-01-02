@@ -3,13 +3,13 @@
 static Stats st;
 static u32 surface[WIN_MAX_PIXELS];
 static int AW=TW,AH=TH;
-static unsigned history[8][60],coreHistory[SMP_MAX][60],last,frames,reads,traffic,peak=10;
+static unsigned history[8][60],coreHistory[SMP_MAX][60],last,reads,netBytes,peak=10;
 static int view,metric,selected=-1;
 static unsigned confirm;
 static int pausable(void){return selected==2 || selected==3;}
 static const u32 colors[]={BLUE,0x8651db,0x008f86,0xd0742b,0x8251af,0x8251af,0x8251af,0x8251af};
-static const char *names[]={"CPU","内存","显示合成","磁盘读取","GPU"};
-static const char *units[]={"%"," MiB"," 帧/秒"," KiB/s"};
+static const char *names[]={"CPU","内存","网络","磁盘读取","GPU"};
+static const char *units[]={"%"," MiB"," KiB/s"," KiB/s"};
 static AppList apps;
 // Account label per privilege level (user names don't exist yet).
 static const char *priv_label(int i){
@@ -38,19 +38,7 @@ static int putnum(char *d,int n,unsigned v,const char *unit){
     do{b[--k]='0'+v%10;v/=10;}while(v);
     return put(d,put(d,n,b+k),unit);
 }
-static int mtext(const char *s,int size){
-    const int sizes[]={14,16,22,30};
-    int count=*(const int*)font,w=sizes[size]+4,h=w+4,x=0;
-    const u8 *start=font+4+count*2;
-    for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
-    while(*s){
-        int gi=glyph(&s);
-        if(last_glyph_cp>=128 && cjk_find((unsigned)last_glyph_cp)>=0){x+=cjk_adv(size);continue;}
-        const u8 *p=start+gi*(1+w*h/2);
-        x+=*p;
-    }
-    return x;
-}
+static int mtext(const char *s,int size){return label_w(s,size);}
 static int rlabel(int right,int y,const char *s,u32 c,int size){
     return label(right-mtext(s,size),y,s,c,size);
 }
@@ -83,19 +71,23 @@ static void update(void){
     // stored in tenths of MiB so the chart and labels share one unit.
     history[0][59]=st.cpu;
     history[1][59]=(st.memUsedKB*10+512)/1024;
-    history[2][59]=(st.frames-frames)*100/dt;
+    unsigned netNow=st.netRx+st.netTx;
+    unsigned netDelta=netNow>=netBytes?netNow-netBytes:0;
+    history[2][59]=netDelta*100/(dt*1024);
     history[3][59]=(st.sectors-reads)*50/dt;
     history[4][59]=st.has3d?st.gpu3d:0;
     history[5][59]=st.gpuCopy;
     history[6][59]=st.gpuVramKB?st.gpuVramUsedKB*100/st.gpuVramKB:0;
     history[7][59]=st.gpu3d>st.gpuCopy?st.gpu3d:st.gpuCopy;
     if(!last)history[2][59]=history[3][59]=0;
-    frames=st.frames;reads=st.sectors;last=st.uptime;
-    traffic=st.blits;
+    reads=st.sectors;netBytes=netNow;last=st.uptime;
 }
 static void chart(int x,int y,int w,int h,int k,int large){
-    // Memory history is stored in tenths of MiB, so its full scale is 640.
-    unsigned high=k==0?100:k==1?640:k==2?60:k==3?1:100;
+    // Memory history is stored in tenths of MiB.  Scale the chart to the
+    // installed physical RAM reported by the kernel instead of a fixed 64 MiB
+    // ceiling, otherwise any larger RAM machine pins the graph to the top.
+    unsigned memHigh=(st.memTotalKB*10u+1023u)/1024u;
+    unsigned high=k==0?100:k==1?(memHigh?memHigh:640):k==2?128:k==3?1:100;
     for(int j=0;j<60;j++)if(history[k][j]>high)high=history[k][j];
     if(large){
         peak=high;
@@ -188,9 +180,9 @@ static void performance(void){
     int k=metric;
     if(k==4){gpu_stats();return;}
     label(244,76,names[k],INK,3);
-    const char *sub[]={st.cpuModel,"物理内存使用量",st.gpuName,st.diskModel};
+    const char *sub[]={st.cpuModel,"物理内存使用量",st.netName[0]?st.netName:"未检测到网卡",st.diskModel};
     rlabel(AW-33,87,sub[k],DIM,0);
-    const char *what[]={"处理器使用率","正在使用","每秒提交帧数","读取速率"};
+    const char *what[]={"处理器使用率","正在使用","网络传输速率","读取速率"};
     int wx=label(245,130,what[k],DIM,0);
     if(k==1){
         unsigned tot=(st.memTotalKB)*10/1024;
@@ -229,9 +221,9 @@ static void performance(void){
     if(k==1)num1(760,130,peak,units[k],DIM,0);
     else number(743,130,peak,units[k],DIM,0);
     label(244,327,"60 秒",DIM,0);label(800,327,"0",DIM,0);
-    const char *a[]={"使用率","正在使用","刷新速率","当前读取"};
-    const char *b[]={"进程","物理内存","累计提交","累计读取"};
-    const char *c[]={"运行时间","显示缓冲区","像素传输总量","磁盘容量"};
+    const char *a[]={"使用率","正在使用","传输速率","当前读取"};
+    const char *b[]={"进程","物理内存","累计接收","累计读取"};
+    const char *c[]={"运行时间","显示缓冲区","累计发送","磁盘容量"};
     label(245,370,a[k],DIM,0);label(428,370,b[k],DIM,0);label(611,370,c[k],DIM,0);
     if(k==1)num1(245,397,history[k][59],units[k],INK,2);
     else if(k==0)num1(245,397,history[k][59]*10,"%",INK,2);
@@ -249,7 +241,7 @@ static void performance(void){
         num1(428,397,total," MiB",INK,2);
         num1(611,397,(unsigned)(4*SIZE/1024)*10/1024," MiB",INK,2);
     }else if(k==2){
-        number(428,397,st.frames," 帧",INK,2);number(611,397,traffic/1024," MP",INK,2);
+        number(428,397,st.netRx/1024," KiB",INK,2);number(611,397,st.netTx/1024," KiB",INK,2);
     }else{
         number(428,397,st.sectors/2," KiB",INK,2);num1(611,397,st.diskCapacityKB*10/1024," MiB",INK,2);
     }

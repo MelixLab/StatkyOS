@@ -8,7 +8,7 @@
 // temp-file writes map directly to sectors: sector_of(cluster c) = heapOff+(c-2).
 
 #define PART_TYPE 0x07
-#define MAX_INODES 512
+#define MAX_INODES 2304
 #define MAX_NAME 255
 #define NAME_PER 15
 #define EOC 0xffffffffu
@@ -37,7 +37,7 @@ typedef struct {
     u32 fatOff, fatLen, heapOff, cluCount, rootClu;
     u32 spc, spcShift, bps, bpsShift, volLen;
     InodeC inode[MAX_INODES];
-    u8 bmp[90112];             // allocation bitmap (up to 720896 clusters)
+    u8 bmp[204800];            // allocation bitmap (up to 1638400 clusters)
     u32 bmpBytes;
     u16 upcase[2918];          // loaded upcase table for name hashing
     u32 bmpClu, upClu, upBytes;
@@ -47,7 +47,7 @@ static int alloc_inode(VolumeState *v,u32 parent,const char *name,u8 type,u32 cl
 static int free_inode(int vol,int idx);
 
 extern int linux_pinned(unsigned,unsigned);
-static VolumeState vols[IDE_SLOTS];
+static VolumeState vols[IDE_SLOTS] __attribute__((section(".bigmem"),aligned(4096)));
 static DiskList disks;
 static unsigned long long capacity[IDE_SLOTS];
 static u8 secbuf[512];
@@ -421,6 +421,7 @@ static int fs_mount_vol(int vol){
 }
 void fs_disks(DiskList *out){copyb(out,&disks,sizeof disks);}
 void fs_init(void){
+    for(int i=0;i<IDE_SLOTS;i++)zero(&vols[i],sizeof vols[i]);
     disks.count=0;
     for(int i=0;i<IDE_SLOTS;i++){
         int ok=fs_mount_vol(i);

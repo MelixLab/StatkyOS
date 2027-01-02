@@ -13,29 +13,7 @@ static const char *btn[]={"C","<","÷","×","7","8","9","-","4","5","6","+","1",
 static int months[]={0,31,28,31,30,31,30,31,31,30,31,30,31};
 static const char *wdnames[]={"日","一","二","三","四","五","六"};
 
-static int twidth(const char *s,int size){
-    const int sizes[]={14,16,22,30};
-    int count=*(const int*)font,w=sizes[size]+4,h=w+4;
-    const u8 *start=font+4+count*2;
-    for(int i=0;i<size;i++)start+=count*(1+(sizes[i]+4)*(sizes[i]+8)/2);
-    int x=0;
-    while(*s){
-        const u8 *p=(const u8*)s;int k=*p++;
-        if(k>=224){k=((k&15)<<12)|((p[0]&63)<<6)|(p[1]&63);p+=2;}
-        else if(k>=192)k=((k&31)<<6)|(*p++&63);
-        s=(const char*)p;
-        if(k>=128 && cjk_find((unsigned)k)>=0){x+=cjk_adv(size);continue;}
-        int lo=0,hi=count,idx=0;
-        const u16 *keys=(const u16*)(font+4);
-        while(lo<hi){
-            int mid=(lo+hi)/2;
-            if(keys[mid]==k){idx=mid;break;}
-            if(keys[mid]<k)lo=mid+1;else hi=mid;
-        }
-        x+=start[idx*(1+w*h/2)];
-    }
-    return x;
-}
+static int twidth(const char *s,int size){return label_w(s,size);}
 static void center(int cx,int y,const char *s,u32 c,int size){label(cx-twidth(s,size)/2,y,s,c,size);}
 static int seq(const char *a,const char *b){while(*a && *a==*b){a++;b++;}return *a-*b;}
 static int sapp(char *d,int n,const char *s){while(*s)d[n++]=*s++;d[n]=0;return n;}

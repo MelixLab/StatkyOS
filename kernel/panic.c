@@ -3,29 +3,86 @@
 extern const u8 emergency[];
 static volatile u32 *screen;
 static unsigned vw=WIDTH,vh=HEIGHT;
-static void print(int x,int y,const char *s,int scale){
-    while(*s && x+18*scale<(int)vw){
-        unsigned c=(u8)*s++;
-        if(c<32 || c>126)c='?';
-        const u8 *p=emergency+(c-32)*199;
-        int advance=*p++;
-        for(int j=0;j<22;j++)for(int i=0;i<18;i++){
-            u8 v=p[(j*18+i)/2];
-            unsigned a=(i&1)?(v&15):(v>>4);
-            if(!a)continue;
-            u32 color=((22+a*15)<<16)|((60+a*13)<<8)|(130+a*8);
-            for(int b=0;b<scale;b++)for(int d=0;d<scale;d++)
-                if((unsigned)(y+j*scale+b)<vh && (unsigned)(x+i*scale+d)<vw)
-                    screen[(y+j*scale+b)*vw+x+i*scale+d]=color;
+static u32 palWhite[16],palMuted[16];
+static u8 glyphBits[2048];
+
+static unsigned rd16(const u8 *p){return p[0]|((unsigned)p[1]<<8);}
+static u32 mix(unsigned a,unsigned r,unsigned g,unsigned b){
+    return (((22*(15-a)+r*a)/15)<<16)|(((60*(15-a)+g*a)/15)<<8)|((130*(15-a)+b*a)/15);
+}
+static const u8 *atlas(unsigned off){return emergency+off;}
+
+static int find_glyph(const u8 *at,unsigned cp){
+    unsigned n=at[0];
+    for(unsigned i=0;i<n;i++)if(at[4+i]==cp)return (int)i;
+    return -1;
+}
+static unsigned unpack_glyph(const u8 *at,unsigned idx){
+    unsigned n=at[0];
+    const u8 *m=at+4+n+idx*5;
+    unsigned w=m[3],h=m[4];
+    if(!w||!h)return 0;
+    const u8 *tab=at+4+n+n*5;
+    unsigned off=rd16(tab+idx*2),end=rd16(tab+(idx+1)*2);
+    const u8 *src=tab+(n+1)*2+off;
+    unsigned len=end-off,si=0,di=0,cap=h*((w+1)/2);
+    if(cap>sizeof glyphBits)cap=sizeof glyphBits;
+    while(si<len && di<cap){
+        u8 c=src[si++];
+        if(c&128){
+            unsigned k=(c&127)+2;
+            u8 v=si<len?src[si++]:0;
+            while(k-- && di<cap)glyphBits[di++]=v;
+        }else{
+            unsigned k=c+1;
+            while(k-- && si<len && di<cap)glyphBits[di++]=src[si++];
         }
-        x+=advance*scale;
     }
+    return di;
+}
+static int draw_text(const u8 *at,int x,int y,const char *s,const u32 *pal,int upper){
+    while(*s){
+        unsigned cp=(u8)*s++;
+        if(upper && cp>='a' && cp<='z')cp-=32;
+        int idx=find_glyph(at,cp);
+        if(idx<0)idx=find_glyph(at,'?');
+        if(idx<0)continue;
+        unsigned n=at[0];
+        const u8 *m=at+4+n+(unsigned)idx*5;
+        unsigned adv=m[0],w=m[3],h=m[4];
+        int xo=(signed char)m[1],yo=(signed char)m[2];
+        if(w && h && unpack_glyph(at,(unsigned)idx)){
+            unsigned rb=(w+1)/2;
+            for(unsigned gy=0;gy<h;gy++){
+                int py=y+yo+(int)gy;
+                if((unsigned)py>=vh)continue;
+                for(unsigned gx=0;gx<w;gx++){
+                    unsigned byte=glyphBits[gy*rb+(gx>>1)];
+                    unsigned a=(gx&1)?(byte&15):(byte>>4);
+                    if(!a)continue;
+                    int px=x+xo+(int)gx;
+                    if((unsigned)px<vw)screen[(unsigned)py*vw+(unsigned)px]=pal[a];
+                }
+            }
+        }
+        x+=(int)adv;
+        if(x>=(int)vw)break;
+    }
+    return x;
+}
+static void hline(int y){
+    if(vw<220 || (int)y>= (int)vh-4)return;
+    u32 c=mix(3,255,255,255);
+    for(unsigned x=96;x+96<vw;x++)screen[(unsigned)y*vw+x]=c;
 }
 static void field(int y,const char *s,u32 value){
     char hex[]="0x00000000";
     for(int j=9;j>=2;j--){hex[j]="0123456789ABCDEF"[value&15];value>>=4;}
     logline(s);logline(hex);
-    if(screen){print(104,y,s,2);print(490,y,hex,2);}
+    if(!screen)return;
+    const u8 *body=atlas(rd16(emergency));
+    draw_text(body,100,y,s,palMuted,0);
+    draw_text(body,396,y,hex,palWhite,0);
 }
 void fatal(const char *reason,unsigned v,unsigned error,unsigned ip,unsigned address,unsigned pid){
     asm volatile("cli; cld");
@@ -33,21 +90,36 @@ void fatal(const char *reason,unsigned v,unsigned error,unsigned ip,unsigned add
     logline("STATKY STOP");logline(reason);
     screen=(volatile u32*)video.base;
     vw=video.width?video.width:WIDTH;vh=video.height?video.height:HEIGHT;
+    for(unsigned a=0;a<16;a++){
+        palWhite[a]=mix(a,255,255,255);
+        palMuted[a]=mix(a,198,216,245);
+    }
     if(screen){
         for(unsigned j=0;j<vw*vh;j++)screen[j]=0x163c82;
-        print(100,64,": ( ",5);
-        print(104,177,reason,2);
-        print(104,226,"Statky OS Panic ! The system stopped to protect your data.",2);
+        const u8 *body=atlas(rd16(emergency));
+        const u8 *head=atlas(rd16(emergency+2));
+        const u8 *hero=atlas(rd16(emergency+4));
+        // Windows 11 style hierarchy: large sad face, bold stop reason, then
+        // regular body copy, all rendered from antialiased HarmonyOS outlines.
+        draw_text(hero,96,34,":(",palWhite,0);
+        draw_text(head,100,166,reason,palWhite,1);
+        draw_text(body,100,222,"Statky OS Panic ! The system stopped to protect your data.",palWhite,0);
+        hline(276);
+        int row=296;
+        field(row,"Stop code",v);row+=46;
+        if(pid!=~0u){
+            field(row,"Error",error);row+=46;
+            field(row,"Instruction",ip);row+=46;
+        }else if(v==0x44534b01){
+            draw_text(body,100,row+8,"Prism.stx did not restart within 4 seconds.",palMuted,0);
+            draw_text(body,100,row+50,"Desktop input and display are unavailable.",palMuted,0);
+            row+=92;
+        }
+        if(v==14){field(row,"Fault address",address);row+=46;}
+        if(pid!=~0u){field(row,"Active PID",pid);row+=46;}
+        hline(612);
+        draw_text(body,100,636,"Press R to restart the virtual machine.",palMuted,0);
     }
-    field(306,"Stop code",v);
-    if(pid!=~0u){field(354,"Error",error);field(402,"Instruction",ip);}
-    else if(screen && v==0x44534b01){
-        print(104,365,"Prism.stx did not restart within 4 seconds.",2);
-        print(104,425,"Desktop input and display are unavailable.",2);
-    }
-    if(v==14)field(450,"Fault address",address);
-    if(pid!=~0u)field(498,"Active PID",pid);
-    if(screen)print(104,604,"Press R to restart the virtual machine.",2);
     if(video.panic_flush)video.panic_flush();
     // The panels above wrote straight into VRAM, which does not refresh by
     // itself on VMware/QEMU SVGA. Flush the whole frame through the display

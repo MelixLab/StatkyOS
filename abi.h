@@ -11,7 +11,7 @@ enum { WIDTH=1152, HEIGHT=720, BASE=0x4000000, SIZE=0x400000,
        TW=844, TH=464, ATLAS=PAD+SIZE, FW=842,FH=462, NW=524, NH=362,
        SW=720, SH=464, SETBUF=TM+0x200000, CW=680, CH=464, TOOLSBUF=PAD+0x200000,
                        VW=700, VH=440, VIEWBUF=ATLAS+0x200000,
-       SHOT1=0x6000000, SHOT2=0x6400000, UNDERLAY=0x7400000, TERMBUF=0x5800000,
+       SHOT1=0x6000000, SHOT2=0x6400000, UNDERLAY=0x7400000, GPUSTAGE=0x6800000, TERMBUF=0x5800000,
        FRAMEBUF=0x9c00000 };
 enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIST,STORE,LAUNCH,REQUEST,RECOVER,SETMODE,CLOCK,POWEROP,
        FSSTAT,FSTABLE,FSREAD,FSWRITE,FSMKDIR,FSDELETE,FSRENAME,STYLE,DECIDE,
@@ -24,7 +24,35 @@ enum { TIME,PRESENT,POINTER,KEY,EVENT,POST,COMMIT,QUERY_V1,WAIT,EXIT,CONTROL,LIS
                    AUTH,WHOAMI,USERS,USERADD,USERDEL,PASSWD,
                    FSATTR,FSCHMOD,FSTAKEOVER,
                    PRESENT_CURSOR,SPAWN_ARGS,CONSOLE_READ,DISK_LIST,CURSORMAP,CURSORQUERY,
-                   WINSIZE_SET,WINSIZE_GET,SURFSIZE_GET,WIN32CALL,STORE_ACTION,APP_ART };
+                   WINSIZE_SET,WINSIZE_GET,SURFSIZE_GET,WIN32CALL,STORE_ACTION,APP_ART,
+                   SIGQUERY,UACASK,UACQUERY,UACRESP,PRIVREQUEST,SIGVIEW,SIGVIEWGET,CONSOLE_WRITE,GPU_COMP };
+// ---- Code signatures and UAC-style consent ---------------------------------
+#define SIG_MAX 4
+enum { SIGSTATUS_NONE=0, SIGSTATUS_TRUSTED=1, SIGSTATUS_UNKNOWN=2, SIGSTATUS_INVALID=3 };
+enum { SIGALG_RSA2048_SHA256=1 };
+typedef struct {
+    unsigned algorithm,status,signedTime,flags;
+    unsigned char serial[16];
+    unsigned char thumb[16];
+    char signer[64],issuer[64];
+    unsigned timestampTime,timestampOk;
+} SignatureEntry;
+typedef struct {
+    unsigned vol,inode;             // input file identity
+    int result;                     // 0 ok, <0 filesystem / permission error
+    unsigned hasManifest,requiredPriv,count,overall,coreSize,unsignedManifest;
+    SignatureEntry sig[SIG_MAX];
+} SigQuery;
+typedef struct {
+    unsigned active,slot,requiredPriv,signStatus,algorithm;
+    unsigned signedTime,timestampTime,timestampOk,hasManifest,keepAlive;
+    char name[28];
+    char signer[64],issuer[64];
+} UacRequest;
+typedef struct { unsigned slot,allow; } UacDecision;
+typedef struct { unsigned vol,inode,sigIndex,kind; } SigViewReq;
+typedef struct { SigViewReq req; SigQuery query; } SigViewInfo;
+enum { SIGVIEW_DETAIL=0, SIGVIEW_CERT=1 };
 typedef struct {
     char title[64],summary[128],version[24];
     u16 pixels[32*32]; // straight-alpha ARGB4444
@@ -99,6 +127,21 @@ typedef struct { unsigned seq,owner; MessageBox box; } MessageEvent;
 // Homogeneous clip coordinates in signed 16.16, packed RGBA vertex color.
 typedef struct { int x,y,z,w; unsigned rgba; } Vertex3D;
 typedef struct { unsigned count,dest; Vertex3D vertices[G3MAX]; } Scene3D;
+// Prism / VirGL hybrid compositor request. All geometry is in screen pixels.
+// The driver renders one rounded, shadowed and (optionally) scaled window
+// quad into the GPU 3D scratch surface, then reads the frame back so Prism can
+// present it through the boot scanout adapter. alpha/shadow are 0..256.
+typedef struct {
+    int sw,sh;                    // current desktop dimensions
+    int x0,y0,ow,oh;              // clipped output rectangle in screen pixels
+    int wx,wy,ww,wh;              // window rectangle (pixels, may differ from src when animating)
+    int srcW,srcH;                // source window region inside the 1280x800 frame texture
+    int radius,shadowR,shadowY;   // rounded corner and soft shadow parameters
+    int shadow,alpha;             // 0..256
+    unsigned borderColor;         // 0x00RRGGBB border ink
+    int borderAlpha;              // 0..256
+    unsigned flags;               // bit0: source texture unchanged, skip upload
+} GpuComp;
 typedef struct { unsigned slot,instance,event; } PostedEvent;
 #define PKG_SLOTS TASK_SLOTS
 #define PACK_SLOT 11
@@ -133,8 +176,8 @@ typedef struct {
     char path[160];
 } NetReq;
 typedef struct { unsigned present,link,speed,timeOk,localTime,ip,gw; u8 mac[6]; } NetInfo;
-#define APP_MAX_H 480
-#define X11_MAX_H 528
+#define APP_MAX_H 600
+#define X11_MAX_H 600
 typedef struct { unsigned w,h,icon; char title[40]; } WindowSpec;
 typedef struct { unsigned instance; char name[28]; WindowSpec window; } AppInfo;
 typedef struct { AppInfo slot[TASK_SLOTS]; } AppList;
@@ -225,6 +268,7 @@ enum { PAUSE=1,RESUME,STOP,START };
 // per-slot buffer window (524288 pixels), so both the compositor and the
 // kernel copy path stay inside the shared-memory layout.
 #define WIN_MAX_PIXELS 524288u
+#define WIN_MAX_W 1024u
 // POST event flags. One WHEEL event is one notch; WHEEL_UP selects the direction.
 // XSLOT marks the extended slot encoding used for slots 8..15: bits 28..30
 // hold (slot-8) and bit 31 still means CLICK. Without it a click to slot 11
@@ -331,6 +375,9 @@ typedef struct {
     unsigned cpuCount;
     unsigned cpuKind[SMP_MAX];
     unsigned coreLoad[SMP_MAX];
+    // Code-signature metadata and required privilege for each task slot.
+    unsigned privReq[TASK_SLOTS];
+    unsigned sigStatus[TASK_SLOTS];
 } Stats;
 typedef struct {
     unsigned year,month,day,hour,minute,second,weekday;
@@ -439,6 +486,15 @@ static inline int cursor_map(const CursorZone *z,unsigned n,unsigned override){
 }
 static inline unsigned priv_query(void){return call(PRIVQUERY,0);}
 static inline int priv_set(unsigned pid,unsigned level){return (int)call(PRIVSET,(level<<16)|pid);}
+static inline int sig_query(SigQuery *q){return (int)call(SIGQUERY,(u32)q);}
+static inline int sigview_open(unsigned vol,unsigned inode,unsigned sigIndex,unsigned kind){SigViewReq q={vol,inode,sigIndex,kind};return (int)call(SIGVIEW,(u32)&q);}
+static inline int sigview_get(SigViewInfo *q){return (int)call(SIGVIEWGET,(u32)q);}
+static inline int uac_ask(unsigned slot){return (int)call(UACASK,slot);}
+static inline int uac_query(UacRequest *q){return (int)call(UACQUERY,(u32)q);}
+static inline int uac_resp(unsigned slot,unsigned allow){
+    UacDecision d;d.slot=slot;d.allow=allow;
+    return (int)call(UACRESP,(u32)&d);
+}
 // Returns 0 when accepted, -1 for invalid input, -2 if the queue is full.
 static inline int dialog(const char *title,const char *text,unsigned kind){
     MessageBox m={0};

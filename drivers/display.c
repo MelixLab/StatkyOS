@@ -72,8 +72,7 @@ static volatile u32 *fifo_view(void) {
     if (gpuSelf && gpuSelf->map) return (volatile u32 *)gpuSelf->map(fifo_phys);
     return (volatile u32 *)(u64)fifo_phys;
 }
-static void svga_update(unsigned x,unsigned y,unsigned w,unsigned h){
-    volatile u32 *f=fifo_view();
+static void svga_update_to(volatile u32 *f,unsigned x,unsigned y,unsigned w,unsigned h){
     u32 min=f[0],max=f[1],next=f[2],stop=f[3];
     if(!min || max<=min+20 || next<min || next>=max || stop<min || stop>=max)return;
     // SVGA_CMD_UPDATE consists of five words. Wrap each word at FIFO_MAX.
@@ -86,6 +85,15 @@ static void svga_update(unsigned x,unsigned y,unsigned w,unsigned h){
     }
     asm volatile("sfence":::"memory");
     f[2]=next;if(gpuSelf)gpuSelf->rawCommands++;
+}
+static void svga_update(unsigned x,unsigned y,unsigned w,unsigned h){
+    svga_update_to(fifo_view(),x,y,w,h);
+}
+static void SYSV display_boot_flush(unsigned x,unsigned y,unsigned w,unsigned h){
+    // The boot page table identity-maps PCI MMIO, and every task page table
+    // keeps the FIFO page identity-mapped by create(); this path avoids the
+    // per-task scratch slot and is safe from the timer IRQ.
+    if(vmware && fifo_phys && w && h)svga_update_to((volatile u32*)(u64)fifo_phys,x,y,w,h);
 }
 static unsigned gpuCmds,gpuPixels,copyPixels;
 static void gpu_account(unsigned pixels,int copy){
@@ -407,6 +415,9 @@ static void SYSV paint(const u32 *buf, Rect *r) {
     gpu_account(r->w*r->h,vmware);
 }
 
+static void SYSV display_flush(unsigned x,unsigned y,unsigned w,unsigned h){
+    if(vmware && w && h)svga_update(x,y,w,h);
+}
 static int qemu_mode(unsigned w, unsigned h) {
     outw(0x1ce, 4); outw(0x1cf, 0);
     outw(0x1ce, 1); outw(0x1cf, w);
@@ -474,6 +485,8 @@ static int qemu_vga(unsigned dev, unsigned fn, Display *d) {
     d->width = scrw; d->height = scrh; d->stride = stride;
     d->setmode = setmode;
     d->maxWidth = max_w; d->maxHeight = max_h;
+    d->flush = display_flush;
+    d->bootFlush = display_boot_flush;
     return 1;
 }
 
@@ -535,6 +548,9 @@ static int vmware_vga(unsigned dev, unsigned fn, Display *d) {
     d->width = scrw; d->height = scrh; d->stride = stride;
     d->setmode = setmode;
     d->maxWidth = max_w; d->maxHeight = max_h;
+    d->flush = display_flush;
+    d->bootFlush = display_boot_flush;
+    d->fifoPhys = mem_start;
     return 1;
 }
 

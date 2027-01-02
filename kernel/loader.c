@@ -1,6 +1,13 @@
 #include "drivers.h"
 #include "../drivers/io.h"
 #include "win32_abi.h"
+#include "../common/stksig.h"
+// Result of inspecting the last module loaded by load_volume().
+StsResult loaded_sig;
+static int sig_kread(void *ctx, unsigned off, void *buf, unsigned n) {
+    unsigned *id = (unsigned *)ctx;
+    return fs_read_at(id[0], id[1], off, (u8 *)buf, n);
+}
 // STX / SKD, Linux ELF and older Statky client images from exFAT.
 struct WinLoad win_load;
 unsigned loaded_kb; // virtual image size of the last loaded module, in KiB
@@ -15,7 +22,8 @@ unsigned payload_base(void){
 }
 // Linux x86-64 ET_EXEC and position-independent ET_DYN.
 // Parse every program header before writing to the new task.
-unsigned loaded_linux,linux_phdr,linux_phnum;
+unsigned loaded_linux,linux_phnum,linux_at_base;
+u64 linux_phdr;
 typedef struct {
     u8 ident[16];u16 type,machine;u32 version;
     u64 entry,phoff,shoff;u32 flags;u16 ehsize,phsize,count,shsize,shnum,shstr;
@@ -26,9 +34,10 @@ typedef struct {u32 type,flags;u64 offset,va,pa,file,mem,align;} Segment;
 extern unsigned linux_image_begin(unsigned,int);
 extern int linux_record_segment(unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned);
 extern int linux_prefetch(unsigned,unsigned);
-static int wide;
+extern int linux_high_segment(unsigned,unsigned,u64,u64,u64,u64,unsigned);
+static int wide,high_pie;
 static char interpreter[104];
-unsigned linux_entry_va,linux_at_base;
+u64 linux_entry_va;
 // PT_INTERP is resolved only on the system volume inside /Linux.
 static int read_interpreter(unsigned vol,unsigned node,unsigned size,const Segment *ph){
     unsigned n=ph->file;
@@ -47,7 +56,8 @@ static int read_interpreter(unsigned vol,unsigned node,unsigned size,const Segme
 extern int linux_image_segment(unsigned,unsigned,unsigned);
 enum { MAX_OBJECTS=64, MAX_SEGMENTS=48 };
 typedef struct {
-    u32 bias,nsym,dynamic,ndyn,strtab,strsz,symtab,rela,relasz,plt,pltsz;
+    u64 bias;
+    u32 nsym,dynamic,ndyn,strtab,strsz,symtab,rela,relasz,plt,pltsz;
     unsigned count;
     Segment seg[MAX_SEGMENTS];
     char name[64];
@@ -166,7 +176,8 @@ static int load_object(Object *o,unsigned vol,unsigned node,unsigned size,const 
     o->count=e->count;
     if(fs_read_at(vol,node,e->phoff,(u8*)o->seg,e->count*56)<0)return 0;
     unsigned base=(*end+65535)&~65535u;
-    o->bias=e->type==3?base:0;
+    int high=(o==objects && high_pie);
+    o->bias=high?0x200000000000ull:(e->type==3?base:0);
     int exec=0,loaded=0;
     for(unsigned i=0;i<o->count;i++){
         Segment *s=o->seg+i;
@@ -174,6 +185,17 @@ static int load_object(Object *o,unsigned vol,unsigned node,unsigned size,const 
         if(s->type!=1)continue;
         if(s->file>s->mem || s->offset>size || s->file>size-s->offset)return 0;
         if(!s->mem)continue;
+        if(high){
+            if((s->flags&3)==3 || ((s->va^s->offset)&4095) || s->va>0x7fff00000000ull || s->mem>0x800000000000ull-s->va)return 0;
+            u64 va=s->va+o->bias;
+            if(!linux_high_segment(vol,node,s->offset,va,s->file,s->mem,s->flags))return 0;
+            if((s->flags&1) && e->entry>=s->va && e->entry-s->va<s->file)exec=1;
+            if(o==objects && s->offset<=e->phoff && e->phoff+56ull*e->count<=s->offset+s->file){
+                linux_phdr=va+e->phoff-s->offset;linux_phnum=e->count;
+            }
+            loaded=1;
+            continue;
+        }
         if(s->va>=image_limit || (s->flags&3)==3 || ((s->va^s->offset)&4095))return 0;
         u64 va=s->va+o->bias;
         if(va<base || va>=image_limit || s->mem>image_limit-va)return 0;
@@ -205,25 +227,27 @@ static int load_object(Object *o,unsigned vol,unsigned node,unsigned size,const 
     return 1;
 }
 static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
-    linux_phdr=linux_phnum=0;
+    linux_phdr=0;linux_phnum=0;
     image_base=e->type==3?0x40000000:0x400000;
-    wide=interpreter[0]=linux_at_base=0;
+    wide=high_pie=interpreter[0]=linux_at_base=0;
     {
         if(!e->count || e->count>MAX_SEGMENTS || e->phsize!=56 ||
            e->phoff>size || e->count*56u>size-e->phoff)return 0;
         Segment *ph=objects[0].seg;
         if(fs_read_at(vol,inode,e->phoff,(u8*)ph,e->count*56u)<0)return 0;
         for(unsigned j=0;j<e->count;j++){
+            if(ph[j].type==1 && (ph[j].va>=0x20000000ull || ph[j].mem>0x20000000ull-ph[j].va))high_pie=1;
             if(e->type==3 && ph[j].type==1 && (ph[j].va>=0x2000000 || ph[j].mem>0x2000000-ph[j].va))wide=1;
             if(ph[j].type==3 && !read_interpreter(vol,inode,size,ph+j))return 0;
         }
     }
+    if(high_pie){if(e->type!=3 || !interpreter[0])return 0;wide=0;}
     image_limit=e->type==3?(wide?0x60000000:0x42000000):0x1000000;
-    alias=linux_image_begin(image_base,wide);if(!alias)return 0;
+    alias=linux_image_begin(image_base,wide);if(!alias){logline("ELF image_begin failed");return 0;}
     for(unsigned i=0;i<sizeof objects;i++)((volatile u8*)objects)[i]=0;
     object_count=1;
     unsigned end=image_base;
-    if(!load_object(objects,vol,inode,size,e,&end))return 0;
+    if(!load_object(objects,vol,inode,size,e,&end)){logline("ELF main load failed");return 0;}
     if(wide)logline("ELF wide segments registered");
     linux_entry_va=e->entry+objects[0].bias;
     if(interpreter[0]){
@@ -231,7 +255,7 @@ static u32 load_elf(unsigned vol,unsigned inode,u32 size,const ElfHeader *e){
         u32 node;ElfHeader h;
         if(fs_lookup(0,interpreter,&node)<0){load_error=4;return 0;}
         if(!linux_phdr || fs_read_at(0,node,0,(u8*)&h,64)<0 ||
-           !load_object(objects+1,0,node,fs_size(0,node),&h,&end))return 0;
+           !load_object(objects+1,0,node,fs_size(0,node),&h,&end)){logline("ELF interp load failed");return 0;}
         linux_at_base=objects[1].bias;
         loaded_linux=((end+4095)&~4095u)-image_base;
         loaded_kb=loaded_linux/1024;loaded_pe32=0;load_error=0;
@@ -376,9 +400,15 @@ u32 load_module(const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
 }
 u32 load_volume(unsigned vol,const char *path,u32 dest,u32 base,u32 limit,u64 *pt){
     loaded_linux=0;loaded_x64=0;loaded_pe32=0;load_error=1;win_load.active=0;
+    for(unsigned k=0;k<sizeof loaded_sig;k++)((u8*)&loaded_sig)[k]=0;
     u32 inode;
     if(fs_lookup(vol,path,&inode)<0)return 0;
-    u32 size=fs_size(vol,inode);
+    // Strip and inspect the optional appended signature trailer. The embedded
+    // STX/PE/ELF headers still describe the original executable size, so all
+    // loader offsets below are relative to coreSize (the stripped image).
+    unsigned ids[2]={vol,inode};
+    sts_inspect(sig_kread,ids,fs_size(vol,inode),&loaded_sig);
+    u32 size=loaded_sig.coreSize;
     static u8 hdr[64];
     // Existing file with an invalid or unsupported image.
     load_error=2;

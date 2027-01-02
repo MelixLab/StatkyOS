@@ -3,8 +3,9 @@
 typedef struct { unsigned parent,pid,status,done; } Child;
 static Child children[COUNT];
 static int fork_frame(unsigned m,u64 old,u64 *dst,unsigned fixed){
-    if(!fixed && !available)return 0;
-    unsigned src=(u32)old&~4095u,pa=fixed?fixed:free_frame[--available];
+    (void)fixed;
+    u64 src=old&~4095ull,pa=frame_alloc();
+    if(!pa)return 0;
     map_page2m(&tasks[m],0x3000000,src,0x83);
     map_page2m(&tasks[m],0x3200000,pa,0x83);
     image_flush(0x3000000);image_flush(0x3200000);
@@ -12,19 +13,27 @@ static int fork_frame(unsigned m,u64 old,u64 *dst,unsigned fixed){
     asm volatile("rep movsq":"+S"(a),"+D"(b),"+c"(n)::"memory");
     *dst=pa|(old&(vm_nx|4095ull));return 1;
 }
-static int fork_high(unsigned m,unsigned t,u64 *from,u64 *to,unsigned shift){
-    if(!*from)return 1;
-    u64 *src=high_table(from,0),*dst=high_table(to,1);
-    if(!dst)return 0;
-    for(unsigned j=0;j<512;j++)if(src[j]){
+static u64 fork_high_table(unsigned m,unsigned t,u64 src,int shift){
+    u64 dst=frame_alloc();if(!dst)return 0;
+    u64 *d=kmap_phys64(dst);
+    for(unsigned k=0;k<512;k++)d[k]=0;
+    unmap_scratch();
+    for(unsigned j=0;j<512;j++){
+        u64 old=pt_read(src,j);if(!old)continue;
+        u64 nv;
         if(shift>12){
-            if(!fork_high(m,t,src+j,dst+j,shift-9))return 0;
+            nv=fork_high_table(m,t,old&~4095ull,shift-9);
+            if(!nv)return 0;
+            nv|=7;
         }else{
-            if(!fork_frame(m,src[j],dst+j,0))return 0;
+            u64 pa;
+            if(!fork_frame(m,old,&pa,0))return 0;
+            nv=pa|(old&(vm_nx|4095ull));
             high_pages[t]++;
         }
+        pt_write(dst,j,nv);
     }
-    return 1;
+    return dst|7;
 }
 static void child_finish(unsigned m,unsigned status){
     unsigned pid=stats.proc[m].instance;
@@ -117,7 +126,12 @@ static s64 linux_fork(Frame *f,u64 flags){
         !fork_frame(m,image_pt[m][j],image_pt[t]+j,j<SLAB_PAGES?slab_base(t)+4096*j:0))goto oom;
     for(unsigned j=0;j<VM_PAGES;j++)if(vm_pt[m][j] &&
         !fork_frame(m,vm_pt[m][j],vm_pt[t]+j,0))goto oom;
-    if(!fork_high(m,t,&src->pml4[64],&p->pml4[64],30))goto oom;
+    for(unsigned r=(unsigned)(HIGH_LO>>39);r<(unsigned)(HIGH_HI>>39);r++)
+        if(src->pml4[r]&1){
+            u64 e=fork_high_table(m,t,src->pml4[r]&~4095ull,30);
+            if(!e)goto oom;
+            p->pml4[r]=e;
+        }
     unmap_scratch();
     map_scratch(pkgwin_phys(t));
     copy((void*)0x3000000,(void*)PKGSURF,0x200000);

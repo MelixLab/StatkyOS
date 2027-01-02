@@ -1,5 +1,8 @@
 #include "drivers.h"
 #include "../drivers/io.h"
+static void loghex(const char*,u64,u64,u64);
+#include "boot_splash.h"
+#include "../common/stksig.h"
 enum { VIDEO=1, INPUT=2, CLIENT=4, MANAGE=8, FILES=16, SUPERVISE=32, MODE=64, POWER=128, COUNT=PKG_SLOTS };
 // Task 10 is the Terminal; its UI buffer lives at TERMPHYS (0x3400000).
 #define TERMPHYS 0x3400000u
@@ -21,10 +24,53 @@ typedef struct {
 } __attribute__((aligned(4096))) Task;
 // Privilege level a slot starts with (selinux-style labels). Only the SYSTEM
 // level may run the network stack, power ops and stop/start other services.
+// Only the kernel-pinned compositor and network service are true system
+// processes. Every other program starts as an ordinary user; administrator
+// privilege is granted per launch only after an explicit UAC-style consent.
 static unsigned default_priv(unsigned i){
-    if(i<=4 || i==8 || i==SVC_SLOT)return PRIV_SYSTEM;
-    if(i==5 || i==6 || i==7 || i==10 || i==11)return PRIV_ADMIN;
+    if(i==0 || i==SVC_SLOT)return PRIV_SYSTEM;
     return PRIV_USER;
+}
+static int core_service_slot(unsigned i){return i==0 || i==SVC_SLOT;}
+// Per-slot code-signature metadata and pending consent requests.
+static unsigned slotReqPriv[COUNT],slotSigStatus[COUNT],slotAlg[COUNT];
+static unsigned slotSignedTime[COUNT],slotTsTime[COUNT],slotTsOk[COUNT];
+static unsigned slotHasManifest[COUNT],slotUacKeep[COUNT];
+static char slotSigner[COUNT][64],slotIssuer[COUNT][64];
+static u64 uacQueue;
+static unsigned systemBooted;
+static AppList apps;
+static int slot_admin_required(unsigned i){
+    return i<COUNT && i!=9 && !core_service_slot(i) && slotReqPriv[i]==PRIV_ADMIN;
+}
+static int sig_kread_kernel(void *ctx,unsigned off,void *buf,unsigned n){
+    unsigned *id=(unsigned*)ctx;
+    return fs_read_at(id[0],id[1],off,(u8*)buf,n);
+}
+static void slot_clear_sig(unsigned i){
+    if(i>=COUNT)return;
+    slotReqPriv[i]=slotSigStatus[i]=slotAlg[i]=slotSignedTime[i]=slotTsTime[i]=slotTsOk[i]=0;
+    slotHasManifest[i]=slotUacKeep[i]=0;
+    slotSigner[i][0]=slotIssuer[i][0]=0;
+}
+static void slot_capture_sig(unsigned i){
+    extern StsResult loaded_sig;
+    slot_clear_sig(i);
+    slotSigStatus[i]=loaded_sig.status;
+    slotReqPriv[i]=loaded_sig.requiredPriv>1u?1u:loaded_sig.requiredPriv;
+    slotHasManifest[i]=loaded_sig.hasManifest;
+    if(loaded_sig.hasManifest && loaded_sig.manifestIcon<24u && i>=APP_FIRST)
+        apps.slot[i].window.icon=loaded_sig.manifestIcon;
+    if(loaded_sig.count){
+        slotAlg[i]=loaded_sig.sig[0].algorithm;
+        slotSignedTime[i]=loaded_sig.sig[0].signedTime;
+        slotTsTime[i]=loaded_sig.sig[0].timestampTime;
+        slotTsOk[i]=loaded_sig.sig[0].timestampOk;
+        for(unsigned k=0;k<64;k++){
+            slotSigner[i][k]=loaded_sig.sig[0].signer[k];
+            slotIssuer[i][k]=loaded_sig.sig[0].issuer[k];
+        }
+    }
 }
 static void svc_init(void);
 static int svc_critical(unsigned i);
@@ -93,6 +139,7 @@ static const u64 gdt_template[8]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,
 unsigned long long kgdt[8]={0,0x00af9a000000ffffULL,0x00cf92000000ffffULL,0x00cffa000000ffffULL,0x00cff2000000ffffULL,0,0,0x00affa000000ffffULL};
 static unsigned long long idt[256][2];
 extern u64 vectors[];
+void boot_early_irq(unsigned);
 
 extern void launch(Frame *) __attribute__((noreturn));
 
@@ -169,7 +216,12 @@ static unsigned memScan,scanTick,scanDone,censusTick;
 // Task slabs live above the low shared-buffer area 0x1c00000..0x4000000 so they
 // never overlap the x86-64 kernel image, the relocated drivers (0x3c0000..0x480000)
 // or the canvas/back/TM/PAD/ATLAS regions.
-static unsigned slab_base(unsigned i){return 0x4000000u+i*SIZE;}
+#define LINUX_OWNER_EXTRA 27u
+static unsigned high_base=0x10000000u;
+static unsigned slab_base(unsigned i){
+    if(i<LINUX_OWNER_EXTRA)return 0x4000000u+i*SIZE;
+    return high_base+(i-LINUX_OWNER_EXTRA)*SIZE;
+}
 // System font store: the kernel loads a packed font family from /System/Fonts
 // into a shared 4 MiB physical window and maps it read-only at FONTMAP for
 // every ring-3 task. Layout fixed by the pack header:
@@ -200,7 +252,12 @@ static int font_try(const char *name){
     return 1;
 }
 static void fonts_init(void){
-    // Preferred UI font file, then the default font for the current language.
+    // Installed HarmonyOS UI font first, then a user override, then the
+    // built-in language fallback. Any valid pack dropped into /System/Fonts
+    // named ui.fnt takes effect without rebuilding the kernel.
+    if(font_try("HarmonyOS.fnt")){
+        fontReady=1;logline("Fonts: loaded /System/Fonts/HarmonyOS.fnt");return;
+    }
     if(font_try("ui.fnt")){
         fontReady=1;logline("Fonts: loaded /System/Fonts/ui.fnt");return;
     }
@@ -209,15 +266,48 @@ static void fonts_init(void){
     }
     logline("Fonts: no usable font in /System/Fonts");
 }
-// Each dynamic/package slot gets a private 2 MiB window surface above the
-// 32 task slabs (128..192 MiB physical). 64-bit PE images can fill almost
-// the whole 4 MiB user slab, so the surface cannot share the upper half.
-// Slots 0..26 own 4 MiB slabs (64..172 MiB); 27..63 are Linux thread
-// slots only. Window surfaces for slots 11..26 follow at 172..204 MiB.
-static unsigned pkgwin_phys(unsigned i){return 0xAC00000u+(i-PACK_SLOT)*0x200000u;}
-static void map_scratch(unsigned phys){
+/* Single shared native system library. Loaded once into a free physical
+ * window above the task slabs; every task page table maps the same pages
+ * (RO code/rodata + RW data), like a Windows DLL at its preferred base. */
+#define SK_LIB_BASE  0x05000000u
+#define SK_LIB_PHYS  0x0D000000u
+#define SK_LIB_SIZE  0x00200000u
+/* Private writable SDK data pool: one 1 MiB copy per dynamic app slot
+ * (APP_FIRST..LINUX_OWNERS-1), followed by one 4 KiB page table each. */
+#define SK_PRIV_DATA 0x0D200000u
+#define SK_PRIV_PT   0x0E000000u
+static int sdkReady;
+// One shared page table describes the statky.slib window for every process
+// (identical VA->PA, RO code + RW data), so no per-task page table is needed.
+static u64 sdk_libpt[512] __attribute__((aligned(4096)));
+static int sdk_init(void){
+    u32 inode=0,sz=0;
+    if(fs_lookup(0,"/System/Lib/statky.slib",&inode)<0)return 0;
+    sz=fs_size(0,inode);
+    if(sz<0x200 || sz>SK_LIB_SIZE)return 0;
+    for(unsigned i=0;i<SK_LIB_SIZE;i+=4)*(volatile u32*)(SK_LIB_PHYS+i)=0;
+    if(fs_read_at(0,inode,0,(u8*)SK_LIB_PHYS,sz)<0)return 0;
+    const u32 *h=(const u32*)SK_LIB_PHYS;
+    if(h[0]!=0x494c4b53u || h[1]!=0x00003142u || h[2]!=1u ||
+       h[3]!=0x100u || h[4]!=0x100u || h[6]!=0x100000u ||
+       h[8]>SK_LIB_SIZE)return 0;
+    for(unsigned j=0;j<256;j++)sdk_libpt[j]=(u64)(SK_LIB_PHYS+j*4096)|5;
+    for(unsigned j=0;j<256;j++)sdk_libpt[256+j]=(u64)(SK_LIB_PHYS+0x100000+j*4096)|7;
+    sdkReady=1;
+    logline("SDK: loaded /System/Lib/statky.slib");
+    return 1;
+}
+// Slots 0..26 own low 4 MiB slabs (64..172 MiB), window surfaces for
+// slots 11..26 follow at 172..204 MiB.  Slots 27..31 live in the reserved
+// high block described by linux_vm_init(): slabs, then surfaces, private SDK
+// data and page tables; 32..63 remain Linux thread slots.
+static unsigned pkgwin_phys(unsigned i){
+    if(i<LINUX_OWNER_EXTRA)return 0xAC00000u+(i-PACK_SLOT)*0x200000u;
+    return high_base+0x01400000u+(i-LINUX_OWNER_EXTRA)*0x200000u;
+}
+static void map_scratch(u64 phys){
     u64 *pd=tasks[current].pd[0];
-    u64 p=(u64)(phys&~0x1fffffu);
+    u64 p=phys&~0x1fffffull;
     pd[24]=p|0x83;pd[25]=(p+0x200000)|0x83;
     asm volatile("invlpg (%0)"::"r"(0x3000000u):"memory");
     asm volatile("invlpg (%0)"::"r"(0x3200000u):"memory");
@@ -225,10 +315,11 @@ static void map_scratch(unsigned phys){
 static void map_page2m(Task *p,u64 va,u64 pa,u64 flags){
     p->pd[(va>>30)&3][(va>>21)&511]=((u64)pa&~0x1fffffULL)|flags;
 }
-static void * SYSV kmap_phys(u32 phys){
+static void * SYSV kmap_phys64(u64 phys){
     map_scratch(phys);
-    return (void*)(0x3000000u+(phys&0x1fffffu));
+    return (void*)(0x3000000ull+(phys&0x1fffffull));
 }
+static void * SYSV kmap_phys(u32 phys){ return kmap_phys64(phys); }
 static void unmap_scratch(void){
     u64 *pd=tasks[current].pd[0];
     pd[24]=0;pd[25]=0;
@@ -492,6 +583,15 @@ static void apic_send(unsigned id,u32 lo){
     for(int i=0;i<100000 && (apic_read(0x300)&0x1000);i++);
 }
 static void cpu_delay(unsigned n){for(volatile unsigned i=0;i<n;i++)asm volatile("pause");}
+static void smp_refresh(void){
+    unsigned n=0;
+    for(unsigned i=0;i<SMP_MAX;i++){
+        CpuLocal *c=CPU_PTR(i);
+        if(c->online){n++;c->kind=0;stats.cpuKind[i]=0;}
+        else stats.coreLoad[i]=0;
+    }
+    if(n){cpuCount=n;stats.cpuCount=n;}
+}
 static void smp_init(void){
     for(unsigned a=0x7000;a<0x8000;a+=4)*(volatile u32*)a=0;
     copy((void*)0x7000,ap_tramp_start,(unsigned)(ap_tramp_end-ap_tramp_start));
@@ -518,16 +618,20 @@ static void smp_init(void){
         apic_send(id,0x00004607u);
         int ok=0;
         for(unsigned t=0;t<2000000;t++){if(CPU_PTR(id)->online){ok=1;break;}asm volatile("pause");}
-        if(ok){CPU_PTR(id)->kind=id<2?0:1;cpuCount++;}
+        if(ok){CPU_PTR(id)->online=1;CPU_PTR(id)->kind=0;cpuCount++;}
     }
-    stats.cpuCount=cpuCount;
     for(unsigned i=0;i<SMP_MAX;i++){
-        stats.cpuKind[i]=cpuCount<=2?(i?1:0):(i<2?0:1);
+        CpuLocal *c=CPU_PTR(i);
+        c->kind=0;
+        stats.cpuKind[i]=0;
         stats.coreLoad[i]=0;
     }
-    logline(cpuCount>=4?"SMP: 4 cores online (2P+2E)":cpuCount==1?"SMP: single core":"SMP: APs online");
+    smp_refresh();
+    loghex("SMP online/requested",cpuCount,SMP_MAX,0);
+    logline(cpuCount<=1?"SMP: single core":"SMP: symmetric cores online");
 }
 static void sample(void){
+    smp_refresh();
     unsigned now=clock_now(),dt=now-period;
     if(!dt)return;
     unsigned load_sum=0,load_n=0;
@@ -584,7 +688,6 @@ static int post_box(unsigned owner,unsigned kind,const char *title,const char *t
     return 0;
 }
 static const char *const systemImages[PKG_SLOT0]={"/System/Apps/Prism.stx","/System/Apps/Pulse.stx","/System/Apps/Memo.stx","/System/Apps/Atlas.stx","/System/Apps/Beacon.stx","/System/Apps/Settings.stx","/System/Apps/Tools.stx","/System/Apps/Viewer.stx","/System/Apps/Desktop.stx","/System/Apps/Unused.stx","/System/Apps/Terminal.stx","/System/Apps/Package.stx"};
-static AppList apps;
 static void client_size(unsigned i,unsigned *w,unsigned *h){
     if(i>=APP_FIRST){
         if(i>=COUNT){*w=0;*h=0;return;}
@@ -595,6 +698,7 @@ static void client_size(unsigned i,unsigned *w,unsigned *h){
     client_defaults(i,w,h);
 }
 static struct {unsigned vol,debVol,debNode;char path[128],args[160];} images[COUNT];
+static struct {unsigned valid;SigViewReq req;SigQuery query;} sigViews[COUNT];
 extern unsigned loaded_linux;
 #include "linux.h"
 #include "win32.h"
@@ -603,6 +707,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     Task *p=tasks+i;
     if(i<COUNT){cursorMaps[i].count=0;cursorMaps[i].override=0;gotW[i]=0;gotH[i]=0;surfPacked[i]=0;}
     elapsed[i]=0;
+    if(i<COUNT){slot_clear_sig(i);uacQueue&=~(1ULL<<i);slotUacKeep[i]=0;}
     linux_release(i);
     mm_owner[i]=i;linux_fs[i]=0;wait_kind[i]=0;wait_deadline[i]=0;
     clear_tid[i]=0;robust_head[i]=0;linux_tid[i]=0;
@@ -628,9 +733,20 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     map_page2m(p,0x1000000,0x1000000,0x83);
     for(unsigned addr=0x1200000;addr<0x1c00000;addr+=0x200000)
         map_page2m(p,addr,addr,0x83);
+    // Large kernel tables (dynamic frame pool + 128 MiB VM windows) live in
+    // .bigmem at 8..16 MiB and must stay visible under every task CR3.
+    for(unsigned addr=0x800000;addr<0x1000000;addr+=0x200000)
+        map_page2m(p,addr,addr,0x83);
     map_page2m(p,0,0,0x83);
     map_page2m(p,0x200000,0x200000,0x83);
     map_page2m(p,0x600000,0x600000,0x83); // AP mailboxes/stacks (SMP)
+    for(unsigned a=SK_LIB_PHYS;a<SK_PRIV_DATA+0x1000000u;a+=0x200000u)
+        map_page2m(p,a,a,0x83); // supervisor window for SDK library + private data pool
+    // Supervisor identity window for the five high slots (slabs, surfaces,
+    // private SDK copies and their page tables).  ISO boot keeps its 64 MiB
+    // volume window at 0x10000000..0x14000000, so high_base shifts above it.
+    for(unsigned addr=high_base;addr<high_base+0x2400000u;addr+=0x200000)
+        map_page2m(p,addr,addr,0x83);
     map_page2m(p,0xfee00000u,0xfee00000u,0x9b); // local APIC MMIO (IPI/EOI)
     if(fontReady){
         map_page2m(p,FONTMAP,FONT_PHYS,0x85);
@@ -641,10 +757,36 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     p->pd[0][BASE>>21]=(u64)&p->pt[0]|7;
     p->pd[0][(BASE>>21)+1]=(u64)&p->pt[512]|7;
     for(unsigned j=0;j<1024;j++)p->pt[j]=j==992?0:((u64)phys+j*4096)|7;
+    if(sdkReady){
+        // SDK writable data is private per dynamic app process (like a DLL's
+        // private data). Keep the pool in the free physical gap below the
+        // framebuffer scratch area; every task identity-maps it supervisor-only
+        // so creates performed from a running task can fill the copy too.
+        if(i>=APP_FIRST && i<LINUX_OWNERS){
+            unsigned k=(unsigned)i-(unsigned)APP_FIRST;
+            unsigned dp=SK_PRIV_DATA+k*0x100000u;
+            unsigned tp=SK_PRIV_PT+k*0x1000u;
+            if(k>=12){
+                unsigned e=k-12;
+                dp=high_base+0x01E00000u+e*0x100000u;
+                tp=high_base+0x02300000u+e*0x1000u;
+            }
+            copy((void*)dp,(const void*)(SK_LIB_PHYS+0x100000u),0x100000u);
+            u64 *spt=(u64*)tp;
+            for(unsigned j=0;j<256;j++){
+                spt[j]=(u64)(SK_LIB_PHYS+j*4096u)|5;
+                spt[256+j]=(u64)(dp+j*4096u)|7;
+            }
+            p->pd[0][SK_LIB_BASE>>21]=(u64)tp|7;
+        }else{
+            p->pd[0][SK_LIB_BASE>>21]=(u64)&sdk_libpt[0]|7;
+        }
+    }
     if(gpu_mmio)map_page2m(p,gpu_mmio,gpu_mmio,0x9b);
     if(net.mmio)map_page2m(p,net.mmio,net.mmio,0x9b);
     map_page2m(p,video.base,video.base,video.wc?0x83:0x9b); // MTRR WC 写合并，失败则回退未缓存
     map_page2m(p,video.base+0x200000,video.base+0x200000,video.wc?0x83:0x9b);
+    if(video.fifoPhys){u32 fp=video.fifoPhys&~0x1fffffu;map_page2m(p,fp,fp,0x9b);}
     if(*(volatile u32*)0x500==0x314f5349u){
         // ISO boot: the El Torito loader leaves the disk 0 image (vol.img) at
         // payload_base. Map 64 MiB at 0x10000000 in every address space; fs.c
@@ -761,6 +903,7 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
             logline(load_error==4?"Missing Linux interpreter":load_error==1?"Module path not found":load_error==3?"Invalid ELF":"Invalid module or read failure");
             return;
         }
+        if(!image)slot_capture_sig(i);
         if(i<4 || i>=5)head[i]=tail[i]=0;
         if(i==10){termCmdBusy=0;termApiActive=0;termReplyLen=termReplyDone=0;}
         heartbeat[i]=ticks;pending[i]=0;wakeAt[i]=0;
@@ -776,10 +919,19 @@ static void create(unsigned i,unsigned caps,const u8 *image,unsigned bytes){
     f->cs=loaded_x64?0x3b:27;f->ss=35;f->usp=loaded_x64?BASE+SIZE-8:BASE+SIZE-4;f->flags=0x202;
     if(!image && loaded_linux)linux_start(i,p,f,dst);
     if(!image && win_load.active && f->ip)win32_enter(i,(u8*)(u64)dst,f);
-    if(paging)unmap_scratch();
+            if(paging)unmap_scratch();
+            // Statky CA-trusted native programs may use the filesystem;
+            // unsigned/unknown dynamic programs stay on the temp scratch.
+            if(!image && i>=APP_FIRST && slotSigStatus[i]==STS_TRUSTED)caps|=FILES;
             p->saved=f;p->caps=caps;p->alive=1;p->sleeping=0;task_owner[i]=0xffu;
             task_pref[i]=(i==4 || i==9 || i==SVC_SLOT)?1u:0u;task_slice[i]=0;
             p->priv=default_priv(i);
+            if(!image && !core_service_slot(i) && slotReqPriv[i]==PRIV_ADMIN && systemBooted){
+                // User-initiated launch of an administrator program: wait in
+                // the scheduler until the compositor obtains explicit consent.
+                p->sleeping=1;slotUacKeep[i]=0;uacQueue|=(1ULL<<i);
+                tasks[0].sleeping=0;
+            }
             if(i==SVC_SLOT)stats.netSvcAlive=1;
         if(i<COUNT){stats.styleFlags[i]=0;stats.styleColor[i]=0;}
         if(i>=1 && i<8 && !wm.init)wm.visible[i]=0;
@@ -827,25 +979,11 @@ static int pick_scan(unsigned start,unsigned want){
     }
     return -1;
 }
-static int big_core_idle(unsigned me){
-    for(unsigned i=0;i<SMP_MAX;i++){
-        CpuLocal *c=CPU_PTR(i);
-        if(!c->online || c->kind!=0 || c->apic_id==me)continue;
-        unsigned id=c->apic_id,busy=0;
-        for(unsigned t=0;t<COUNT;t++)if(task_owner[t]==id){busy=1;break;}
-        if(!busy)return 1;
-    }
-    return 0;
-}
-// big.LITTLE placement: P-cores prefer foreground/UI work, E-cores prefer
-// background services. Idle big cores may help with background work; E-cores
-// only steal P-preferred work when every online P-core is already occupied.
+// All online cores are symmetric: any runnable task can run on any idle core.
+// The old big.LITTLE placement pinned UI work to cores 0/1 and left the rest
+// idle even when they had nothing else to do.
 static int pick_task(unsigned me,unsigned start){
-    CpuLocal *c=cpu_self();
-    unsigned kind=c->kind&1u;
-    int pick=pick_scan(start,kind?1u:0u);
-    if(pick>=0)return pick;
-    if(kind && big_core_idle(me))return -1;
+    (void)me;
     return pick_scan(start,2u);
 }
 static Frame *schedule(void);
@@ -868,14 +1006,18 @@ static Frame *schedule(void){
     charge();
     if(me==0 && !tasks[0].alive)compositor_prompt();
     int pick=pick_task(me,old);
-    if(pick>=0){
+    if(old<COUNT && tasks[old].alive && !tasks[old].sleeping &&
+       (old>=5 || !stats.proc[old].paused)){
+        if(pick<0){
+            // Nothing else wants this core: keep running the current task
+            // without reloading CR3 or restoring its FPU state every tick.
+            c->run_start=clock_now();
+            return tasks[old].saved;
+        }
         c->retired=(unsigned)pick==old?0xffu:old;
         task_owner[pick]=me;
         return activate((unsigned)pick);
     }
-    if(old<COUNT && tasks[old].alive && !tasks[old].sleeping &&
-       (old>=5 || !stats.proc[old].paused))
-        return activate(old);
     // Keep the old task owned until the stack pointer leaves its kernel stack.
     // A per-CPU idle stack lets another core safely pick up the retired task.
     c->retired=old;
@@ -883,6 +1025,8 @@ static Frame *schedule(void){
 }
 void sched_idle_main(unsigned me){
     CpuLocal *c=CPU_PTR(me);
+    static u8 idled[8];
+    if(me<8 && !idled[me]){u64 sp;asm volatile("mov %%rsp,%0":"=r"(sp));idled[me]=1;loghex("IDLECPU",me,(u64)c,sp);}
     unsigned last=c->retired;
     c->retired=0xffu;
     if(last<COUNT && task_owner[last]==me)
@@ -939,6 +1083,14 @@ static void ap_sched_loop(unsigned id){
 static int valid(unsigned a,unsigned n,int write){
     // Dynamic/package slots draw into a private 2 MiB window mapped at PKGSURF.
     if(a>=PKGSURF && n<=0x200000 && a<=PKGSURF+0x200000-n)return current>=PACK_SLOT;
+    // statky.slib is mapped into every process: RO code/rodata in the first
+    // 1 MiB, RW data/BSS in the second. SDK wrappers keep syscall mailboxes
+    // (FsReq, SpawnReq, ...) and helper buffers in the library data segment.
+    if(sdkReady && a>=SK_LIB_BASE && n<=SK_LIB_SIZE && a<=SK_LIB_BASE+SK_LIB_SIZE-n){
+        unsigned off=a-SK_LIB_BASE;
+        if(write && off<0x100000u)return 0;
+        return 1;
+    }
     if(a<BASE || n>SIZE || a>BASE+SIZE-n)return 0;
     for(unsigned j=(a-BASE)>>12;j<=(a-BASE+n-1)>>12;j++){
         unsigned mask=write?7:5;
@@ -985,6 +1137,11 @@ static void power_off(void){
     for(;;)asm volatile("cli;hlt");
 }
 static unsigned gpuPrevPixels,gpuStamp,pointerTick;
+// Compositor wakeup throttle: Prism only needs timer-driven frames while an
+// animation/input interaction is in flight, on pointer changes, or once per
+// second for the clock. Without this, waking it at 100 Hz on every PIT tick
+// burned nearly half a core just polling QUERY/APPINFO while idle.
+static unsigned uiAwakeUntil,lastPointer;
 static unsigned busy_percent(unsigned busy,unsigned span){
     if(!span || !busy)return 0;
     return busy>=span?100u:(unsigned)(((u64)busy*100+span/2)/span);
@@ -1024,6 +1181,7 @@ static int spawn_file(const SpawnReq *r,const char *args){
         if(tasks[i].alive || ((stats.ask|stats.failed|stats.late)&taskbit(i)))continue;
         images[i].vol=r->vol;
         images[i].debNode=0;
+        sigViews[i].valid=0;
         images[i].args[0]=0;
         if(args)for(unsigned j=0;j<159 && args[j];j++){images[i].args[j]=args[j];images[i].args[j+1]=0;}
         for(unsigned j=0;(images[i].path[j]=path[j]);j++){}
@@ -1057,30 +1215,85 @@ static void legacy_stats(u8 *dst){
     }
 }
 #include "store.h"
+
+static void sig_fill_query(unsigned vol,unsigned inode,SigQuery *q){
+    q->vol=vol;q->inode=inode;
+    q->result=-1;q->count=0;q->overall=SIGSTATUS_NONE;q->requiredPriv=0;
+    q->hasManifest=0;q->unsignedManifest=0;q->coreSize=0;
+    for(unsigned k=0;k<SIG_MAX;k++){
+        q->sig[k].algorithm=q->sig[k].status=q->sig[k].signedTime=0;
+        q->sig[k].timestampTime=q->sig[k].timestampOk=q->sig[k].flags=0;
+        q->sig[k].signer[0]=q->sig[k].issuer[0]=0;
+    }
+    if(vol>=IDE_SLOTS || !fs_ok((int)vol,(int)inode)){q->result=-7;return;}
+    if(!can_perm(vol,inode,FM_READ)){q->result=-5;return;}
+    {
+        unsigned ids[2]={vol,inode};
+        static StsResult sr;
+        for(unsigned k=0;k<sizeof sr;k++)((u8*)&sr)[k]=0;
+        sts_inspect(sig_kread_kernel,ids,fs_size(vol,inode),&sr);
+        q->result=0;
+        q->hasManifest=sr.hasManifest;q->requiredPriv=sr.requiredPriv;
+        q->coreSize=sr.coreSize;q->unsignedManifest=sr.unsignedManifest;
+        q->count=sr.count>SIG_MAX?SIG_MAX:sr.count;
+        q->overall = sr.status==STS_TRUSTED?SIGSTATUS_TRUSTED:
+                     sr.status==STS_UNKNOWN?SIGSTATUS_UNKNOWN:
+                     sr.status==STS_INVALID?SIGSTATUS_INVALID:SIGSTATUS_NONE;
+        for(unsigned k=0;k<q->count;k++){
+            q->sig[k].algorithm=sr.sig[k].algorithm;
+            q->sig[k].status = sr.sig[k].status==STS_TRUSTED?SIGSTATUS_TRUSTED:
+                               sr.sig[k].status==STS_UNKNOWN?SIGSTATUS_UNKNOWN:
+                               sr.sig[k].status==STS_INVALID?SIGSTATUS_INVALID:SIGSTATUS_NONE;
+            q->sig[k].signedTime=sr.sig[k].signedTime;
+            q->sig[k].flags=sr.sig[k].flags;
+            q->sig[k].timestampTime=sr.sig[k].timestampTime;
+            q->sig[k].timestampOk=sr.sig[k].timestampOk;
+            for(unsigned c=0;c<16;c++){q->sig[k].serial[c]=sr.sig[k].serial[c];q->sig[k].thumb[c]=sr.sig[k].thumb[c];}
+            for(unsigned c=0;c<64;c++){q->sig[k].signer[c]=sr.sig[k].signer[c];q->sig[k].issuer[c]=sr.sig[k].issuer[c];}
+        }
+    }
+}
+
 static int syscall(Task *p,unsigned op,u32 a,Frame *f){
     unsigned caps=p->caps;
     if(current>=APP_FIRST){
         switch(op){
         case TIME:case EVENT:case COMMIT:case QUERY_V1:case QUERY:case DRAW3D:case WAIT:case EXIT:
-        case CREATEWINDOW:case DIALOG:case CLOCK:case STYLE:case WIN32CALL:break;
+        case CREATEWINDOW:case DIALOG:case CLOCK:case STYLE:case WIN32CALL:case SIGVIEWGET:case SIGVIEW:break;
         case NETREQ:case NETPOLL:case NETREPLY:case NETSETTIME:case NETINFO:case NETTX:case PRIVQUERY:break;
         case APP_ART:break;
+        case POINTER:
+            if(!(caps&CLIENT))return -1;
+            break;
+        case SPAWN:
+            if(!(caps&CLIENT))return -1;
+            break;
         case STORE_ACTION:
             if(images[current].vol || !device_path(images[current].path,"/System/Apps/Store.stx") ||
                !valid(a,sizeof(FsReq),1))return -1;
             return store_action((FsReq*)a);
+        case CONSOLE_WRITE:{
+            if(!(caps&CLIENT) || !valid(a,1,0))return -1;
+            unsigned n=0;
+            while(n<1024 && valid(a+n,1,0)){
+                char ch=*(const char*)(u64)(a+n);
+                if(!ch)break;
+                console[in_pos++%sizeof console]=ch;
+                if(ch=='\n' || in_pos-ready_pos>=511)ready_pos=in_pos;
+                n++;
+            }
+            if(ready_pos!=out_pos && tasks[10].alive)tasks[10].sleeping=0;
+            return (int)n;
+        }
         case FSTABLE:case FSATTR:case CURSORMAP:case WINSIZE_GET:break;
         case GETOPEN:
             if(current!=BROWSER_SLOT)return -1;
             break;
-        case TEMP_CREATE:case FSREAD:case FSWRITE:case FSDELETE:{
-            // The WebDeck Browser host is an ordinary user app with a FILES
-            // grant, so its FSREAD uses the real filesystem instead of the
-            // temp-file scratch mailbox. Other dynamic apps keep temp only.
-            if(op==FSREAD && current==SVC_SLOT+1){
-                if(!(caps&FILES))return -1;
-                break;
-            }
+        case TEMP_CREATE:
+        case FSMKDIR:case FSREAD:case FSWRITE:case FSDELETE:{
+            // Trusted native programs (FILES capability) use the real
+            // volumes; unsigned dynamic programs stay on the temp mailbox.
+            if(op!=TEMP_CREATE && (caps&FILES))break;
             if(!valid(a,sizeof(FsReq),1)){
                 static unsigned badLog;
                 if(!badLog++)logline("temp io buffer rejected");
@@ -1104,6 +1317,10 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         if(!s->count || s->count>G3MAX || s->count%3 || !valid(s->dest,G3W*G3H*4,1))break;
         int result=gpu_draw(s,(u32*)s->dest);
         return result;
+    }
+    case GPU_COMP:{
+        if(current!=0 || !gpu_comp_ready() || !valid(a,sizeof(GpuComp),0))break;
+        return gpu_comp((const GpuComp*)a);
     }
     case CONSOLE_READ:
         if(current==10 && valid(a,sizeof(ConsoleChunk),1))return console_read((ConsoleChunk*)a);
@@ -1131,7 +1348,7 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         }
         break;
     case SPAWN:
-        if((current==3 || current==10) && valid(a,sizeof(SpawnReq),0))return spawn_file((SpawnReq*)a,0);
+        if((current==3 || current==10 || (current>=APP_FIRST && (caps&CLIENT))) && valid(a,sizeof(SpawnReq),0))return spawn_file((SpawnReq*)a,0);
         break;
     case APP_ART:{
         if(!valid(a,sizeof(ArtQuery),1))return -1;
@@ -1157,26 +1374,43 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
     case CREATEWINDOW:{
         if(current<APP_FIRST || stats.proc[current].updates || !valid(a,sizeof(WindowSpec),0))break;
         WindowSpec *w=(WindowSpec*)a;
-        if(w->w<180 || w->w>TW || !w->h || w->h>APP_MAX_H || w->icon>22 || w->title[39])break;
+        if(w->w<180 || w->w>WIN_MAX_W || !w->h || w->h>APP_MAX_H || w->icon>23 || w->title[39])break;
         WindowSpec spec={w->w,w->h,w->icon,{0}};
         if(!message_string(spec.title,w->title,sizeof spec.title))break;
         copy(&apps.slot[current].window,&spec,sizeof spec);return 0;
     }
     case TIME:return ticks;
     case POINTER:
-        if(caps&INPUT){if(!current)pointerTick=ticks;return input.pointer();}
+        if(caps&INPUT){
+            if(!current)pointerTick=ticks;
+            return input.pointer();
+        }
+        if(caps&CLIENT){
+            unsigned raw=input.pointer();
+            if(current<COUNT && current<PKG_SLOTS && wm.init){
+                int x=(int)(raw&4095)-(int)wm.x[current];
+                int y=(int)((raw>>12)&4095)-(int)wm.y[current]-46;
+                if(x<0)x=0;if(x>4095)x=4095;
+                if(y<0)y=0;if(y>4095)y=4095;
+                return (int)((raw&0xff000000u)|((unsigned)x&4095u)|(((unsigned)y&4095u)<<12));
+            }
+            return (int)raw;
+        }
         break;
     case KEY:if(caps&INPUT)return input.key();break;
     case PRESENT_CURSOR:case PRESENT:{
         if(!(caps&VIDEO) || !valid(a,sizeof(Rect),0))break;
         Rect *r=(Rect*)a;
         if(r->x>=video.width || r->y>=video.height || r->w>video.width-r->x || r->h>video.height-r->y)break;
+        if(op==PRESENT)boot_splash_stop();
         unsigned copyStart=clock_now();
         video.paint((void*)CANVAS,r);
         gpu_copy_time+=clock_now()-copyStart;
         stats.blits+=r->w*r->h/1024;
         if(op==PRESENT && !stats.frames++)logline("Desktop frame");
-        stats.proc[0].updates++;return 0;
+        stats.proc[0].updates++;
+        if(current==0)uiAwakeUntil=ticks+80;
+        return 0;
     }
     case POST_EVENT:
     case POST:{
@@ -1278,6 +1512,7 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         stats.gpuVramUsedKB=video.vramUsedKB;stats.gpuSharedTotalKB=video.sharedTotalKB;
         stats.gpuSharedUsedKB=video.sharedUsedKB;stats.gpuCmds=video.commands;
         stats.gpu3dCap=video.caps3d;
+    if(gpu_comp_ready())stats.gpu3dCap|=8u;
         {
             static unsigned g3dLogged;
             if(!g3dLogged && (video.caps3d&4u)){g3dLogged=1;logline("GPU 3D active");}
@@ -1348,6 +1583,10 @@ static int syscall(Task *p,unsigned op,u32 a,Frame *f){
         }
         stats.netSvcAlive=tasks[SVC_SLOT].alive;
         for(unsigned k=0;k<COUNT;k++)stats.priv[k]=tasks[k].priv;
+        for(unsigned k=0;k<COUNT;k++){
+            stats.privReq[k]=slotReqPriv[k];
+            stats.sigStatus[k]=slotSigStatus[k];
+        }
         for(unsigned k=0;k<COUNT;k++){
             const char *nm=apps.slot[k].name;
             unsigned c=0;for(;c+1<28 && nm[c];c++)stats.procTitle[k][c]=nm[c];
@@ -1684,6 +1923,7 @@ if(current==9)break;
             if(linux_state[i].brk)child_finish(i,9);
             linux_release(i);
             tasks[i].alive=q->alive=q->paused=pending[i]=0;
+            tasks[i].sleeping=0;uacQueue&=~(1ULL<<i);slotUacKeep[i]=0;
             stats.late&=~taskbit(i);stats.failed&=~taskbit(i);stats.ask&=~taskbit(i);
             if(!i){stats.failed|=1;heartbeat[0]=ticks;}
             if(request==i)request=0;
@@ -1755,7 +1995,9 @@ if(current==9)break;
     }
     case EXIT:
         if(current>=APP_FIRST)drop_temp(current);
+        if(current<COUNT)sigViews[current].valid=0;
         p->alive=stats.proc[current].alive=pending[current]=0;
+        p->sleeping=0;uacQueue&=~(1ULL<<current);slotUacKeep[current]=0;
         stats.late&=~taskbit(current);stats.ask&=~taskbit(current);
         tasks[0].sleeping=0;
         return 0;
@@ -1984,12 +2226,12 @@ if(current==9)break;
         if(r->op==NET_OP_SEND && net.send){
             if(r->len>=14 && r->len<=1600 && r->buf && valid(r->buf,r->len,0)){
                 r->result=net.send((const u8*)r->buf,r->len)?1:0;
-                if(r->result)net.tx++;
+                if(r->result)net.tx+=r->len;
             }
         }else if(r->op==NET_OP_RECV && net.recv){
             if(r->cap>=14 && r->cap<=1600 && r->buf && valid(r->buf,r->cap,1)){
-                int n=net.recv((u8*)r->buf,r->cap);
-                if(n>0){r->len=(unsigned)n;r->result=1;}
+                int n=ln_netrecv((u8*)r->buf,r->cap);
+                if(n>0){net.rx+=(unsigned)n;r->len=(unsigned)n;r->result=1;}
                 else r->len=0;
             }
         }else if(r->op==NET_OP_TIME && net.ntp && net.link){
@@ -2013,14 +2255,134 @@ if(current==9)break;
     case PRIVQUERY:{
         return tasks[current].priv;
     }
+    case PRIVREQUEST:
+        // Elevation is negotiated at launch from the signed manifest; a
+        // process can never silently promote itself, and SYSTEM is reserved
+        // for the kernel-pinned compositor and network service.
+        return -1;
+    case SIGQUERY:{
+        if(!(caps&FILES) || !valid(a,sizeof(SigQuery),1))break;
+        SigQuery *q=(SigQuery*)a;
+        sig_fill_query(q->vol,q->inode,q);
+        return 0;
+    }
+    case SIGVIEW:{
+        if(!valid(a,sizeof(SigViewReq),0))break;
+        int fromview=0;
+        if(current==3)fromview=0;
+        else if(current>=APP_FIRST && current<COUNT && sigViews[current].valid)fromview=1;
+        else break;
+        SigViewReq r=*(const SigViewReq*)a;
+        if(r.kind>SIGVIEW_CERT)r.kind=SIGVIEW_DETAIL;
+        if(r.sigIndex>=SIG_MAX)r.sigIndex=0;
+        SigViewReq copy=r;static SigQuery q;
+        if(fromview){
+            if(r.vol!=sigViews[current].req.vol || r.inode!=sigViews[current].req.inode)return -1;
+            q=sigViews[current].query;
+            copy.sigIndex=sigViews[current].req.sigIndex;
+        }else{
+            sig_fill_query(r.vol,r.inode,&q);
+            if(q.result<0 || q.count==0)return -1;
+            if(r.sigIndex>=q.count)r.sigIndex=0;
+            copy.sigIndex=r.sigIndex;
+        }
+        SpawnReq app={0,0};
+        if(fs_lookup(0,"/System/Apps/SigView.stx",&app.inode)<0)return -1;
+        int inst=spawn_file(&app,0);
+        if(inst<=0)return -1;
+        for(unsigned i=APP_FIRST;i<LINUX_OWNERS;i++){
+            if(stats.proc[i].instance==(unsigned)inst){
+                sigViews[i].valid=1;sigViews[i].req=copy;sigViews[i].query=q;
+                return 0;
+            }
+        }
+        return -1;
+    }
+    case SIGVIEWGET:{
+        if(current<APP_FIRST || current>=COUNT || !sigViews[current].valid)break;
+        if(!valid(a,sizeof(SigViewInfo),1))break;
+        SigViewInfo *info=(SigViewInfo*)a;
+        info->req=sigViews[current].req;info->query=sigViews[current].query;
+        return 0;
+    }
+    case UACASK:{
+        // The compositor asks whether opening this (already loaded) system app
+        // requires explicit user consent. It never runs a consent UI for core
+        // services or ordinary user programs.
+        if(current || !(caps&VIDEO))break;
+        if(a>=COUNT || !slot_admin_required(a) || !tasks[a].alive)return 0;
+        // Consent is per launch: once this instance has been granted admin
+        // rights, focusing, resizing or clicking inside its window must not
+        // keep re-prompting. A restarted instance starts at USER again and is
+        // gated by the launch path.
+        if(tasks[a].priv==PRIV_ADMIN)return 0;
+        tasks[a].priv=PRIV_USER; // revoke any previous launch's approval
+        slotUacKeep[a]=1;
+        uacQueue|=(1ULL<<a);
+        tasks[0].sleeping=0;
+        return 1;
+    }
+    case UACQUERY:{
+        if(current || !valid(a,sizeof(UacRequest),1))break;
+        UacRequest *q=(UacRequest*)a;
+        q->active=0;
+        for(unsigned i=0;i<COUNT;i++)if(uacQueue&(1ULL<<i)){
+            q->active=1;q->slot=i;
+            q->requiredPriv=slotReqPriv[i];
+            q->signStatus = slotSigStatus[i]==STS_TRUSTED?SIGSTATUS_TRUSTED:
+                            slotSigStatus[i]==STS_UNKNOWN?SIGSTATUS_UNKNOWN:
+                            slotSigStatus[i]==STS_INVALID?SIGSTATUS_INVALID:SIGSTATUS_NONE;
+            q->algorithm=slotAlg[i];
+            q->signedTime=slotSignedTime[i];
+            q->timestampTime=slotTsTime[i];
+            q->timestampOk=slotTsOk[i];
+            q->hasManifest=slotHasManifest[i];
+            q->keepAlive=slotUacKeep[i];
+            const char *nm=apps.slot[i].name;
+            unsigned c=0;for(;c<27 && nm[c];c++)q->name[c]=nm[c];q->name[c]=0;
+            for(c=0;c<64;c++){q->signer[c]=slotSigner[i][c];q->issuer[c]=slotIssuer[i][c];}
+            return 1;
+        }
+        return 0;
+    }
+    case UACRESP:{
+        if(current || !valid(a,sizeof(UacDecision),0))break;
+        UacDecision *d=(UacDecision*)a;
+        unsigned i=d->slot;
+        if(i>=COUNT || !(uacQueue&(1ULL<<i)))break;
+        uacQueue&=~(1ULL<<i);
+        if(d->allow){
+            if(slot_admin_required(i))tasks[i].priv=PRIV_ADMIN;
+            tasks[i].sleeping=0;
+            logcat("UAC allowed: ",apps.slot[i].name);
+        }else{
+            if(slotUacKeep[i]){
+                // Existing preloaded app stays alive at USER level; the
+                // compositor simply does not open its window.
+                tasks[i].priv=PRIV_USER;
+            }else{
+                if(linux_state[i].brk)child_finish(i,9);
+                linux_release(i);
+                if(i>=APP_FIRST)drop_temp(i);
+                tasks[i].alive=stats.proc[i].alive=stats.proc[i].paused=pending[i]=0;
+                tasks[i].sleeping=0;
+                stats.late&=~taskbit(i);stats.failed&=~taskbit(i);stats.ask&=~taskbit(i);
+                if(request==i)request=0;
+            }
+            logcat("UAC denied: ",apps.slot[i].name);
+        }
+        slotUacKeep[i]=0;
+        tasks[0].sleeping=0;
+        return 0;
+    }
     case PRIVSET:{
-        // Only SYSTEM-level callers may hand out privileges, and an
-        // administrator can never raise anyone (itself included) to SYSTEM.
+        // Only kernel-pinned SYSTEM processes may lower privileges, and no
+        // caller can hand out SYSTEM: that tier is reserved for core services.
         if(tasks[current].priv!=PRIV_SYSTEM)break;
         unsigned i=a&0xffff,level=(a>>16)&0xff;
-        if(i>=COUNT || i==9 || level>PRIV_SYSTEM)break;
-        if(i==0 || i==4 || i==8 || i==SVC_SLOT)break; // core services are pinned
-        if(level>=tasks[i].priv)break;                // no self-promotion
+        if(i>=COUNT || i==9 || level>PRIV_ADMIN)break;
+        if(core_service_slot(i) || i==4 || i==8)break; // core services are pinned
+        if(level>=tasks[i].priv)break;                // lower-only; no self-promotion
         tasks[i].priv=level;
         return 0;
     }
@@ -2249,7 +2611,12 @@ static Frame *dispatch_impl(Frame *f){
         asm volatile("xor %%eax,%%eax; mov %%rax,%%dr7; mov %%rax,%%dr6":::"rax","memory");
         return f;
     }
-    if(v==2 || v==18)fatal(v==2?"NON-MASKABLE INTERRUPT":"MACHINE CHECK",v,(unsigned)f->error,(unsigned)f->ip,0,current);
+    if(v==2 || v==18){
+        loghex("NMI vec/cs/ip",f->vector,f->cs,f->ip);
+        loghex("NMI err/fl/sp",f->error,f->flags,(u64)f);
+        u64 *nq=(u64*)f;for(unsigned k=0;k<24;k+=3)loghex("NMI q",nq[k],nq[k+1],nq[k+2]);
+        fatal(v==2?"NON-MASKABLE INTERRUPT":"MACHINE CHECK",v,(unsigned)f->error,(unsigned)f->ip,0,current);
+    }
     if(v==65){
         // Reschedule IPI from the BSP tick: acknowledge the local APIC and
         // preempt the current user task into the SMP scheduler.
@@ -2259,29 +2626,63 @@ static Frame *dispatch_impl(Frame *f){
         return schedule();
     }
     if(v>=32 && v<48){
+        if(!systemBooted){boot_early_irq(v-32);return f;}
         irq(v-32);
+        if(v==33 || v==44){
+            uiAwakeUntil=ticks+80;
+            tasks[0].sleeping=0;
+        }
         if(v==32){
             if(f->cs&3)charge();
             if(ticks%100==0){sample();gpu_sample();}
-            tasks[0].sleeping=0;
+            unsigned ptr=input.pointer();
+            if(ptr!=lastPointer){
+                lastPointer=ptr;uiAwakeUntil=ticks+80;tasks[0].sleeping=0;
+            }
+            if((int)(uiAwakeUntil-ticks)>=0 || ticks%100==0)tasks[0].sleeping=0;
             for(unsigned i=1;i<COUNT;i++)if(wakeAt[i] && (int)(ticks-wakeAt[i])>=0){
                 wakeAt[i]=0;
                 if(tasks[i].alive)tasks[i].sleeping=0;
             }
             linux_expire_waits();
             linux_poll_expire();
-            if(ticks%50==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
+            if(ticks%100==0){tasks[1].sleeping=0;tasks[8].sleeping=0;}
             #ifdef LINUX_TRACE
             if(ticks%500==0 && wide_owner){loghex("TRNOW",ticks,current,tr_pos);for(unsigned k=0;k<24;k++){unsigned j=(tr_pos+96-24+k)%96;loghex("TR",tr_buf[j][0],tr_buf[j][1],tr_buf[j][2]);}}
             #endif
             if(ticks%25==0)tick_housekeeping();
+            if(!(ticks%1000)){
+                for(unsigned u=APP_FIRST;u<COUNT;u++){
+                    if(tasks[u].alive && tasks[u].saved && linux_state[u].brk){
+                        loghex("LIN run ip/rsp/pid",tasks[u].saved->ip,tasks[u].saved->usp,stats.proc[u].instance);
+                        for(unsigned k=0;k<12;k++){
+                            unsigned j=(tr_pos+96-12+k)%96;
+                            loghex("LIN last nr/a/ret",tr_buf[j][0],tr_buf[j][1],tr_buf[j][2]);
+                        }
+                        break;
+                    }
+                }
+            }
             if(cpuCount>1){
                 apic_write(0x310,0);apic_write(0x300,0x000c4041u);
             }
         }
-        if(!(f->cs&3) || v!=32)return f;
+        if(!(f->cs&3))return f;
+        // Ring-3 time slice expired: store the interrupted frame and pick a
+        // runnable task.  Without this the BSP never preempted user code.
+        if(v==32){
+            tasks[current].saved=f;
+            return schedule();
+        }
+        return f;
     } else if(!(f->cs&3)){
         u64 cr2;asm volatile("mov %%cr2,%0":"=r"(cr2));
+        loghex("KEXC vec/cs/ip",f->vector,f->cs,f->ip);
+        loghex("KEXC err/cr2/cpu",f->error,cr2,cpu_id());
+        loghex("KEXC fl/sp/fp",f->flags,(u64)f+160,(u64)f);
+        loghex("KEXC usp/ss/cur",f->usp,f->ss,current);
+        u64 *q=(u64*)f;
+        for(unsigned k=0;k<24;k+=3)loghex("KEXC q",q[k],q[k+1],q[k+2]);
         fatal("KERNEL EXCEPTION",v,(unsigned)f->error,(unsigned)f->ip,(unsigned)cr2,current);
     }
     Task *p=tasks+current;
@@ -2307,7 +2708,7 @@ static Frame *dispatch_impl(Frame *f){
 #ifdef LINUX_TRACE
             if(((s64)f->rax<0 && __nr!=3) || __nr==56 || __nr==59 || __nr==61)loghex("ABI pid/nr/ret",stats.proc[MM(current)].instance,__nr,f->rax);
 #endif
-            if(current==wide_owner && wide_owner){
+            if((current==wide_owner && wide_owner) || linux_state[MM(current)].brk){
                 tr_buf[tr_pos][0]=__nr;tr_buf[tr_pos][1]=__a1;tr_buf[tr_pos][2]=f->rax;
                 tr_pos=(tr_pos+1)%96;
                             }
@@ -2342,10 +2743,11 @@ void kmain(void){
     for(unsigned i=0;i<sizeof tasks;i++)((volatile u8*)tasks)[i]=0;
     for(unsigned i=0;i<COUNT;i++){mm_owner[i]=i;task_owner[i]=0xffu;}
     serial_init();logline("Statky 64-bit protected mode");
-    tables();acct_init();devices_init();fonts_init();svc_init();linux_vm_init();
+    tables();acct_init();devices_init();boot_splash_start();asm volatile("sti":::"memory");fonts_init();sdk_init();svc_init();linux_vm_init();
     video.map=kmap_phys;
     gpu_init();hw_init(&stats);gpuStamp=clock_now();
     smp_init();
+    boot_splash_kernel_done();
     create(0,VIDEO|INPUT|MODE|POWER|FILES,0,0);
     create(1,CLIENT|MANAGE,0,0);create(2,CLIENT,0,0);
     // int 48(KEY), require -1, then attempt OUT. Unexpected success hits UD2.
@@ -2393,6 +2795,8 @@ void kmain(void){
     registry[5].app=BROWSER_SLOT;regChosen[5]=1; // .htm 由 StatkyOS WebDeck 打开
     regCount=6;
     period=clock_now();
+    systemBooted=1;
+    asm volatile("cli":::"memory");
     Frame *f=activate(0);
     paging=1;
     // Fetch the internet clock before any task runs. The driver only touches
@@ -2400,6 +2804,7 @@ void kmain(void){
     // The user-mode network service (NetSvc.stx, slot SVC_SLOT) performs the
     // NTP sync by calling NETTX; the kernel no longer fetches time on its own.
     if(net.present)logline(net.link?"Network service host ready":"Network link down");
+    smp_refresh();
     smp_go=1;
     launch(f);
 }

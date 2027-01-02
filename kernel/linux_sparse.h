@@ -1,8 +1,9 @@
 // Sparse anonymous VMAs. Each task owns its own PML4 branch. Only populated
 // subtrees consume page-table pages. Pool and scratch ranges are supervisor-only.
 #define HIGH_LO (64ull<<39)
-#define HIGH_HI (65ull<<39)
-enum { HIGH_TABLES=240, HIGH_AREAS=1536 };
+// Full 4-level x86-64 user canonical lower half (128 TiB): [32 TiB, 128 TiB).
+#define HIGH_HI (256ull<<39)
+enum { HIGH_AREAS=1536 };
 // The sparse branch fits in 48 bits. Pack bounds to leave 80 additional
 // page tables in the fixed supervisor mapping without reducing VMA count.
 typedef struct __attribute__((packed)) { u64 lo:48,hi:48; u32 prot; } HighArea;
@@ -10,20 +11,74 @@ _Static_assert(HIGH_HI<(1ull<<48) && sizeof(HighArea)==16,"sparse VMA bounds");
 _Static_assert(SHM_MAX_PAGES<=65536 && SHM_SLOTS<256,"sparse VMA tag");
 static HighArea high_areas[LINUX_OWNERS][HIGH_AREAS] VM_DATA, high_work[HIGH_AREAS] VM_DATA;
 static unsigned high_count[COUNT], high_pages[COUNT];
-static u64 high_tables[HIGH_TABLES][512] VM_DATA;
-static u8 high_taken[HIGH_TABLES];
 
-static u64 *high_table(u64 *slot,int create){
-    if(!*slot && create){
-        for(unsigned j=0;j<HIGH_TABLES;j++)if(!high_taken[j]){
-            high_taken[j]=1;
-            for(unsigned k=0;k<512;k++)high_tables[j][k]=0;
-            *slot=(u64)high_tables[j]|7;
-            break;
-        }
+// Page-table pages for the sparse branch live in the dynamic frame pool, so
+// resident mappings are limited by RAM rather than a fixed table array. They
+// are reached through the supervisor scratch window; every accessor maps only
+// while touching one page, keeping recursive walks re-entrant.
+static u64 high_table(u64 entry){
+    if(entry)return entry&~4095ull;
+    u64 pa=frame_alloc();if(!pa)return 0;
+    u64 *t=kmap_phys64(pa);
+    for(unsigned k=0;k<512;k++)t[k]=0;
+    unmap_scratch();
+    return pa;
+}
+static u64 pt_read(u64 table,unsigned idx){
+    u64 *t=kmap_phys64(table);u64 v=t[idx];unmap_scratch();return v;
+}
+static void pt_write(u64 table,unsigned idx,u64 val){
+    u64 *t=kmap_phys64(table);t[idx]=val;unmap_scratch();
+}
+static u64 high_pte_get(unsigned m,u64 va,int create){
+    u64 *root=&tasks[m].pml4[va>>39];
+    u64 table;
+    if(*root&1)table=*root&~4095ull;
+    else{
+        if(!create)return 0;
+        table=high_table(0);if(!table)return 0;
+        *root=table|7;
     }
-    if(create && !*slot)loghex("VM sparse tables exhausted",HIGH_TABLES,MM(current),available);
-    return (u64*)(*slot&~4095ull);
+    for(int shift=30;shift>=12;shift-=9){
+        unsigned idx=(va>>shift)&511;
+        if(shift==12)return pt_read(table,idx);
+        u64 e=pt_read(table,idx);
+        if(!(e&1)){
+            if(!create)return 0;
+            u64 child=high_table(0);if(!child)return 0;
+            pt_write(table,idx,child|7);e=child|7;
+        }
+        table=e&~4095ull;
+    }
+    return 0;
+}
+static int high_pte_set(unsigned m,u64 va,u64 val,int create){
+    u64 *root=&tasks[m].pml4[va>>39];
+    if(!(val&1)){ // clearing a leaf: traverse without allocating
+        u64 e=*root;if(!(e&1))return 0;
+        u64 table=e&~4095ull;
+        for(int shift=30;shift>=12;shift-=9){
+            unsigned idx=(va>>shift)&511;
+            if(shift==12){pt_write(table,idx,val);return 1;}
+            e=pt_read(table,idx);if(!(e&1))return 0;table=e&~4095ull;
+        }
+        return 0;
+    }
+    u64 table=high_table(*root);
+    if(!table)return 0;
+    if(!*root){if(!create)return 0;*root=table|7;}
+    for(int shift=30;shift>=12;shift-=9){
+        unsigned idx=(va>>shift)&511;
+        if(shift==12){pt_write(table,idx,val);return 1;}
+        u64 e=pt_read(table,idx);
+        if(!(e&1)){
+            if(!create)return 0;
+            u64 child=high_table(0);if(!child)return 0;
+            pt_write(table,idx,child|7);e=child|7;
+        }
+        table=e&~4095ull;
+    }
+    return 0;
 }
 static int high_append(unsigned *n,u64 lo,u64 hi,u64 prot){
     if(lo>=hi)return 1;
@@ -46,40 +101,65 @@ static u64 high_flags(unsigned prot){
 }
 static void shm_free_pages(unsigned slot){
     if(slot>=SHM_SLOTS)return;
-    loghex("SHM free slot/avail",slot,available,0);
+    loghex("SHM free slot/avail",slot,(u32)(available>0xffffffffu?0xffffffffu:available),0);
     for(unsigned p=0;p<SHM_MAX_PAGES;p++){
-        u32 pa=shm_pages[slot][p];
-        if(pa){free_frame[available++]=pa;shm_pages[slot][p]=0;}
+        u64 pa=shm_pages[slot][p];
+        if(pa){frame_free(pa);shm_pages[slot][p]=0;}
     }
 }
-// Unmap or reprotect resident pages only. Drop empty tables on the way out.
-static void high_walk(unsigned i,u64 *slot,unsigned shift,u64 base,u64 lo,u64 hi,int remove,unsigned prot){
-    u64 *t=high_table(slot,0);
-    if(!t)return;
-    unsigned alive=0;
+// Unmap or reprotect resident pages only. Drop empty page-table pages on the
+// way out. Returns nonzero while the table still contains any live entry.
+static int high_walk_table(unsigned i,u64 table,int shift,u64 base,u64 lo,u64 hi,int remove,unsigned prot){
+    int alive=0;
     for(unsigned j=0;j<512;j++){
-        if(!t[j])continue;
+        u64 old=pt_read(table,j);
+        if(!old)continue;
         u64 addr=base+((u64)j<<shift);
         if(addr<hi && addr+(1ull<<shift)>lo){
-            if(shift>12)high_walk(i,t+j,shift-9,addr,lo,hi,remove,prot);
-            else{
-                u64 old=t[j];unsigned pa=(unsigned)old&~4095u;
+            if(shift>12){
+                u64 child=old&~4095ull;
+                if(!high_walk_table(i,child,shift-9,addr,lo,hi,remove,prot)){
+                    if(remove){pt_write(table,j,0);frame_free(child);continue;}
+                }
+            }else{
+                u64 pa=old&~4095ull;
                 if(remove){
-                    if(!(old&0x800))free_frame[available++]=pa;t[j]=0;
+                    if(!(old&0x800))frame_free(pa);
+                    pt_write(table,j,0);
                     high_pages[i]--;stats.proc[i].privateKB-=4;
-                }else t[j]=pa|(old&0x800ull)|high_flags(prot);
+                    if(MM(current)==i)image_flush(addr);
+                    continue;
+                }
+                pt_write(table,j,pa|(old&0x800ull)|high_flags(prot));
                 if(MM(current)==i)image_flush(addr);
             }
         }
-        if(t[j])alive=1;
+        if(pt_read(table,j))alive=1;
     }
-    if(!alive){
-        high_taken[((u64)t-(u64)high_tables)>>12]=0;
-        *slot=0;
+    return alive;
+}
+static void high_walk_range(unsigned i,u64 lo,u64 hi,int remove,unsigned prot){
+    unsigned first=(unsigned)(lo>>39),last=(unsigned)((hi-1)>>39);
+    for(unsigned m=first;m<=last;m++){
+        u64 e=tasks[i].pml4[m];
+        if(!(e&1))continue;
+        u64 table=e&~4095ull;
+        if(remove){
+            if(!high_walk_table(i,table,30,(u64)m<<39,lo,hi,1,0)){
+                tasks[i].pml4[m]=0;frame_free(table);
+            }
+        }else high_walk_table(i,table,30,(u64)m<<39,lo,hi,0,prot);
     }
 }
 static void high_release(unsigned i){
-    high_walk(i,&tasks[i].pml4[64],30,HIGH_LO,HIGH_LO,HIGH_HI,1,0);
+    for(unsigned m=(unsigned)(HIGH_LO>>39);m<(unsigned)(HIGH_HI>>39);m++){
+        u64 e=tasks[i].pml4[m];
+        if(!(e&1))continue;
+        u64 table=e&~4095ull;
+        if(!high_walk_table(i,table,30,(u64)m<<39,HIGH_LO,HIGH_HI,1,0)){
+            tasks[i].pml4[m]=0;frame_free(table);
+        }
+    }
     high_count[i]=0;
 }
 // op = 0 unmap, 1 mprotect, 2 replace. Construct the complete new range
@@ -109,7 +189,7 @@ static s64 high_change(u64 lo,u64 len,unsigned prot,int op){
     }
     if(op==1 && covered!=hi-lo)return -12;
     if(op && !inserted && !high_append(&n,lo,hi,(op==1 && tagok)?(prot|tagbits):prot))return -12;
-    if(covered)high_walk(m,&tasks[m].pml4[64],30,HIGH_LO,lo,hi,op!=1,prot);
+    if(covered)high_walk_range(m,lo,hi,op!=1,prot);
     copy(high_areas[m],high_work,n*sizeof(HighArea));
     high_count[m]=n;
     if(op!=1){
@@ -151,15 +231,6 @@ static s64 high_map(u64 hint,u64 len,unsigned prot,int fixed){
     s64 rc=high_change(addr,len,prot,2);
     return rc?rc:(s64)addr;
 }
-static u64 *high_pte(unsigned m,u64 va,int create){
-    u64 *slot=&tasks[m].pml4[64];
-    for(int shift=30;shift>=12;shift-=9){
-        u64 *tab=high_table(slot,create);
-        if(!tab)return 0;
-        slot=tab+((va>>shift)&511);
-    }
-    return slot;
-}
 static unsigned shm_watch_count,shm_watch_tid,shm_watch_tf,shm_watch_done=1;
 static u64 shm_watch_fault_ip,shm_watch_fault_va;
 static u64 shm_watch_vas[16];static unsigned shm_watch_n;
@@ -170,37 +241,37 @@ static void high_watch_add(u64 va){
 }
 static void high_watch_rearm(unsigned m){
     for(unsigned k=0;k<shm_watch_n;k++){
-        u64 *pe=high_pte(m,shm_watch_vas[k],0);
-        if(pe && (*pe&1)){*pe&=~2ull;image_flush(shm_watch_vas[k]);}
+        u64 pe=high_pte_get(m,shm_watch_vas[k],0);
+        if(pe&1){pe&=~2ull;high_pte_set(m,shm_watch_vas[k],pe,0);image_flush(shm_watch_vas[k]);}
     }
 }
 static int high_watch(u64 va,u64 ip){
     if(shm_watch_done)return 0;
     unsigned m=MM(current);u64 pg=va&~4095ull;
-    u64 *pe=high_pte(m,pg,0);
-    if(!pe || !(*pe&1) || !shm_pages[2][0] || ((u32)(*pe&~4095ull))!=shm_pages[2][0])return 0;
-    *pe|=2ull;image_flush(pg);
+    u64 pe=high_pte_get(m,pg,0);
+    if(!(pe&1) || !shm_pages[2][0] || (pe&~4095ull)!=shm_pages[2][0])return 0;
+    pe|=2ull;high_pte_set(m,pg,pe,0);image_flush(pg);
     high_watch_add(pg);
     shm_watch_tid=current;shm_watch_fault_ip=ip;shm_watch_fault_va=va;shm_watch_tf=1;
     return 1;
 }
 static int high_map_shared_page(unsigned m,u64 va,unsigned shm,unsigned page,unsigned prot,int zero){
     if(shm>=SHM_SLOTS || page>=SHM_MAX_PAGES)return 0;
-    u64 *pe=high_pte(m,va,1);if(!pe)return 0;
-    if(*pe)return 1;
-    u32 pa=shm_pages[shm][page];int fresh=0;
+    u64 pe=high_pte_get(m,va,1);if(pe&1)return 1;
+    if(!pe && (tasks[m].pml4[va>>39]&1)==0)return 0;
+    u64 pa=shm_pages[shm][page];int fresh=0;
     if(!pa){
-        if(!available)return 0;
-        pa=free_frame[--available];shm_pages[shm][page]=pa;fresh=1;
+        pa=frame_alloc();if(!pa)return 0;
+        shm_pages[shm][page]=pa;fresh=1;
     }
     if(fresh && zero && m==MM(current)){
-        *pe=pa|0x800|7ull|vm_nx;image_flush(va);
+        high_pte_set(m,va,pa|0x800|7ull|vm_nx,1);image_flush(va);
         u64 dst=va,n=512;
         asm volatile("rep stosq":"+D"(dst),"+c"(n):"a"(0):"memory");
     }
-    *pe=pa|0x800|high_flags(prot);image_flush(va);
+    pe=pa|0x800|high_flags(prot);high_pte_set(m,va,pe,1);image_flush(va);
     if(shm==2 && page==0 && !shm_watch_done && shm_watch_count<4000){
-        high_watch_add(va);*pe&=~2ull;image_flush(va);
+        high_watch_add(va);pe&=~2ull;high_pte_set(m,va,pe,0);image_flush(va);
     }
     high_pages[m]++;stats.proc[m].privateKB+=4;
     return 1;
@@ -209,21 +280,19 @@ static int high_map_shared_page(unsigned m,u64 va,unsigned shm,unsigned page,uns
 // frames instead of aliasing the memfd/POSIX-shm backing pages.  Otherwise
 // independent mappings (SwiftShader's JIT code buffers, for example) overwrite
 // each other's code and data.
-static int high_map_private_page(unsigned m,u64 va,u32 src,unsigned prot){
-    if(!available)return 0;
-    u64 *pe=high_pte(m,va,1);if(!pe)return 0;
-    if(*pe)return 1;
-    u64 pa=free_frame[--available];
-    *pe=pa|7ull|vm_nx;image_flush(va);
+static int high_map_private_page(unsigned m,u64 va,u64 src,unsigned prot){
+    u64 pe=high_pte_get(m,va,1);if(pe&1)return 1;
+    u64 pa=frame_alloc();if(!pa)return 0;
+    high_pte_set(m,va,pa|7ull|vm_nx,1);image_flush(va);
     if(src){
-        const void *sp=kmap_phys(src);
+        const void *sp=kmap_phys64(src);
         copy((void*)va,sp,4096);
         unmap_scratch();
     }else{
         u64 dst=va,n=512;
         asm volatile("rep stosq":"+D"(dst),"+c"(n):"a"(0):"memory");
     }
-    *pe=pa|high_flags(prot);image_flush(va);
+    high_pte_set(m,va,pa|high_flags(prot),0);image_flush(va);
     high_pages[m]++;stats.proc[m].privateKB+=4;
     return 1;
 }
@@ -236,23 +305,64 @@ static int high_touch(u64 addr,int write,int exec){
     unsigned prot=HP_PROT(raw);
     if(!prot || (write&&!(prot&2)) || (exec&&!(prot&4)))return 0;
     u64 va=addr&~4095ull;
-    u64 *pe=high_pte(m,va,1);if(!pe)return 0;
-    if(*pe){
-        if(*pe&1)return (*pe&5)==5;
-        if(!(*pe&0x800))free_frame[available++]=(unsigned)(*pe)&~4095u;
-        *pe=0;
+    u64 pe=high_pte_get(m,va,1);
+    if(pe){
+        if(pe&1)return (pe&5)==5;
+        if(!(pe&0x800))frame_free(pe&~4095ull);
+        high_pte_set(m,va,0,0);
     }
     unsigned sh=HP_SHM(raw);
     if(sh){
         unsigned page=HP_OFF(raw)+(unsigned)((va-alo)>>12);
         return high_map_shared_page(m,va,sh-1,page,prot,1);
     }
-    if(!available)return 0;
-    u64 pa=free_frame[--available];
-    *pe=pa|7ull|vm_nx;image_flush(va);
+    u64 pa=frame_alloc();if(!pa)return 0;
+    high_pte_set(m,va,pa|7ull|vm_nx,1);image_flush(va);
     u64 dst=va,n=512;
     asm volatile("rep stosq":"+D"(dst),"+c"(n):"a"(0):"memory");
-    *pe=pa|high_flags(prot);image_flush(va);
+    high_pte_set(m,va,pa|high_flags(prot),0);image_flush(va);
     high_pages[m]++;stats.proc[m].privateKB+=4;
     return 1;
+}
+// Eagerly map one ELF PT_LOAD segment into the high sparse user tree while
+// the task slot is still under construction. Very large ET_DYN images (for
+// example Electron binaries with metadata parked at a >1 GiB virtual offset)
+// do not fit the low 32-bit PIE window and would also overflow its 512 MiB
+// temporary alias, so their pages are populated directly through the PML4.
+static int high_elf_segment(unsigned m,unsigned vol,unsigned node,u64 off,u64 va,u64 filesz,u64 memsz,unsigned flags){
+    if(!memsz)return 1;
+    if(filesz>memsz || off>0xffffffffull){logline("highseg bad size");return 0;}
+    u64 file_end=off+filesz;
+    if(file_end<off || file_end>0xffffffffull){logline("highseg bad file end");return 0;}
+    u64 start=va&~4095ull;
+    u64 end=(va+memsz+4095ull)&~4095ull;
+    if(end<start || start<HIGH_LO || end>HIGH_HI){logline("highseg bad bounds");return 0;}
+    unsigned prot=((flags&4)?1:0)|((flags&2)?2:0)|((flags&1)?4:0);
+    if(!prot){logline("highseg bad prot");return 0;}
+    u64 fbase=off&~4095ull;
+    for(u64 pg=start;pg<end;pg+=4096){
+        u64 pa=frame_alloc();if(!pa){logline("highseg frame alloc failed");return 0;}
+        u8 *dst=(u8*)kmap_phys64(pa);
+        for(unsigned k=0;k<512;k++)((u64*)dst)[k]=0;
+        u64 fpos=fbase+(pg-start);
+        if(fpos<file_end){
+            u64 n=file_end-fpos;
+            if(n>4096)n=4096;
+            if(fs_read_at(vol,node,(u32)fpos,dst,(u32)n)<0){
+                unmap_scratch();frame_free(pa);logline("highseg read failed");return 0;
+            }
+        }
+        unmap_scratch();
+        if(!high_pte_set(m,pg,pa|high_flags(prot),1)){
+            frame_free(pa);logline("highseg pte failed");return 0;
+        }
+        high_pages[m]++;stats.proc[m].privateKB+=4;
+        if(m==MM(current))image_flush(pg);
+    }
+    if(high_count[m]>=HIGH_AREAS){logline("highseg area full");return 0;}
+    high_areas[m][high_count[m]++]=(HighArea){start,end,prot};
+    return 1;
+}
+int linux_high_segment(unsigned vol,unsigned node,u64 off,u64 va,u64 filesz,u64 memsz,unsigned flags){
+    return high_elf_segment(linux_build_slot,vol,node,off,va,filesz,memsz,flags);
 }

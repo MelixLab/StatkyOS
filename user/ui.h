@@ -196,12 +196,147 @@ static void cjk_draw(int x,int y,unsigned cp,int size,u32 color){
             for(int i=0;i<dw;i++){
                 int fx=((2*i+1)*128)/dw;
                 int a=cjk_bil18(g,fx,fy);
-                if(a*115/100<112)a=0;
-                if(a)blend(x+dx+i,y+j,color,255);
+                if(a)blend(x+dx+i,y+j,color,a);
             }
         }
         return;
     }
+}
+// ---- Runtime vector glyph rasterizer ---------------------------------------
+// build/font.bin stores TrueType outlines ("VEC1"), not baked bitmaps.  The
+// kernel resolves glyph shapes and advances at draw time with our own integer
+// scanline coverage rasterizer, so every font size gets real anti-aliasing.
+// Legacy bitmap packs (kernel/early boot rescue dialogs) still work through
+// the old glyph path selected by the header magic below.
+#define VF_MAGIC 0x31434556u
+#define VF_MAXE 320
+#define VF_WMAX 72
+#define VF_HMAX 80
+#define VF_SUB 6
+static short vf_ex0[VF_MAXE],vf_ey0[VF_MAXE],vf_ex1[VF_MAXE],vf_ey1[VF_MAXE];
+static short vf_cx[VF_MAXE];
+static signed char vf_cd[VF_MAXE];
+static int vf_ne,vf_miny,vf_maxy;
+static unsigned vf_rd16(const u8 *p){return (unsigned)p[0]|((unsigned)p[1]<<8);}
+static int vf_rd16s(const u8 *p){return (int)(short)vf_rd16(p);}
+static int font_is_vec(void){return *(const u32*)font==VF_MAGIC;}
+static int vf_find(unsigned cp){
+    int n=*(const u32*)(font+4);const u16 *keys=(const u16*)(font+8);
+    int lo=0,hi=n;
+    while(lo<hi){int mid=(lo+hi)>>1;if(keys[mid]==cp)return mid;if(keys[mid]<cp)lo=mid+1;else hi=mid;}
+    return -1;
+}
+static const u8 *vf_rec(int idx){
+    int n=*(const u32*)(font+4);
+    const u32 *offs=(const u32*)(font+8+n*2);
+    const u8 *base=font+8+n*2+n*4;
+    return base+offs[idx];
+}
+/* HarmonyOS Sans has a taller cell/ink box than the old bitmap cells.  Keep
+ * the full optical size and original advances; only nudge the outlines down
+ * inside their cell so they sit optically centred instead of looking high. */
+static int vf_scale(int size){
+    static const int names[4]={14,16,22,30};
+    return names[size<0?0:size>3?3:size];
+}
+static int ui_font_px(int size){
+    return vf_scale(size);
+}
+static int vf_advance(int idx,int size){
+    return (int)vf_rec(idx)[size];
+}
+static int vf_tx(int v,int ps){
+    int q=v*ps*256;
+    return q>=0?(q+500)/1000:(q-500)/1000;
+}
+static void vf_add_edge(int x0,int y0,int x1,int y1){
+    if(y0==y1 || vf_ne>=VF_MAXE)return;
+    vf_ex0[vf_ne]=(short)x0;vf_ey0[vf_ne]=(short)y0;
+    vf_ex1[vf_ne]=(short)x1;vf_ey1[vf_ne]=(short)y1;
+    vf_ne++;
+    if(y0<vf_miny)vf_miny=y0;if(y1<vf_miny)vf_miny=y1;
+    if(y0>vf_maxy)vf_maxy=y0;if(y1>vf_maxy)vf_maxy=y1;
+}
+static void vf_render(int x,int y,int idx,int size,u32 color){
+    static const int pxS[4]={14,16,22,30};
+    const u8 *rec=vf_rec(idx);
+    const u8 *p=rec+4;
+    int nR=vf_rd16(p);p+=2;
+    int ncont=nR;
+    if(size>=2){
+        int k=nR;
+        while(k--){int np=vf_rd16(p);p+=2+np*4;}
+        ncont=vf_rd16(p);p+=2;
+    }
+    int ps=pxS[size];
+    int gs=ps;
+    int dy=(ps*8+50)/100;
+    vf_ne=0;vf_miny=32767;vf_maxy=-32768;
+    for(int ci=0;ci<ncont;ci++){
+        int np=vf_rd16(p);p+=2;
+        if(np<2){p+=np*4;continue;}
+        int fx=vf_rd16s(p),fy=vf_rd16s(p+2);p+=4;
+        int sx=256+vf_tx(fx,gs),sy=(ps+dy)*256+vf_tx(fy,gs);
+        int px=sx,py=sy;
+        for(int j=1;j<np;j++){
+            int gx=vf_rd16s(p),gy=vf_rd16s(p+2);p+=4;
+            int x1=256+vf_tx(gx,gs),y1=(ps+dy)*256+vf_tx(gy,gs);
+            vf_add_edge(px,py,x1,y1);px=x1;py=y1;
+        }
+        vf_add_edge(px,py,sx,sy);
+    }
+    if(!vf_ne)return;
+    int cov[VF_WMAX];
+    for(int row=0;row<VF_HMAX;row++){
+        int ry0=row*256,ry1=ry0+256;
+        if(ry0>=vf_maxy || ry1<=vf_miny)continue;
+        for(int i=0;i<VF_WMAX;i++)cov[i]=0;
+        for(int sub=0;sub<VF_SUB;sub++){
+            int sy=ry0+((sub*2+1)*256)/(VF_SUB*2);
+            int nc=0;
+            for(int e=0;e<vf_ne;e++){
+                int y0=vf_ey0[e],y1=vf_ey1[e],dir;
+                if(y0<y1){if(sy<y0 || sy>=y1)continue;dir=1;}
+                else {if(sy<y1 || sy>=y0)continue;dir=-1;}
+                int x0=vf_ex0[e],x1=vf_ex1[e];
+                int ix=x0+((x1-x0)*(sy-y0))/(y1-y0);
+                int j=nc;
+                while(j>0 && vf_cx[j-1]>ix){vf_cx[j]=vf_cx[j-1];vf_cd[j]=vf_cd[j-1];j--;}
+                vf_cx[j]=(short)ix;vf_cd[j]=(signed char)dir;nc++;
+            }
+            int wind=0,sx0=0;
+            for(int i=0;i<nc;i++){
+                int prev=wind;wind+=vf_cd[i];
+                if(prev==0 && wind!=0)sx0=vf_cx[i];
+                else if(prev!=0 && wind==0){
+                    int xa=sx0,xb=vf_cx[i];
+                    if(xb<xa){int t=xa;xa=xb;xb=t;}
+                    if(xa<0)xa=0;if(xb>VF_WMAX*256)xb=VF_WMAX*256;
+                    if(xb>xa){
+                        int pa=xa>>8,pb=(xb-1)>>8;
+                        if(pa<0)pa=0;if(pb>=VF_WMAX)pb=VF_WMAX-1;
+                        for(int pix=pa;pix<=pb;pix++){
+                            int l=pix*256,r=l+256;
+                            int lo=xa>l?xa:l,hi=xb<r?xb:r;
+                            if(hi>lo)cov[pix]+=hi-lo;
+                        }
+                    }
+                }
+            }
+        }
+        for(int i=0;i<VF_WMAX;i++)if(cov[i]){
+            int a=cov[i]*255/(VF_SUB*256);
+            if(a>255)a=255;
+            if(a)blend(x+i,y+row,color,a);
+        }
+    }
+}
+static unsigned font_cp_next(const char **s){
+    const u8 *p=(const u8*)*s;int k=*p++;
+    if(k>=224){k=((k&15)<<12)|((p[0]&63)<<6)|(p[1]&63);p+=2;}
+    else if(k>=192)k=((k&31)<<6)|(*p++&63);
+    *s=(const char*)p;last_glyph_cp=k;
+    return (unsigned)k;
 }
 static int glyph(const char **s){
     const u8 *p=(const u8*)*s;int k=*p++;
@@ -224,7 +359,36 @@ static const u8 *glyph_start(int size,int *pw,int *ph){
     if(pw)*pw=w;if(ph)*ph=h;
     return start;
 }
+static int font_next_adv(const char **s,int size){
+    unsigned cp=font_cp_next(s);
+    if(size<0)size=0;if(size>3)size=3;
+    if(font_is_vec()){
+        int vi=vf_find(cp);
+        if(vi>=0)return vf_advance(vi,size);
+        if(cp>=128 && cjk_find(cp)>=0)return cjk_adv(size);
+        return 0;
+    }
+    int lo=0,hi=*(const int*)font;const u16 *keys=(const u16*)(font+4);int gi=0;
+    while(lo<hi){
+        int mid=(lo+hi)/2;
+        if(keys[mid]==cp){gi=mid;break;}
+        if(keys[mid]<cp)lo=mid+1;else hi=mid;
+    }
+    if(cp>=128 && gi==0 && cjk_find(cp)>=0)return cjk_adv(size);
+    int w,h;const u8 *start=glyph_start(size,&w,&h);
+    return start[gi*(1+w*h/2)];
+}
 static int label(int x,int y,const char *s,u32 color,int size){
+    if(size<0)size=0;if(size>3)size=3;
+    if(font_is_vec()){
+        while(*s){
+            unsigned cp=font_cp_next(&s);
+            int vi=vf_find(cp);
+            if(vi>=0){vf_render(x,y,vi,size,color);x+=vf_advance(vi,size);continue;}
+            if(cp>=128 && cjk_find(cp)>=0){cjk_draw(x,y,cp,size,color);x+=cjk_adv(size);}
+        }
+        return x;
+    }
     int w,h;const u8 *start=glyph_start(size,&w,&h);
     while(*s){
         int gi=glyph(&s);
@@ -248,6 +412,17 @@ static int label(int x,int y,const char *s,u32 color,int size){
 }
 // Advance width of label() without drawing, for centring text accurately.
 static int label_w(const char *s,int size){
+    if(size<0)size=0;if(size>3)size=3;
+    if(font_is_vec()){
+        int x=0;
+        while(*s){
+            unsigned cp=font_cp_next(&s);
+            int vi=vf_find(cp);
+            if(vi>=0){x+=vf_advance(vi,size);continue;}
+            if(cp>=128 && cjk_find(cp)>=0)x+=cjk_adv(size);
+        }
+        return x;
+    }
     const int sizes[]={14,16,22,30};
     int count=*(const int*)font,w=sizes[size]+4,h=w+4;
     const u8 *start=font+4+count*2;
@@ -277,14 +452,16 @@ static void ui_button(int x,int y,int w,int h,const char *text,int size,int prim
     u32 edge=disabled?0xd8dde6:primary?mix(BLUE,0x000000,36):UI_FIELD;
     ui_border_rect(x,y,w,h,UI_CONTROL_RADIUS,fill,edge);
     int tw=label_w(text,size);
-    int ty=y+(h-(size+4))/2-1;
+    int ty=y+(h-(ui_font_px(size)+4))/2-1;
     label(x+(w-tw)/2,ty,text,disabled?0x9aa3af:primary?WHITE:INK,size);
 }
 static void ui_input(int x,int y,int w,int h,const char *text,int focus,const char *placeholder){
     ui_border_rect(x,y,w,h,UI_CONTROL_RADIUS,WHITE,focus?mix(BLUE,WHITE,80):UI_FIELD);
     if(focus)box(x+2,y+h-3,w-4,2,1,BLUE);
-    if(text && *text)label(x+14,y+(h-18)/2,text,INK,0);
-    else if(placeholder)label(x+14,y+(h-18)/2,placeholder,DIM,0);
+    int z=h>=30?1:0;
+    int ty=y+(h-(ui_font_px(z)+4))/2-1;
+    if(text && *text)label(x+14,ty,text,INK,z);
+    else if(placeholder)label(x+14,ty,placeholder,DIM,z);
 }
 // ---- System icon library (build/iconlib.bin, source: icon/svg/dark) --------
 // u32 count; count * { char name[24]; u32 maskOffset; }; then per icon, in
@@ -308,6 +485,122 @@ static void lib_icon(int x,int y,int id,int size,u32 color){
 extern const u32 icons[];
 // App icon sheet: 10 filled app icons (0..9); system glyphs come from the
 // icon library (lib_icon) instead of the old Lucide sheet.
+static int ci_seg(int u,int v,int ax,int ay,int bx,int by,int hw){
+    long long abx=bx-ax,aby=by-ay,apx=u-ax,apy=v-ay;
+    long long dot=apx*abx+apy*aby,len2=abx*abx+aby*aby;
+    if(dot<0 || dot>len2)return 0;
+    long long cr=apx*aby-apy*abx;
+    return cr*cr <= (long long)hw*hw*len2;
+}
+// Detailed certificate document: folded paper, embossed frame, blue title
+// ribbon, fine text lines, satin ribbon tails and a scalloped gold rosette
+// with a blue enamel centre and white check mark. 3x3 supersampled.
+static void cert_icon_draw(int x,int y,int w){
+    if(w<=0)return;
+    const int S=3,U1=256;
+    const int px0=8*U1,px1=40*U1,py0=3*U1,py1=45*U1;
+    const int fx=33*U1,fbot=10*U1;
+    const int cx=32*U1,cy=34*U1;
+    static const short lobe[12][2]={
+        {1088,0},{942,544},{544,942},{0,1088},{-544,942},{-942,544},
+        {-1088,0},{-942,-544},{-544,-942},{0,-1088},{544,-942},{942,-544}
+    };
+    const int total=S*S;
+    for(int j=0;j<w;j++)for(int i=0;i<w;i++){
+        unsigned rr=0,gg=0,bb=0,aa=0;
+        for(int sy=0;sy<S;sy++)for(int sx=0;sx<S;sx++){
+            int u=((i*S+sx)*48*U1)/(w*S);
+            int v=((j*S+sy)*48*U1)/(w*S);
+            u32 c=0;int a=0;
+            // Soft cool drop shadow behind the sheet.
+            if(u>=px0+50 && u<px1+70 && v>=py0+70 && v<py1+80){c=0x1b2a44;a=44;}
+            int foldCut=(u>fx && v<py0+(u-fx));
+            if(u>=px0 && u<px1 && v>=py0 && v<py1 && !foldCut){
+                int tg=(v-py0)*256/(py1-py0);
+                c=mix(0xffffff,0xeaf2fd,tg);a=255;
+                int eu=(u-px0<px1-1-u)?u-px0:px1-1-u;
+                int ev=(v-py0<py1-1-v)?v-py0:py1-1-v;
+                int edge=eu<ev?eu:ev;
+                if(edge<235)c=0x88a5c8;
+                else if(edge<330 && (u-px0<330 || py0+330>v-0))c=mix(c,0xffffff,120);
+                // Inner embossed certificate frame.
+                int ix0=px0+650,ix1=px1-650,iy0=py0+650,iy1=py1-650;
+                if(u>=ix0 && u<ix1 && v>=iy0 && v<iy1){
+                    int iei=(u-ix0<ix1-1-u)?u-ix0:ix1-1-u;
+                    int iej=(v-iy0<iy1-1-v)?v-iy0:iy1-1-v;
+                    if((iei<115 || iej<115) && iei>=0 && iej>=0)c=0xc4d8ef;
+                }
+                // Blue header bar with a fine gold rule beneath it.
+                if(u>=3456 && u<8704 && v>=2355 && v<3072){
+                    int hb=(v-2355)*256/717;
+                    c=mix(0x4a8cdc,0x2c68bd,hb);
+                    if(v<2440)c=0x6ba6ee;
+                }
+                if(u>=3456 && u<8704 && v>=3092 && v<3180)c=0xd8ad55;
+                // Fine document text lines.
+                if(u>=3584 && u<8192 && v>=3880 && v<4220)c=0x7f9cc4;
+                if(u>=3584 && u<7680 && v>=4900 && v<5240)c=0x96aed0;
+                if(u>=3584 && u<7168 && v>=5920 && v<6260)c=0xaec2dc;
+                if(u>=3584 && u<5632 && v>=6920 && v<7230)c=0xbccde2;
+            }
+            // Fold shadow and folded top-right corner flap.
+            if(u>=fx && u<px1 && v>=fbot && v<fbot+165 && !foldCut && v<py1)c=0xb7cbe3;
+            if(u>=fx && u<px1 && v>=py0+(u-fx) && v<fbot){
+                int tg=(v-py0)*256/(fbot-py0);
+                c=mix(0xeef6ff,0xcfe2f8,tg);a=255;
+                int dg=v-(py0+(u-fx));
+                if(dg<235 || (u-fx)<200 || (fbot-v)<200)c=0x88a5c8;
+            }
+            // Satin ribbon tails with notch, highlight and edge shading.
+            for(int side=-1;side<=1;side+=2){
+                if(v<37*U1 || v>=47*U1+80)continue;
+                int base=side<0?30*U1+30:33*U1+130;
+                int t=v-37*U1;
+                int rcx=base+side*t/5;
+                int du=u-rcx;if(du<0)du=-du;
+                int hw=370;
+                if(du>=hw)continue;
+                int vmax=47*U1+30-(hw-du)*6/5;
+                if(v>=vmax)continue;
+                c=side<0?0x2a61b0:0x3f82d4;a=255;
+                int hu=u-(rcx-side*130);if(hu<0)hu=-hu;
+                if(hu<92)c=0x74adea;
+                if(hw-du<68)c=0x1e4a8d;
+            }
+            // Scalloped gold rosette seal with blue enamel centre and check.
+            int dx=u-cx,dy=v-cy;
+            int inRos=0;
+            for(int k=0;k<12;k++){
+                long long lx=dx-lobe[k][0],ly=dy-lobe[k][1];
+                if(lx*lx+ly*ly<=384LL*384){inRos=1;break;}
+            }
+            long long r2=(long long)dx*dx+(long long)dy*dy;
+            if(inRos || r2<=1139LL*1139){
+                c=0xb47a22;a=255;
+                if(inRos && dx<0 && dy<0)c=0xcf9a3f;
+                if(r2<=1037LL*1037){
+                    int tg=clamp((dy+1024)*256/2048,0,256);
+                    c=mix(0xffe9b0,0xd99c36,tg);
+                    if(r2>833LL*833 && r2<922LL*922){
+                        c=0xc4892a;
+                        if(dx<0 && dy<0 && r2>880LL*880)c=0xf3cf7c;
+                    }
+                    if(r2<=653LL*653){
+                        c=mix(0x3f84de,0x1f59a6,tg);
+                        if(r2>625LL*625 && dx<0 && dy<0)c=0x8cbcef;
+                        if(ci_seg(u,v,cx-371,cy+13,cx-90,cy+294,148) ||
+                           ci_seg(u,v,cx-90,cy+294,cx+397,cy-294,148))c=WHITE;
+                    }
+                }
+            }
+            if(a){rr+=(unsigned)(c>>16&255)*a;gg+=(unsigned)(c>>8&255)*a;bb+=(unsigned)(c&255)*a;aa+=(unsigned)a;}
+        }
+        if(aa){
+            unsigned oa=aa/total;
+            blend(x+i,y+j,((rr/aa)<<16)|((gg/aa)<<8)|(bb/aa),oa);
+        }
+    }
+}
 static void icon(int x,int y,int id,int w){
     if(id==22){
         // Storefront with a striped awning, sampled on a 48-unit grid.
@@ -332,6 +625,7 @@ static void icon(int x,int y,int id,int w){
         }
         return;
     }
+    if(id==23){cert_icon_draw(x,y,w);return;}
     const int sizes[]={48,36,24,20};
     int off=0;
     for(int i=0;i<4 && sizes[i]!=w;i++)off+=22*sizes[i]*sizes[i];
@@ -398,6 +692,36 @@ static void nav_reload(int x,int y,u32 c,int spin){
     for(int k=0;k<12;k++)nav_line(x,y,px[(st+k)&15],py[(st+k)&15],px[(st+k+1)&15],py[(st+k+1)&15],c,6);
 }
 
+// Format a Unix timestamp as local (UTC+8) "YYYY/M/D HH:MM:SS".
+static int ui_fmt_time(unsigned t,char *out){
+    unsigned x=t+8u*3600u;
+    unsigned days=x/86400u,sec=x%86400u;
+    unsigned z=days+719468u;
+    unsigned era=z/146097u;
+    unsigned doe=z-era*146097u;
+    unsigned yoe=(doe-doe/1460u+doe/36524u-doe/146096u)/365u;
+    unsigned y=yoe+era*400u;
+    unsigned doy=doe-(365u*yoe+yoe/4u-yoe/100u);
+    unsigned mp=(5u*doy+2u)/153u;
+    unsigned d=doy-(153u*mp+2u)/5u+1u;
+    int mi=(int)mp+(mp<10u?3:-9);
+    if(mi<=2)y++;
+    char *p=out;
+    char rev[8];int n=0;
+    do{rev[n++]=(char)('0'+y%10u);y/=10u;}while(y);
+    while(n)*p++=rev[--n];
+    *p++='/';
+    n=0;{unsigned v=(unsigned)mi;do{rev[n++]=(char)('0'+v%10u);v/=10u;}while(v);}while(n)*p++=rev[--n];
+    *p++='/';
+    n=0;{unsigned v=d;do{rev[n++]=(char)('0'+v%10u);v/=10u;}while(v);}while(n)*p++=rev[--n];
+    *p++=' ';
+    unsigned hh=sec/3600u,mm=(sec/60u)%60u,ss=sec%60u;
+    *p++=(char)('0'+hh/10u);*p++=(char)('0'+hh%10u);*p++=':';
+    *p++=(char)('0'+mm/10u);*p++=(char)('0'+mm%10u);*p++=':';
+    *p++=(char)('0'+ss/10u);*p++=(char)('0'+ss%10u);
+    *p=0;
+    return (int)(p-out);
+}
 static inline const char *volume_title(unsigned v){
     return v==0?"系统 /":v==1?"个人 /home":v==2?"数据 /disk2":"数据 /disk3";
 }

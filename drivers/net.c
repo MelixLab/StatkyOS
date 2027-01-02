@@ -13,6 +13,7 @@ static u8 rxbuf[8192+32] __attribute__((aligned(16)));
 static u8 txbuf[1600] __attribute__((aligned(16)));
 static unsigned rx_off, tx_desc;
 static int card; // 0 = RTL8139, 1 = e1000
+static Net *active_net; // counters reported to Task Manager through Stats
 
 // ---- Intel 82540EM (VMware e1000) ---------------------------------------
 static void tx_frame(const u8 *frame, unsigned len);
@@ -137,12 +138,17 @@ static void tx_frame(const u8 *frame, unsigned len) {
 static int SYSV net_send_raw(const u8 *frame, unsigned len) {
     if (!frame || len < 14 || len > 1600) return 0;
     tx_frame(frame, len);
+    if (active_net) active_net->tx += len;
     return 1;
 }
 static int SYSV net_recv_raw(u8 *frame, unsigned cap) {
     if (!frame || cap < 14) return 0;
     int n = card == 1 ? e1000_recv(frame, cap) : rtl_recv(frame, cap);
-    return n > 0 ? n : 0;
+    if (n > 0) {
+        if (active_net) active_net->rx += (unsigned)n;
+        return n;
+    }
+    return 0;
 }
 
 static int SYSV net_ntp(unsigned *utc) {
@@ -257,6 +263,7 @@ int SYSV DriverEntry(Net *n) {
     n->ntp = 0;
     n->send = 0;
     n->recv = 0;
+    active_net = n;
     rx_off = 0;
     tx_desc = 0;
     for (unsigned bus = 0; bus < 16; bus++) {

@@ -53,6 +53,7 @@ static NsScript ns_scripts[NS_MAX_SCRIPTS];
 static int ns_script_n,ns_cur_script;
 static char ns_css_warn[96];
 static int ns_skip_scripts;
+static int ns_skip_inline_css;
 static void wd_set_css_warning(const char *s){ if(!s)s=""; int i=0;for(;s[i]&&i<95;i++)ns_css_warn[i]=s[i];ns_css_warn[i]=0; }
 
 static unsigned char ns_arena[NS_ARENA_SIZE] __attribute__((aligned(16)));
@@ -271,7 +272,7 @@ static hubbub_error h_append_child(void *ctx,void *pv,void *cv,void **result){
     if(!parent||parent==&ns_discard||child==&ns_discard||child==parent||ns_is_ancestor(child,parent))return HUBBUB_OK;
     if(parent->skip||ns_tag_is(parent,"style")||ns_tag_is(parent,"script")||ns_tag_is(parent,"noscript")||ns_tag_is(parent,"template")){
         if(ns_tag_is(parent,"style")&&child->type==NS_TEXT&&child->text){
-            ns_style_append(child->text,child->len);
+            if(!ns_skip_inline_css)ns_style_append(child->text,child->len);
             size_t ta=((size_t)child->len+1+15u)&~(size_t)15u;
             if((char*)child->text+ta==(char*)ns_arena+ns_arena_used){
                 ns_arena_used-=(unsigned)ta;child->text=0;child->len=0;

@@ -36,7 +36,7 @@ Statky 使用自己的 x86-64 内核、exFAT 驱动、Prism 合成器和应用 A
 ./run.ps1
 ```
 
-默认使用 BIOS、512 MiB 内存、IDE 系统盘、SVGA 显示和单核 x86-64。将 `build/Statky.img` 作为硬盘镜像启动。启动扇区加载内核，exFAT 分区从 LBA 1024 开始。默认使用系统盘快照，个人卷保存在 `Documents-exFAT.img`。先关闭虚拟机再替换硬盘文件。使用 `./tools/vmware.ps1 -Name Statky-Native` 可从本次构建导出独立的 VMware 系统盘与配置。不会覆盖旧虚拟机或附加个人卷。
+默认使用 BIOS、512 MiB 内存、IDE 系统盘、SVGA 显示和 8 核 x86-64（TCG 多线程 + 512 MB 翻译缓存）。将 `build/Statky.img` 作为硬盘镜像启动。启动扇区加载内核，exFAT 分区从 LBA 1024 开始。默认使用系统盘快照，个人卷保存在 `Documents-exFAT.img`。先关闭虚拟机再替换硬盘文件。使用 `./tools/vmware.ps1 -Name Statky-Native` 可从本次构建导出独立的 VMware 系统盘与配置。不会覆盖旧虚拟机或附加个人卷。
 
 首次启动单独创建 exFAT 个人卷，旧版 StatFS 的 `Documents.img` 保留在原处，不会自动转换。请使用同一版本的系统镜像与内核。当前驱动支持项目生成的 MBR 0x07 分区、每簇一个 512 字节扇区、连续文件和目录，最多 512 个缓存节点，分配位图最多覆盖 352 MiB 数据。目录空间预分配，用尽后创建返回失败。不能把任意外部 exFAT 盘当作已支持的可写盘。
 

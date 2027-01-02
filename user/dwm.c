@@ -73,6 +73,13 @@ static unsigned animKind[PKG_SLOTS],anim[PKG_SLOTS];
 static int animX[PKG_SLOTS],animY[PKG_SLOTS],animW[PKG_SLOTS],animH[PKG_SLOTS];
 // 4 MiB scratch mapped by the kernel at FRAMEBUF (outside Prism's module BSS).
 static u32 *const frame=(void*)FRAMEBUF;
+enum { SHADOW_R=28, SHADOW_Y=6 };
+// VirGL hybrid compositor state. When the VirtIO GPU advertises the Prism
+// compositor pipeline (gpu3dCap bit3), window/shadow/scale composition runs on
+// the host GPU and only the damaged rectangle is read back for presentation.
+// Any failure permanently falls back to the CPU rasteriser below.
+static int gpuFailed,gpuTexValid,gpuTexOwner=-1;
+static unsigned gpuTexSig;
 // Which window currently owns the shared frame buffer and its content hash.
 static int frameOwner=-1;
 static unsigned frameSig[PKG_SLOTS];
@@ -92,6 +99,13 @@ static void draw_window_shadow(int,int,int,int,int,Window*,int);
 static int panel,powerMenu,panelClose,locked,viewer,viewerSlot,askFor,startOpen,startHov=-1,startClose,startPw;
 static MessageEvent message;
 static int msgOpen,dialogX,dialogY,dialogDrag,grabX,grabY;
+#define UAC_W 500
+#define UAC_H 360
+static UacRequest uacReq;
+static int uacOpen,uacReady,uacPendingOpen=-1;
+static int uac_yes_x(int x){return x+UAC_W-122;}
+static int uac_no_x(int x){return x+UAC_W-228;}
+static int uac_btn_y(int y){return y+UAC_H-58;}
 static unsigned startAt;
 static char startQuery[20];
 static int shotNewest=-1,shotCount,shotW[2],shotH[2];
@@ -132,6 +146,9 @@ static void post_event(int i,unsigned event){
     call(POST_EVENT,(u32)&e);
 }
 static void open_window(int);
+static void open_window_now(int);
+static int uac_hit_yes(int,int);
+static int uac_hit_no(int,int);
 // Copy non-overlapping scanlines in batches without requiring SSE state.
 static void copy_pixels(u32 *dst,const u32 *src,unsigned n){
     while(n>=8){
@@ -328,8 +345,12 @@ static void apply_volume_at(int mouseX){
     if(nv!=volume || muted){volume=nv;muted=0;refresh=1;}
 }
 static void year_text(char *out){
-    unsigned y=clkOk?clk.year:2026;
-    appnum(out,0,y);
+    unsigned y=clkOk?clk.year:2026,m=clkOk?clk.month:1,d=clkOk?clk.day:1;
+    int n=appnum(out,0,y);
+    n=sapp(out,n,"/");
+    n=appnum(out,n,m);
+    n=sapp(out,n,"/");
+    appnum(out,n,d);
 }
 static int status_year_right(void){return status_x()+STATUS_W-44;}
 // Taskbar right-click menu (control centre / power). Opened by right-clicking
@@ -728,6 +749,10 @@ static int cursor_role_at(int x,int y){
             }
         return CF_CROSS;
     }
+    if(uacOpen && uacReady && !locked){
+        if(uac_hit_yes(x,y) || uac_hit_no(x,y))return CF_LINK;
+        return CF_ARROW;
+    }
     if((askFor || msgOpen) && askReady && !locked){
         int dx=dialogX,dy=dialogY;
         if(hit(x,y,dx+REC_W-120,dy+REC_H-50,96,34))return CF_LINK;
@@ -821,7 +846,7 @@ static u32 cursor_src(int x,int y,int w,int h){
 }
 static void render_status(void){
     // Hover affordances are composited after the glass capsule below.
-    char tb[16],yr[8];clock_text(tb,0);year_text(yr);
+    char tb[16],yr[16];clock_text(tb,0);year_text(yr);
     int tw=label_w(tb,1),yw=label_w(yr,0);
     int cw=tw>yw?tw:yw;
     int rx=status_year_right();
@@ -854,7 +879,7 @@ static void render_status_panel(void){
     if(imeOn)box(mx0,my0,mw0,mh0,9,BLUE);
     else if(imeHot)box(mx0,my0,mw0,mh0,9,0xe4eefb);
     label(mx0+(mw0-label_w(mode,0))/2,my0+6,mode,imeOn?WHITE:(imeHot?BLUE:0x24344d),0);
-    char tb[16],yr[8];clock_text(tb,0);year_text(yr);
+    char tb[16],yr[16];clock_text(tb,0);year_text(yr);
     int rx=status_year_right();
     int tw=label_w(tb,1);
     label(rx-tw,sy+7,tb,INK,1);
@@ -953,9 +978,43 @@ static int ease_io(int t,int d){
     return u*u*(768-2*u)/65536;
 }
 static const u32 ui_border_ink=UI_BORDER;
+static int gpu_composite(int x,int y,int dw,int dh,int alpha,int srcW,int srcH,int r,int skip,
+                         u32 borderColor,int borderAlpha){
+    if(gpuFailed || !(st.gpu3dCap&8u))return 0;
+    if(sw<1 || sh<1 || sw>1280 || sh>800)return 0;
+    if(srcW<1 || srcH<1 || srcW>1280 || srcH>800 || dw<1 || dh<1)return 0;
+    int m=SHADOW_R+SHADOW_Y+2;
+    int x0=x-m,y0=y-m,x1=x+dw+m,y1=y+dh+m;
+    if(clipOn && canvas==clipBase){
+        if(x0<clipX0)x0=clipX0;if(y0<clipY0)y0=clipY0;
+        if(x1>clipX1)x1=clipX1;if(y1>clipY1)y1=clipY1;
+    }
+    if(x0<0)x0=0;if(y0<0)y0=0;if(x1>sw)x1=sw;if(y1>sh)y1=sh;
+    if(x0>=x1 || y0>=y1)return 1;
+    GpuComp g;
+    g.sw=sw;g.sh=sh;g.x0=x0;g.y0=y0;g.ow=x1-x0;g.oh=y1-y0;
+    g.wx=x;g.wy=y;g.ww=dw;g.wh=dh;
+    g.srcW=srcW;g.srcH=srcH;
+    g.radius=r;g.shadowR=SHADOW_R;g.shadowY=SHADOW_Y;
+    g.shadow=alpha*46/256;g.alpha=alpha;
+    g.borderColor=borderColor;g.borderAlpha=borderAlpha;
+    g.flags=skip?1u:0u;
+    if(call(GPU_COMP,(u32)&g)){gpuFailed=1;return 0;}
+    // The driver read the rendered rect back into the 3D scratch surface using
+    // the desktop stride; present it straight onto the canvas.
+    const u32 *stage=(const u32*)GPUSTAGE;
+    int ow=x1-x0;
+    for(int yy=y0;yy<y1;yy++)
+        copy_pixels(canvas+yy*sw+x0,stage+yy*sw+x0,(unsigned)ow);
+    return 1;
+}
 static void scaled_window(int x,int y,int dw,int dh,int alpha,int swin,int hwin){
     if(dw<4 || dh<4 || alpha<=0)return;
     int r=UI_RADIUS*dh/hwin;if(r<3)r=3;if(r>16)r=16;
+    if(gpu_composite(x,y,dw,dh,alpha,swin,hwin,r,0,ui_border_ink,190)){
+        gpuTexValid=0;gpuTexOwner=-1;
+        return;
+    }
     // Animated windows and flyouts share the same soft shadow as stationary
     // windows; strength tracks their fade alpha so popovers grow in naturally.
     draw_window_shadow(x,y,dw,dh,r,0,alpha);
@@ -1048,7 +1107,7 @@ static void min_dims(int i,int *mw,int *mh){
 static int resize_zone(Window *p,int x,int y){
     int i=(int)(p-win);
     if(!resizable_slot(i) || !p->visible || animKind[i]!=ANIM_NONE || p->max)return 0;
-    if(locked || viewer || askFor || msgOpen || powerMenu || topmenu || netmenu || startOpen || panel)return 0;
+    if(locked || viewer || uacOpen || askFor || msgOpen || powerMenu || topmenu || netmenu || startOpen || panel)return 0;
     int w=win_w(p),h=win_h(p),px=win_x(p),py=win_y(p);
     if(!hit(x,y,px,py,w,h))return 0;
     int e=0,b=5;
@@ -1157,7 +1216,6 @@ static void mica_frame(Window *p,int id,int active,u32 fused){
 // real rounded-box distance for the corners. Only the ring outside the window
 // is touched, and the loop is clipped to the damaged rectangle, so moving a
 // window does not shade the whole screen.
-enum { SHADOW_R=28, SHADOW_Y=6 };
 static u8 shadow_fall[SHADOW_R+1];
 static void init_shadow(void){
     for(int d=0;d<=SHADOW_R;d++){
@@ -1283,7 +1341,7 @@ static void draw_window(int i,Window *cover){
         else mica_frame(p,i,light,fused);
         u32 ink=INK;
         draw_app(16,11,i,24);
-        label(49,11,title_of(i),ink,1);
+        label(49,13,title_of(i),ink,1);
         caption_controls(w,UI_TITLE_H/2,ink);
         // Keep each application's original title-bar grammar: only fused
         // surfaces and the file viewer ask for a hairline under the title.
@@ -1305,6 +1363,13 @@ static void draw_window(int i,Window *cover){
     }
     if(!kind){
         int x=win_x(p),y=win_y(p),r=UI_RADIUS;
+        int skip=(gpuTexValid && gpuTexOwner==i && gpuTexSig==fsig);
+        if(gpu_composite(x,y,w,h,256,srcW,srcH,r,skip,
+                         light?UI_BORDER_ACTIVE:UI_BORDER,light?220:180)){
+            if(!skip){gpuTexOwner=i;gpuTexSig=fsig;gpuTexValid=1;}
+            return;
+        }
+        gpuTexValid=0;gpuTexOwner=-1;
         if(w!=srcW || h!=srcH)
             for(int a=0;a<w;a++)sampleX[a]=sample_at(a,srcW,w);
         draw_window_shadow(x,y,w,h,r,cover,256);
@@ -1624,6 +1689,71 @@ static void render_ask(void){
     const char *name=names[askFor]?names[askFor]:title_of(askFor);
     recovery_box(dialogX,dialogY,name,!!(st.failed&(1u<<askFor)),1);
 }
+static int uac_hit_yes(int x,int y){
+    int ux=(sw-UAC_W)/2,uy=(sh-UAC_H)/2;
+    return hit(x,y,uac_yes_x(ux),uac_btn_y(uy),96,38);
+}
+static int uac_hit_no(int x,int y){
+    int ux=(sw-UAC_W)/2,uy=(sh-UAC_H)/2;
+    return hit(x,y,uac_no_x(ux),uac_btn_y(uy),96,38) ||
+           hit(x,y,ux+UAC_W-54,uy+8,48,44);
+}
+static void render_uac(void){
+    for(int i=0;i<sw*sh;i++)canvas[i]=mix(canvas[i],0x0b1220,108);
+    int x=(sw-UAC_W)/2,y=(sh-UAC_H)/2;
+    int trusted=uacReq.signStatus==SIGSTATUS_TRUSTED;
+    u32 accent=trusted?BLUE:0xb8790a;
+    u32 accentInk=trusted?WHITE:0x2a1e00;
+    // Statky frosted glass consent surface with continuous G2 corners.
+    sk_glass_panel(x,y,UAC_W,UAC_H,24,226,0xc7d6ea);
+    // Application identity row: icon, name, required privilege and close button.
+    {
+        unsigned id=app_icon((int)uacReq.slot);
+        sk_card(x+24,y+22,44,44,12,WHITE,0xd7e2f0);
+        if(id<22)icon(x+28,y+26,id,36);
+        else box(x+28,y+26,36,36,10,accent);
+        label(x+82,y+20,uacReq.name[0]?uacReq.name:"未知程序",INK,2);
+        label(x+82,y+48,"请求管理员权限",DIM,0);
+    }
+    lib_icon(x+UAC_W-44,y+23,IL_CROSS,18,0x5d6776);
+    box(x+24,y+84,UAC_W-48,1,0,trusted?0xdbe7f6:0xf0e0bd);
+    // One concise consent question.
+    label(x+26,y+106,trusted?"要允许此应用对你的设备进行更改吗？":"要允许此未知应用对你的设备进行更改吗？",INK,2);
+    // Publisher and signature summary card (two clean rows).
+    int px=x+24,py=y+148,pw=UAC_W-48,ph=112;
+    sk_card(px,py,pw,ph,14,0xf8fbff,0xd8e4f2);
+    char pub[120],sigline[96];
+    int n=0;
+    if(trusted){
+        const char *s=uacReq.signer[0]?uacReq.signer:"Statky Development CA";
+        while(*s && n<92)pub[n++]=*s++;pub[n]=0;
+        s="受信任  ·  RSA-2048 / SHA-256";n=0;
+        while(*s && n<92)sigline[n++]=*s++;sigline[n]=0;
+    }else{
+        const char *s="未知发布者";while(*s)pub[n++]=*s++;pub[n]=0;
+        n=0;
+        if(uacReq.signStatus==SIGSTATUS_UNKNOWN)s="自签名  ·  不受信任的发布者";
+        else if(uacReq.signStatus==SIGSTATUS_INVALID)s="签名无效  ·  RSA-2048 / SHA-256";
+        else s="无数字签名";
+        while(*s && n<92)sigline[n++]=*s++;sigline[n]=0;
+    }
+    label(px+18,py+22,"发布者",DIM,0);
+    label(px+108,py+22,pub,INK,0);
+    box(px+18,py+54,pw-36,1,0,0xe6edf6);
+    label(px+18,py+72,"数字签名",DIM,0);
+    box(px+96,py+79,8,8,4,trusted?0x0f8a5f:0xc98a12);
+    label(px+112,py+72,sigline,accent,0);
+    // Flat Statky decision buttons.
+    int by=uac_btn_y(y),bx1=uac_yes_x(x),bx2=uac_no_x(x);
+    u32 pfill=trusted?BLUE:0xd99a18;
+    u32 pedge=trusted?mix(BLUE,0x000000,36):0xb37b10;
+    ui_border_rect(bx1,by,96,38,UI_CONTROL_RADIUS,pfill,pedge);
+    int yw=label_w("是(Y)",1);
+    label(bx1+(96-yw)/2,by+8,"是(Y)",accentInk,1);
+    ui_border_rect(bx2,by,96,38,UI_CONTROL_RADIUS,WHITE,UI_FIELD);
+    int nw=label_w("否(N)",1);
+    label(bx2+(96-nw)/2,by+8,"否(N)",INK,1);
+}
 static void place_dialog(void){
     dialogX=(sw-REC_W)/2;dialogY=(sh-REC_H)/2;
     askReady=dialogDrag=drag=viewer=0;dam_clear();refresh=1;
@@ -1895,7 +2025,8 @@ static void render(void){
     if(volmenu)render_volmenu();
     if(toast_on())render_toast();
     if(swActive)render_switcher();
-    if(askFor)render_ask();
+    if(uacOpen)render_uac();
+    else if(askFor)render_ask();
     else if(msgOpen)render_message();
     draw_ime_overlay();
     if(damOn)set_clip(canvas,0,0,0,0,0);
@@ -1907,7 +2038,7 @@ static void finish_focus(int except){
         if(id!=except && win[id].visible){focus=id;break;}
     }
 }
-static void open_window(int i){
+static void open_window_now(int i){
     if(st.ask&(1u<<i))return;
     if(!st.proc[i].alive){
         if(call(CONTROL,ACTION(i,START)))return;
@@ -1920,6 +2051,21 @@ static void open_window(int i){
     for(int k=0;k<ORDER_N;k++)if(order[k]!=i)order[n++]=order[k];
     order[ORDER_N-1]=i;
     focus=i;refresh=1;
+}
+static void open_window(int i){
+    if(st.ask&(1u<<i))return;
+    // Preloaded fixed system apps requiring administrator rights must pass a
+    // UAC-style consent once per launch. Clicks inside the window, focusing,
+    // moving or resizing it call open_window() too, but an instance that was
+    // already granted admin rights must not be challenged again.
+    if(i>0 && i<PKG_SLOT0 && i!=4 && i!=9 && st.proc[i].alive && st.privReq[i]==PRIV_ADMIN && st.priv[i]!=PRIV_ADMIN){
+        if(call(UACASK,i)==1){
+            uacPendingOpen=i;
+            refresh=1;
+            return;
+        }
+    }
+    open_window_now(i);
 }
 // A first frame publishes a window. Minimized windows stay in the dock.
 static void sync_apps(void){
@@ -2229,7 +2375,8 @@ void app(void){
     if(st.wm.init)layout_windows(sw,sh,scale_for(sw,sh));
     else layout_windows(WIDTH,HEIGHT,1024);
     wmSeen=0;save_wm();
-            unsigned old=0,sec=~0u,desktopSeen=~0u,pkgSeen=~0u;
+            unsigned old=0,desktopSeen=~0u,pkgSeen=~0u;
+    char shownClk[16]={0},shownYear[16]={0};
     refresh=1;
     for(;;){
         call(QUERY,(u32)&st);
@@ -2241,6 +2388,13 @@ void app(void){
         }
         sync_apps();
         save_wm();
+        if(!uacOpen && !locked){
+            UacRequest uq;
+            for(unsigned k=0;k<sizeof uq;k++)((u8*)&uq)[k]=0;
+            if(call(UACQUERY,(u32)&uq)==1 && uq.active){
+                uacReq=uq;uacOpen=1;uacReady=0;dam_clear();refresh=1;
+            }
+        }
         if(locked && !lockWas){lockWas=1;lockAt=st.uptime;refresh=1;}
         else if(!locked)lockWas=0;
         if(desktopSeen!=st.proc[8].updates){
@@ -2262,6 +2416,21 @@ void app(void){
             if(!call(CLOCK,(u32)&clk))clkOk=1;
             lastClk=st.uptime;
             if(locked)refresh=1;
+            else{
+                /* The shell only shows HH:MM and the date. Repaint the status
+                 * capsule when that text actually changes, not on every clock
+                 * tick: a 1 Hz full-desktop recomposition is what kept the
+                 * compositor busy while the system was otherwise idle. */
+                char tb[16],yr[16];clock_text(tb,0);year_text(yr);
+                int ch=0;
+                for(int k=0;k<16;k++)if(tb[k]!=shownClk[k] || yr[k]!=shownYear[k]){ch=1;break;}
+                if(ch){
+                    for(int k=0;k<16;k++){shownClk[k]=tb[k];shownYear[k]=yr[k];}
+                    int sx=status_x(),sy=status_y();
+                    dam_add(sx-6,sy-6,STATUS_W+12,STATUS_H+12);
+                    refresh=1;
+                }
+            }
         }
         if(st.screenW && (st.screenW!=(unsigned)sw || st.screenH!=(unsigned)sh)){
             int oldW=sw,oldH=sh;
@@ -2306,7 +2475,6 @@ void app(void){
             if(animKind[i])refresh=1;
             win[i].seen=st.proc[i].updates;
         }
-        if(sec!=st.uptime/100){sec=st.uptime/100;refresh=1;}
         if(locked && st.uptime-lockAt<15)refresh=1;
         if(toast_on())refresh=1;
         if(swActive){if(st.uptime-swAt>30)swActive=0;else refresh=1;}
@@ -2318,6 +2486,31 @@ void app(void){
         int rclicked=(m&0x2000000) && !(old&0x2000000);
         // Consume input here before it reaches the underlying application.
         // A queued click or keystroke must not confirm an unseen dialog.
+        if(uacOpen && !locked){
+            int allow=-1;
+            if(uacReady && clicked){
+                if(uac_hit_yes(mx,my))allow=1;
+                else if(uac_hit_no(mx,my))allow=0;
+            }
+            while((key=call(KEY,0))){
+                if(!uacReady || allow>=0)continue;
+                if(key==10 || key==13 || key=='y' || key=='Y')allow=1;
+                else if(key==27 || key=='n' || key=='N')allow=0;
+            }
+            for(int n=0;n<16 && call(WHEELDELTA,0);n++){}
+            if(allow>=0){
+                unsigned slot=uacReq.slot;
+                uac_resp(slot,allow?1u:0u);
+                int op=uacPendingOpen;uacPendingOpen=-1;
+                uacOpen=uacReady=0;
+                call(QUERY,(u32)&st);
+                if(allow && op>=0 && op==(int)slot)open_window_now(op);
+                refresh=1;old=m;continue;
+            }
+            if(refresh){cursor(0);dam_clear();render();cursor(1);show(0,0,sw,sh);refresh=0;uacReady=1;}
+            else if(old!=m){cursor(1);show_cursor(px,py);show_cursor(mx,my);}
+            old=m;call(WAIT,0);continue;
+        }
         if((askFor || msgOpen) && !locked){
             int choice=REC_NONE;
             if(askReady && clicked){
@@ -2481,29 +2674,33 @@ void app(void){
             continue;
         }
         int h=dock_hover(mx,my);
-        if(hover!=h){hover=h;refresh=1;}
-        if(start_hover(mx,my)!=start_hover(px,py))refresh=1;
+        if(hover!=h){hover=h;refresh=1;dam_add(0,dock_top_y()-52,sw,sh-(dock_top_y()-52));}
+        if(start_hover(mx,my)!=start_hover(px,py)){refresh=1;dam_add(0,dock_top_y()-52,sw,sh-(dock_top_y()-52));}
         {
-            char tb[16],yr[8];clock_text(tb,0);year_text(yr);
+            char tb[16],yr[16];clock_text(tb,0);year_text(yr);
             int rx=status_year_right();
             int tw=label_w(tb,1),yw=label_w(yr,0);
             int cw=tw>yw?tw:yw;
             int nx,nw,vx,vw;status_net_rect(&nx,&nw);status_vol_rect(&vx,&vw);
             int sy=status_y();
-            if(statusHot!=hit(mx,my,rx-cw-4,sy+4,cw+12,STATUS_H-8)
+            int ix,iy,iw,ih;ime_rect(&ix,&iy,&iw,&ih);
+            int sc=statusHot!=hit(mx,my,rx-cw-4,sy+4,cw+12,STATUS_H-8)
                || netHot!=hit(mx,my,nx,sy+4,nw,STATUS_H-8)
                || volHot!=hit(mx,my,vx,sy+4,vw,STATUS_H-8)
-               || sliverHot!=hit(mx,my,desktop_hit_x(),sy+4,34,STATUS_H-8))refresh=1;
-            int ix,iy,iw,ih;ime_rect(&ix,&iy,&iw,&ih);
-            if(imeHot!=hit(mx,my,ix,iy,iw,ih))refresh=1;
+               || sliverHot!=hit(mx,my,desktop_hit_x(),sy+4,34,STATUS_H-8)
+               || imeHot!=hit(mx,my,ix,iy,iw,ih);
+            if(sc){dam_add(status_x()-6,sy-6,STATUS_W+12,STATUS_H+12);refresh=1;}
         }
         for(int i=0;i<dockCount;i++){
             int diff=(i==hover?7:0)-lift[i];
-            if(diff){lift[i]+=clamp(diff,-2,2);refresh=1;}
+            if(diff){lift[i]+=clamp(diff,-2,2);refresh=1;dam_add(0,dock_top_y()-52,sw,sh-(dock_top_y()-52));}
         }
         if(focus && old!=m){
             Window *p=win+focus;
-            if(p->visible && (title_control(p,mx,my)||title_control(p,px,py)))refresh=1;
+            if(p->visible && (title_control(p,mx,my)||title_control(p,px,py))){
+                dam_add(win_x(p)+win_w(p)-150,win_y(p)-2,154,52);
+                refresh=1;
+            }
         }
         if(startOpen && (startAt>st.uptime-20 || startClose))refresh=1;
         if(startOpen && !startClose && startQuery[0] && (st.uptime/50)%2!=(startAt/50)%2)refresh=1;
@@ -2572,7 +2769,7 @@ void app(void){
             // rectangle of the animated window instead of the whole desktop.
             // Use the last rendered bounds, since a slow frame can skip ticks.
             static int oldAnim,ax,ay,bx,by;
-            int full=locked || viewer || askFor || msgOpen || powerMenu || swActive;
+            int full=locked || viewer || uacOpen || askFor || msgOpen || powerMenu || swActive;
             if(full)dam_clear();
             int active=0;
             if(!full && !drag && !startOpen && !panel && !topmenu && !netmenu && !volmenu && hover<0 && !toast_on()){

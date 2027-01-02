@@ -118,9 +118,13 @@ static void browse(int group){
     artNext=0;gallery=1;category=group;detail=-1;offset=matches=0;notice=0;
     for(int j=0;j<CATALOG_COUNT;j++){
         const Listing *a=catalog+j;
-        if(group>=0 ? (!group || group==a->group) :
-           (prefix(a->id,query) || contains(a->title,query) || contains(artTitle(a),query) || contains(a->alias,query) ||
-            contains(a->desc,query) || contains(groups[a->group],query)))visible[matches++]=j;
+        if(group==0){
+            // “已适配”只列出当前兼容层确实提供安装入口的命令行程序。
+            if(a->mode==TRY_INSTALL || a->mode==VERIFIED)visible[matches++]=j;
+        }else if(group>0){
+            if(group==a->group)visible[matches++]=j;
+        }else if(prefix(a->id,query) || contains(a->title,query) || contains(artTitle(a),query) || contains(a->alias,query) ||
+            contains(a->desc,query) || contains(groups[a->group],query))visible[matches++]=j;
     }
 }
 static int installed(const char *id){
@@ -132,6 +136,8 @@ static int installed(const char *id){
 }
 static int queued,typed,busy,selected,found,page,saveOnly;
 static u32 received,last,id,upload,staged,checksum,chunk,discard;
+static int streamed,trailerGot;
+static u32 trailer,busyStart,speedTime,speedBytes,speedKB;
 static FsReq disk;
 static char debName[28],program[24];
 static u32 debVol,debNode,debSize;
@@ -161,6 +167,7 @@ static void header(char mode,const char *s){
     }
     q.data[n++]='\n';q.size=n;q.vol=STORE_SEND;
     received=upload=staged=chunk=discard=0;checksum=~0u;
+    streamed=trailerGot=trailer=0;
 }
 static void from_disk(void){
     if(artSlot>=0){waiting=-3;return;}
@@ -179,7 +186,8 @@ static void from_disk(void){
         q.size+=sizeof(AppArt);
     }
     if((int)call(STORE_ACTION,(u32)&q)<0){notice="解包服务不可用";return;}
-    installing=busy=1;saveOnly=0;selected=0;last=call(TIME,0);
+    installing=busy=1;saveOnly=0;selected=0;last=busyStart=call(TIME,0);
+    speedTime=speedBytes=speedKB=0;
     notice="正在解包并检查共享库…";
 }
 static void send_chunk(void){
@@ -201,8 +209,9 @@ static void request(int k,int save){
         artNext=0;found=page=0;
         for(int i=CATALOG_COUNT;i<CATALOG_COUNT+40;i++){artRetry[i]=0;artCache[i].magic=0;}
     }
-    selected=k;received=0;busy=1;last=call(TIME,0);
-    notice=k<0?"正在查询 Debian 软件源…":"正在下载并校验软件包…";
+    selected=k;received=0;busy=1;last=busyStart=call(TIME,0);
+    speedTime=speedBytes=speedKB=0;
+    notice=k<0?"正在查询 Debian 软件源…":save?"正在连接国内软件源…":"正在获取软件包与依赖…";
 }
 static void fetch_art(void){
     u32 now=call(TIME,0);
@@ -241,6 +250,67 @@ static void fetch_art(void){
     int pending=waiting;waiting=-2;
     if(pending==-3)from_disk();else if(pending>=-1)request(pending,waitingSave);
 }
+static int progress_pct(void){
+    if(received<=16 || !reply.size)return 0;
+    u32 done=received-16,size=reply.size;
+    if(done>=size)return 100;
+    u32 denom=size/100+1;
+    int pct=(int)(done/denom);
+    return pct>=100?99:pct;
+}
+static int bput(char *b,int n,const char *s){
+    while(*s && n<100)b[n++]=*s++;
+    return n;
+}
+static int bnum(char *b,int n,unsigned v){
+    char t[12];int k=0;
+    do{t[k++]=(char)('0'+v%10);v/=10;}while(v);
+    while(k && n<100)b[n++]=t[--k];
+    return n;
+}
+static int bsize(char *b,int n,u64 bytes){
+    if(bytes>=1048576ULL){
+        unsigned t=(unsigned)((bytes*10ULL+524288ULL)>>20);
+        n=bnum(b,n,t/10);b[n++]='.';b[n++]=(char)('0'+t%10);
+        return bput(b,n," MiB");
+    }
+    unsigned k=(unsigned)((bytes+1023ULL)>>10);
+    if(!k)k=1;
+    n=bnum(b,n,k);
+    return bput(b,n," KiB");
+}
+static const char *busy_note(void){
+    static char b[112];int n=0;
+    u32 now=call(TIME,0);
+    if(received<=16 || !reply.size){
+        unsigned waited=(now>=busyStart?now-busyStart:0)/100;
+        n=bput(b,n,installing?"正在国内镜像获取并解析依赖… ":"正在连接国内软件源… ");
+        n=bnum(b,n,waited);n=bput(b,n,"s");
+        b[n]=0;return b;
+    }
+    n=bput(b,n,"下载中 ");n=bnum(b,n,(unsigned)progress_pct());n=bput(b,n,"%  ·  ");
+    u64 done=received>16?(u64)(received-16):0;
+    if(done>reply.size)done=reply.size;
+    n=bsize(b,n,done);n=bput(b,n," / ");n=bsize(b,n,reply.size);n=bput(b,n,"  ·  ");
+    if(speedKB>=1024){
+        unsigned t=speedKB*10/1024;
+        n=bnum(b,n,t/10);b[n++]='.';b[n++]=(char)('0'+t%10);n=bput(b,n," MiB/s");
+    }else{
+        n=bnum(b,n,speedKB);n=bput(b,n," KiB/s");
+    }
+    b[n]=0;return b;
+}
+static void progress_sample(void){
+    if(received<=16)return;
+    u32 now=call(TIME,0),bytes=received-16;
+    if(!speedTime){speedTime=now;speedBytes=bytes;return;}
+    u32 dt=now-speedTime;
+    if(dt>=20){
+        u32 delta=bytes>=speedBytes?bytes-speedBytes:0;
+        speedKB=(delta*100u)/(dt*1024u);
+        speedTime=now;speedBytes=bytes;
+    }
+}
 static void receive(void){
     q.vol=STORE_RECEIVE;
     int n=(int)call(STORE_ACTION,(u32)&q);
@@ -252,6 +322,8 @@ static void receive(void){
         if(received<16){
             ((u8 *)&reply)[received++]=q.data[j];
             if(received==16){
+                streamed=0;trailerGot=0;trailer=0;
+                if(reply.status&0x100){streamed=1;reply.status&=~0x100;}
                 if(reply.status==10 && saveOnly && reply.size>sizeof(AppArt)){
                     reply.status=0;packageArt.magic=0;disk.flags=2;
                 }else disk.flags=0;
@@ -266,26 +338,32 @@ static void receive(void){
             }
             continue;
         }
-        if(received>=16+reply.size)return;
-        u8 v=q.data[j];checksum^=v;
-        for(int b=0;b<8;b++)checksum=(checksum>>1)^((checksum&1)?0xedb88320u:0);
-        if(saveOnly && disk.flags==2 && received-16<sizeof(AppArt)){
-            ((u8*)&packageArt)[received++-16]=v;continue;
-        }
-        if(!reply.status && (saveOnly || selected>=0)){
-            if(!discard){
-                disk.data[chunk++]=v;
-                if(chunk==sizeof disk.data || received+1==16+reply.size){
-                    disk.count=received+1-16-chunk-(disk.flags==2?sizeof(AppArt):0);disk.size=chunk;
-                    if(call(FSWRITE,(u32)&disk))discard=1;
-                    chunk=0;
-                }
+        if(received<16+reply.size){
+            u8 v=q.data[j];checksum^=v;
+            for(int b=0;b<8;b++)checksum=(checksum>>1)^((checksum&1)?0xedb88320u:0);
+            if(saveOnly && disk.flags==2 && received-16<sizeof(AppArt)){
+                ((u8*)&packageArt)[received++-16]=v;continue;
             }
-        }else reply.data[received-16]=v;
-        received++;
+            if(!reply.status && (saveOnly || selected>=0)){
+                if(!discard){
+                    disk.data[chunk++]=v;
+                    if(chunk==sizeof disk.data || received+1==16+reply.size){
+                        disk.count=received+1-16-chunk-(disk.flags==2?sizeof(AppArt):0);disk.size=chunk;
+                        if(call(FSWRITE,(u32)&disk))discard=1;
+                        chunk=0;
+                    }
+                }
+            }else reply.data[received-16]=v;
+            received++;
+            continue;
+        }
+        if(streamed && trailerGot<4){
+            ((u8*)&trailer)[trailerGot++]=q.data[j];
+        }
     }
-    if(received<16 || received<16+reply.size){busy=1;return;}
-    if(~checksum!=reply.crc || discard){
+    progress_sample();
+    if(received<16 || received<16+reply.size || (streamed && trailerGot<4)){busy=1;return;}
+    if(~checksum!=(streamed?trailer:reply.crc) || discard){
         if(staged)call(FSDELETE,(u32)&disk);
         notice=discard?"个人盘空间不足或无法写入":"传输校验失败，请重试";return;
     }
@@ -297,9 +375,11 @@ static void receive(void){
         missing[k]=0;notice=missing;return;
     }
     if(reply.status){
-        notice=reply.status==6?"当前软件源暂无此包":reply.status==7?"厂商下载不可用，请稍后重试":reply.status==2?"该包缺少兼容的 x86-64 主程序":
+        notice=reply.status==6?"当前软件源暂无此包":reply.status==7?"厂商下载不可用，请稍后重试":
+               reply.status==9?"此程序未适配：当前兼容层仅支持命令行应用":
+               reply.status==2?"此软件包不包含可兼容的 x86-64 主程序":
                reply.status==4?"空间不足或软件包超出限制":
-               reply.status==3?"软件源校验失败，已停止安装":"无法连接 Debian，请检查网络和代理";
+               reply.status==3?"软件源校验失败，已停止安装":"无法连接国内镜像，请检查网络和代理";
         return;
     }
     if(saveOnly){
@@ -307,7 +387,11 @@ static void receive(void){
         while(*s)disk.name[j++]=*s++;
         for(int k=0;k<5;k++)disk.name[j+k]=".deb"[k];
         if(disk.flags==2)reply.size-=sizeof(AppArt);
-        disk.flags=0;memcpy(disk.data,&packageArt,sizeof(AppArt));
+        disk.flags=0;
+        if(packageArt.magic!=ART_MAGIC && detail>=0 && artCache[detail].magic==ART_MAGIC)
+            memcpy(&packageArt,&artCache[detail],sizeof(AppArt));
+        if(packageArt.magic!=ART_MAGIC)packageArt.magic=0;
+        memcpy(disk.data,&packageArt,sizeof(AppArt));
         disk.vol=STORE_PUBLISH;
         if((int)call(STORE_ACTION,(u32)&disk)<0){
             call(FSDELETE,(u32)&disk);notice="文件已存在或个人盘不可写";return;
@@ -323,7 +407,7 @@ static void receive(void){
         for(int j=0;j<found;j++){
             results[j].id[22]=results[j].version[23]=results[j].summary[47]=0;
         }
-        notice=found?"安装时自动解析并补齐共享库":"没有匹配的软件包";
+        notice=found?"安装时自动从国内镜像补齐共享库":"没有匹配的软件包";
     }else{
         int j=0;const char *s=installing?program:results[selected].id;
         while(*s)disk.name[j++]=*s++;
@@ -352,7 +436,7 @@ static const char *vendor(const Listing *a){
     return "腾讯";
 }
 static const char *support(const Listing *a){
-    return a->mode==VERIFIED?"已验证":a->mode==VENDOR?"仅下载":a->mode==PACKAGE_ONLY?"未适配":"可试装";
+    return a->mode==VERIFIED?"已验证":a->mode==VENDOR?"仅下载":a->mode==PACKAGE_ONLY?"未适配":"可安装";
 }
 static void gallery_page(void){
     if(detail>=0){
@@ -365,13 +449,21 @@ static void gallery_page(void){
         const char *keys[]={"来源","包名","兼容性"};
         const char *values[]={vendor(a),a->id,support(a)};
         for(int j=0;j<3;j++){label(200,169+j*34,keys[j],MUTED,0);label(303,169+j*34,values[j],INK,0);}
-        label(200,282,a->mode==VENDOR?"仅保存厂商安装包，当前不支持运行。":
-              a->mode==PACKAGE_ONLY?"此应用可能需要额外桌面组件，可下载或尝试安装。":
-              "安装时检查共享库，缺失的库会从 Debian 下载。",MUTED,0);
+        int canInstall=a->mode==VERIFIED || a->mode==TRY_INSTALL;
+        label(200,282,a->mode==VENDOR?"官方桌面应用尚未适配，仅提供 .deb 下载，不可安装运行。":
+              a->mode==PACKAGE_ONLY?"此应用未适配：当前兼容层仅支持命令行程序，仅保留 .deb 下载。":
+              "安装时自动从国内 Debian 镜像补齐所需共享库。",MUTED,0);
         button(200,335,145,busy && saveOnly?"下载中":"下载 .deb",0xe9f2fc,ACCENT);
-        if(a->mode!=VENDOR)button(357,335,142,installed(a->id)?"查看已安装":busy?"安装中":a->mode==VERIFIED?"安装":"尝试安装",ACCENT,WHITE);
-        if(busy && received>16 && reply.size)box(201,384,(received-16)/(reply.size/548+1),4,2,ACCENT);
-        label(200,411,notice?notice:"下载目录   /home/Downloads",MUTED,0);
+        if(canInstall)button(357,335,142,installed(a->id)?"查看已安装":busy?"安装中":a->mode==VERIFIED?"安装":"安装",ACCENT,WHITE);
+        if(busy){
+            box(200,380,548,6,3,0xd8e3ef);
+            if(received>16 && reply.size){
+                int pw=progress_pct()*548/100;
+                if(pw>548)pw=548;if(pw>0)box(200,380,pw,6,3,ACCENT);
+            }
+            label(200,393,busy_note(),MUTED,0);
+            label(200,414,notice?notice:"",MUTED,0);
+        }else label(200,411,notice?notice:"下载目录   /home/Downloads",MUTED,0);
         return;
     }
     label(193,18,category<0?"搜索结果":"发现应用",INK,2);
@@ -392,7 +484,7 @@ static void gallery_page(void){
         box(x,y+1,184,140,11,0xe3e8ef);
         box(x,y,184,139,11,0xf6f8fb);
         tile_icon(a,x+14,y+13);
-        label(x+111,y+20,support(a),a->mode==VERIFIED?0x087960:MUTED,0);
+        label(x+111,y+20,support(a),a->mode==VERIFIED?0x087960:a->mode==TRY_INSTALL?0x2563a6:0xa0601c,0);
         label(x+14,y+64,artTitle(a),INK,label_w(artTitle(a),1)>155?0:1);
         label(x+14,y+95,artDesc(a,133),MUTED,0);
         lib_icon(x+152,y+96,IL_ANGLE_RIGHT,20,MUTED);
@@ -408,7 +500,10 @@ static void gallery_click(int x,int y){
         if(hit(x,y,187,12,110,44)){detail=-1;return;}
         int save=hit(x,y,200,335,145,34);
         const Listing *a=catalog+detail;
-        if(!save && (a->mode==VENDOR || !hit(x,y,357,335,142,34)))return;
+        if(!save){
+            if(a->mode!=TRY_INSTALL && a->mode!=VERIFIED)return;
+            if(!hit(x,y,357,335,142,34))return;
+        }
         if(!save && installed(a->id)){tab=1;first=0;refresh();return;}
         if(!save && a->mode==VERIFIED && sourceOK){
             q.vol=STORE_ADD;memcpy(q.name,"hello.elf",10);
@@ -450,6 +545,13 @@ static void online(void){
             label(358,y+12,"Linux  ·  腾讯官网",MUTED,0);
             label(266,y+38,"仅下载，暂不支持运行",0xa0601c,0);
             button(622,y+19,130,busy && selected==page+i?"下载中":"下载 .deb",ACCENT,WHITE);
+            if(busy && selected==page+i){
+                box(622,y+57,130,3,1,0xd8e3ef);
+                if(received>16 && reply.size){
+                    int pw=progress_pct()*130/100;if(pw>130)pw=130;
+                    if(pw>0)box(622,y+57,pw,3,1,ACCENT);
+                }
+            }
             continue;
         }
         const char *title=art->magic==ART_MAGIC && art->title[0] && label_w(art->title,1)<260?art->title:r->id;
@@ -470,10 +572,16 @@ static void online(void){
         button(547,y+19,107,busy && saveOnly && selected==page+i?"下载中":"下载 .deb",0xf1f5fc,ACCENT);
         button(661,y+19,91,exists?"已安装":busy && !saveOnly && selected==page+i?"下载中":"安装",
                exists?0xeaf0ff:ACCENT,exists?ACCENT:WHITE);
-        if(busy && selected==page+i && received>16 && reply.size)
-            box(saveOnly?547:661,y+57,(received-16)/(reply.size/91+1),3,1,ACCENT);
+        if(busy && selected==page+i){
+            int bx=saveOnly?547:661,bw=saveOnly?107:91;
+            box(bx,y+57,bw,3,1,0xd8e3ef);
+            if(received>16 && reply.size){
+                int pw=progress_pct()*bw/100;if(pw>bw)pw=bw;
+                if(pw>0)box(bx,y+57,pw,3,1,ACCENT);
+            }
+        }
     }
-    label(195,418,notice?notice:"Linux amd64   /   Debian main",MUTED,0);
+    label(195,418,busy?busy_note():notice?notice:"Linux amd64   /   国内 Debian 镜像",MUTED,0);
     if(page)button(598,412,80,"上一页",WHITE,ACCENT);
     if(page+4<found)button(688,412,80,"下一页",WHITE,ACCENT);
 }

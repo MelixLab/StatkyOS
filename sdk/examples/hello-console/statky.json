@@ -1,0 +1,10 @@
+{
+  "id": "sdk.hello.console",
+  "name": "Hello SDK Console",
+  "version": "1.0.0",
+  "type": "console",
+  "icon": 3,
+  "privilege": "user",
+  "permissions": ["time"],
+  "entry": "src/main.c"
+}

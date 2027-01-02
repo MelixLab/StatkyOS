@@ -17,9 +17,10 @@ $g.TextRenderingHint='AntiAlias'
 $fmt=[Drawing.StringFormat]::GenericTypographic
 $fmt.FormatFlags=$fmt.FormatFlags -bor [Drawing.StringFormatFlags]::MeasureTrailingSpaces
 $asciiFont=[Drawing.Font]::new('Consolas',16,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
-$cjkFont=[Drawing.Font]::new('Noto Sans SC',16,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
 if($asciiFont.Name -ne 'Consolas'){throw 'Consolas is required'}
-if($cjkFont.Name -notlike 'Noto Sans SC*'){throw 'Noto Sans SC is required'}
+$pfc=[Drawing.Text.PrivateFontCollection]::new()
+$pfc.AddFontFile((Resolve-Path "$PWD\resources\fonts\HarmonyOS_Sans_SC_Regular.ttf").Path)
+$cjkFont=[Drawing.Font]::new($pfc.Families[0],16,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)
 foreach($code in $chars){
     $g.Clear([Drawing.Color]::Black)
     $s=[string][char]$code
@@ -32,5 +33,5 @@ foreach($code in $chars){
         }
     }
 }
-$writer.Dispose(); $asciiFont.Dispose(); $cjkFont.Dispose(); $g.Dispose(); $bmp.Dispose()
-Write-Host "$($chars.Count) glyphs, Consolas + Noto Sans SC mono atlas"
+$writer.Dispose(); $asciiFont.Dispose(); $cjkFont.Dispose(); $pfc.Dispose(); $g.Dispose(); $bmp.Dispose()
+Write-Host "$($chars.Count) glyphs, Consolas ASCII + HarmonyOS Sans SC CJK mono atlas"

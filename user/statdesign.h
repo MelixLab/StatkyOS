@@ -82,15 +82,23 @@ static u32 sk_mica_sample(int sx,int sy,u32 *wall){
 // Frosted translucent capsule used by the floating dock and status island.
 static void sk_glass_panel(int x,int y,int w,int h,int r,int fillAlpha,u32 border){
     if(w<4 || h<4)return;
-    // Always paint the whole capsule into the offscreen canvas. Suspending the
-    // dirty-rect clip prevents partial repaint bands from freezing slices of
-    // the glass at different animation frames (the present step still uploads
-    // only the damaged rectangle).
+    // The backdrop is sampled from the wallpaper layer, so the glass result is
+    // deterministic per pixel. When a partial damage band is being recomposed
+    // only fill pixels inside that band: hover-only updates (dock lift, status
+    // hotspots) then cost a small strip instead of the whole capsule.
     int savedClip=clipOn;clipOn=0;
+    int i0=0,i1=w,j0=0,j1=h;
+    if(savedClip && pixels==clipBase){
+        int a=clipX0-x;if(a>i0)i0=a;
+        a=clipX1-x;if(a<i1)i1=a;
+        a=clipY0-y;if(a>j0)j0=a;
+        a=clipY1-y;if(a<j1)j1=a;
+    }
+    if(i1<=i0 || j1<=j0){clipOn=savedClip;return;}
     const u32 *wallpaper=(const u32*)BACK;
-    for(int j=0;j<h;j++){
+    for(int j=j0;j<j1;j++){
         int dy=j<h/2?j:h-1-j;
-        for(int i=0;i<w;i++){
+        for(int i=i0;i<i1;i++){
             int sx=x+i,sy=y+j;
             int dx=i<w/2?i:w-1-i;
             int cov=(dx>=r || dy>=r)?256:sk_sq_cov(dx,dy,r);

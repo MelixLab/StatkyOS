@@ -59,8 +59,15 @@ static FsReq preq;
 static int propVol,propInode,propType,propSize,propBlocks,propFlags;
 static unsigned propOwnerUid,propRole,propMode;
 static char propName[28],propPath[64],propOwner[16];
+static int propTab,propSigLoaded;
+static SigQuery propSig;
+static int sigDetailOpen,certOpen,certTab,sigSel,sigDetailTab,sigAdvSel;
 #define PROP_W 580
 #define PROP_H 420
+#define SIGD_W 468
+#define SIGD_H 536
+#define CERT_W 468
+#define CERT_H 536
 #define MENU_W 168
 #define MENU_ROW 32
 #define MENU_TOP 6
@@ -612,6 +619,10 @@ static int prop_can_take(void){
 }
 static const char *prop_type_name(void){
     if(propType==FS_DIR)return "文件夹";
+    if(ends(propName,".stx"))return "应用程序";
+    if(ends(propName,".deb"))return "Debian 软件包";
+    if(ends(propName,".elf"))return "Linux ELF";
+    if(ends(propName,".html")||ends(propName,".htm"))return "HTML 文档";
     if(ends(propName,".exe"))return "应用程序";
     if(ends(propName,".sys")||ends(propName,".dll"))return "系统文件";
     return "文本文档";
@@ -629,7 +640,8 @@ static int load_prop_attr(void){
 }
 static void open_prop(int i){
     if(i<0 || i>=count)return;
-    propOpen=1;propMsg=0;propErr=0;menu=0;
+    propOpen=1;propMsg=0;propErr=0;menu=0;propTab=0;propSigLoaded=0;
+    sigDetailOpen=0;certOpen=0;certTab=2;sigSel=0;sigDetailTab=0;sigAdvSel=0;
     propVol=vol;propInode=(int)list[i].inode;
     if(load_prop_attr()<0){propOpen=0;error=3;}
 }
@@ -686,6 +698,418 @@ static void value_row(int x,int y,const char *s,int maxw,u32 color){
     int w=text_w(s,15,8);
     label(x-w,y,s,color,0);
 }
+static void load_prop_sig(void){
+    if(propSigLoaded)return;
+    for(unsigned k=0;k<sizeof propSig;k++)((u8*)&propSig)[k]=0;
+    propSig.vol=(unsigned)propVol;propSig.inode=(unsigned)propInode;
+    propSig.result=-1;
+    int rc=sig_query(&propSig);
+    if(rc)propSig.result=-1;
+    if(sigSel<0 || (unsigned)sigSel>=propSig.count)sigSel=0;
+    propSigLoaded=1;
+}
+static void draw_clipped(int x,int y,const char *s,int maxw,u32 color){
+    if(text_w(s,15,8)<=maxw){label(x,y,s,color,0);return;}
+    char buf[96];int bn=0,w=0;
+    while(*s && bn<88){
+        u8 c=(u8)*s;int cl=1;
+        if((c&0xe0)==0xc0)cl=2;else if((c&0xf0)==0xe0)cl=3;else if((c&0xf8)==0xf0)cl=4;
+        int cw=c>=0x80?15:8;
+        if(w+cw+24>maxw)break;
+        for(int k=0;k<cl && s[k];k++)buf[bn++]=s[k];
+        s+=cl;w+=cw;
+    }
+    buf[bn++]='.';buf[bn++]='.';buf[bn++]='.';buf[bn]=0;
+    label(x,y,buf,color,0);
+}
+static const char *sig_state_label(unsigned st){
+    return st==SIGSTATUS_TRUSTED?"受信任":st==SIGSTATUS_UNKNOWN?"自签名":st==SIGSTATUS_INVALID?"签名无效":"无签名";
+}
+static u32 sig_state_color(unsigned st){
+    return st==SIGSTATUS_TRUSTED?0x0058a6:st==SIGSTATUS_INVALID?0xc32943:st==SIGSTATUS_UNKNOWN?0xa15a00:DIM;
+}
+static void draw_general_tab(int x,int y,int rx){
+    char val[96];
+    int ly=y+124;
+    label(x+24,ly,"类型",DIM,0);value_row(rx,ly,prop_type_name(),360,INK);ly+=23;
+    label(x+24,ly,"位置",DIM,0);value_row(rx,ly,propPath,380,INK);ly+=23;
+    label(x+24,ly,"大小",DIM,0);
+    if(propType==FS_DIR){value_row(rx,ly,"-",360,INK);}
+    else{
+        char *q=val;
+        if(propSize<1024){q=putnum(q,(unsigned)propSize);q=putstr(q," 字节");}
+        else{
+            unsigned t=((unsigned)propSize*10u+512u)/1024u;
+            q=putnum(q,t/10);*q++='.';q=putnum(q,t%10);q=putstr(q," KiB");
+            *q++=' ';*q++='(';q=putnum(q,(unsigned)propSize);q=putstr(q," 字节)");q=putstr(q,"");
+        }
+        *q=0;value_row(rx,ly,val,380,INK);
+    }
+    ly+=23;
+    label(x+24,ly,"占用空间",DIM,0);
+    {
+        unsigned kb=((unsigned)propBlocks*512u+1023u)/1024u;
+        char *q=putnum(val,kb);q=putstr(q," KiB");*q=0;
+        value_row(rx,ly,val,360,INK);
+    }
+    ly+=23;
+    label(x+24,ly,"所有者",DIM,0);
+    {
+        char *q=putstr(val,propOwner);q=putstr(q,"（");q=putstr(q,role_label(propRole));q=putstr(q,"）");*q=0;
+        value_row(rx,ly,val,380,INK);
+    }
+    box(x+20,y+242,PROP_W-40,1,0,LINE);
+    int can=prop_can_chmod();
+    label(x+24,y+252,"权限",INK,1);
+    if(!can)label(x+72,y+254,propFlags&IF_PROTECTED?"受系统保护":"只读查看",DIM,0);
+    const char *cl[]={"读","写","删除"};
+    int cbx[3]={x+150,x+222,x+294};
+    int oy=y+276,ty=y+304;
+    label(x+24,oy+3,"所有者",DIM,0);
+    label(x+24,ty+3,"其他用户",DIM,0);
+    for(int col=0;col<3;col++){
+        unsigned bit=col==0?FM_READ:col==1?FM_WRITE:FM_DELETE;
+        draw_perm_check(cbx[col],oy,(propMode&bit)!=0,can);
+        label(cbx[col]+24,oy+3,cl[col],can?INK:0x8b96a8,0);
+        draw_perm_check(cbx[col],ty,(propMode&(bit<<4))!=0,can);
+        label(cbx[col]+24,ty+3,cl[col],can?INK:0x8b96a8,0);
+    }
+    if(propMsg){
+        const char *m=propMsg==1?"已取得所有权，现在可以修改权限或删除。":
+                      propMsg==3?"权限已更新。":"操作被拒绝：权限不足。";
+        draw_clipped(x+24,y+336,m,PROP_W-48,propErr?0xc32943:0x0f7b0f);
+    }else if(propFlags&IF_PROTECTED){
+        draw_clipped(x+24,y+336,"受系统保护：管理员需先取得所有权才能修改。",PROP_W-48,0x9a6700);
+    }
+    // Bottom buttons on the General tab.
+    int take=prop_can_take();
+    box(x+24,y+366,172,36,10,take?BLUE:0xeef2fa);
+    if(take)label(x+24+28,y+374,"取得所有权",WHITE,1);
+    else label(x+24+ (myRole>=ROLE_ADMIN?30:22),y+374,myRole>=ROLE_ADMIN?"已拥有所有权":"需要管理员权限",myRole>=ROLE_ADMIN?DIM:0x8b96a8,0);
+}
+static void draw_cert_icon(int,int,int,int);
+static void draw_sig_tab(int x,int y){
+    load_prop_sig();
+    int px=x+24,pw=PROP_W-48;
+    if(propSig.result<0){
+        box(px,y+126,pw,48,10,0xfdf1f2);
+        label(px+16,y+136,"无法读取数字签名信息",0xc32943,1);
+        draw_clipped(px+16,y+166,"文件不可读，或当前用户没有读取权限。",pw-32,DIM);
+        draw_clipped(px+16,y+190,"请确认文件仍存在且具有读取权限后重新验证。",pw-32,DIM);
+        return;
+    }
+    unsigned st=propSig.overall;
+    const char *summary=st==SIGSTATUS_TRUSTED?"数字签名有效，发布者受信任":
+                        st==SIGSTATUS_UNKNOWN?"数字签名来自未知发布者或自签名证书":
+                        st==SIGSTATUS_INVALID?"数字签名无效，文件内容可能已被篡改":
+                        "此文件没有数字签名";
+    u32 sc=sig_state_color(st);
+    u32 bg=st==SIGSTATUS_TRUSTED?0xe8f1fb:st==SIGSTATUS_UNKNOWN?0xfff6e0:st==SIGSTATUS_INVALID?0xfdeff0:0xf1f4f8;
+    box(px,y+124,pw,42,10,bg);
+    icon(px+10,y+133,23,24);
+    label(px+42,y+134,summary,sc,1);
+    // Summary line: signature count + required privilege.
+    char line[80];int n=0;
+    n=copytext(line,n,"共 ");
+    {char nb[12];char *q=putnum(nb,propSig.count);*q=0;n=copytext(line,n,nb);}
+    n=copytext(line,n," 个数字签名");
+    if(propSig.requiredPriv==PRIV_ADMIN)n=copytext(line,n,"    |    清单要求：管理员权限");
+    else if(propSig.hasManifest)n=copytext(line,n,"    |    清单要求：普通用户权限");
+    line[n]=0;
+    label(px,y+172,line,DIM,0);
+    if(propSig.count==0){
+        label(px,y+198,"此文件未附带数字签名或签名清单。",INK,0);
+        label(px,y+224,"若它请求管理员权限，系统将显示黄色警告，提示来自未知发布者。",DIM,0);
+        label(px,y+250,"系统仍会拦截 SYSTEM 权限申请；普通用户程序不会触发管理员授权。",DIM,0);
+        return;
+    }
+    // List every signature record (up to four), each with signer, issuer,
+    // algorithm and timestamp-verified signing time.
+    int sy=y+194;
+    for(unsigned k=0;k<propSig.count && k<SIG_MAX;k++){
+        SignatureEntry *e=&propSig.sig[k];
+        int sel=(int)k==sigSel;
+        box(px,sy,pw,38,8,sel?0xe7f1fc:0xfafbfd);
+        box(px,sy,3,38,1,sel?BLUE:sig_state_color(e->status));
+        const char *signer=e->signer[0]?e->signer:"未知签名者";
+        draw_clipped(px+12,sy+3,signer,300,INK);
+        const char *sl=sig_state_label(e->status);
+        int sw=text_w(sl,15,8);
+        label(px+pw-12-sw,sy+3,sl,sig_state_color(e->status),0);
+        // Second line: issuer | algorithm | signing time (+ timestamp status).
+        const char *issuer=e->issuer[0]?e->issuer:"未知颁发者";
+        draw_clipped(px+12,sy+22,issuer,170,DIM);
+        int ax=px+188;
+        const char *alg=e->algorithm==SIGALG_RSA2048_SHA256?"RSA-2048/SHA-256":e->algorithm?"未知算法":"无算法";
+        draw_clipped(ax,sy+22,alg,126,DIM);
+        int tx=px+320;
+        if(e->timestampOk && e->timestampTime){
+            char tb[28];ui_fmt_time(e->timestampTime,tb);
+            char line2[64];int m=0;m=copytext(line2,m,tb);m=copytext(line2,m," 已验证");line2[m]=0;
+            draw_clipped(tx,sy+22,line2,(px+pw-12)-tx,0x0058a6);
+        }else if(e->signedTime){
+            char tb[28];ui_fmt_time(e->signedTime,tb);
+            char line2[64];int m=0;m=copytext(line2,m,tb);m=copytext(line2,m," 未验证");line2[m]=0;
+            draw_clipped(tx,sy+22,line2,(px+pw-12)-tx,0xa15a00);
+        }else{
+            draw_clipped(tx,sy+22,"无签名时间",(px+pw-12)-tx,DIM);
+        }
+        sy+=40;
+    }
+    if(propSig.count>2 && sy>y+350){
+        // Four records still fit at 40 px each; this guard only protects clipping.
+        sy=y+350;
+    }
+}
+static void hexstr(const unsigned char *b,int n,char *out){
+    static const char h[]="0123456789ABCDEF";
+    for(int i=0;i<n;i++){out[i*2]=h[b[i]>>4];out[i*2+1]=h[b[i]&15];}
+    out[n*2]=0;
+}
+static void fmt_date(unsigned t,char *out){
+    char tmp[32];ui_fmt_time(t,tmp);
+    int i=0;while(tmp[i] && tmp[i]!=' '){out[i]=tmp[i];i++;}
+    out[i]=0;
+}
+static SignatureEntry *sig_current(void){
+    if(sigSel<0 || (unsigned)sigSel>=propSig.count || (unsigned)sigSel>=SIG_MAX)return 0;
+    return &propSig.sig[sigSel];
+}
+static void draw_window_frame(int x,int y,int w,int h,const char *title){
+    box(x-3,y-3,w+6,h+6,18,0xb7c2d4);
+    box(x-2,y-2,w+4,h+4,17,0xd5deeb);
+    box(x,y,w,h,14,0xf5f7fb);
+    box(x,y,w,44,14,WHITE);
+    box(x,y+28,w,16,0,WHITE);
+    box(x+1,y+44,w-2,1,0,0xdde4ee);
+    label(x+18,y+12,title,INK,1);
+    lib_icon(x+w-40,y+12,IL_CROSS,20,DIM);
+}
+static void draw_btn(int x,int y,int w,int h,const char *s,u32 bg,u32 fg){
+    box(x,y,w,h,8,bg);
+    int tw=text_w(s,16,8);
+    label(x+(w-tw)/2,y+(h-20)/2,s,fg,1);
+}
+// Certificate document icon (shared with the independent SigView windows).
+static void draw_cert_icon(int x,int y,int w,int h){
+    int sz=w<h?w:h;
+    icon(x+(w-sz)/2,y+(h-sz)/2,23,sz);
+}
+static void group_box(int x,int y,int w,int h,const char *title){
+    box(x,y,w,h,9,0xcbd5e2);
+    box(x+1,y+1,w-2,h-2,8,WHITE);
+    label(x+16,y+9,title,INK,0);
+}
+static void draw_field(int x,int y,int w,int h,const char *s,u32 bg){
+    box(x,y,w,h,6,0xb9c6d8);
+    box(x+1,y+1,w-2,h-2,5,bg);
+    draw_clipped(x+10,y+6,s,w-20,INK);
+}
+static void draw_sig_detail(void){
+    load_prop_sig();
+    int x=(AW-SIGD_W)/2,y=(AH-SIGD_H)/2;
+    draw_window_frame(x,y,SIGD_W,SIGD_H,"数字签名详细信息");
+    if(propSig.result<0 || propSig.count==0 || !sig_current()){
+        label(x+30,y+96,"没有可显示的数字签名。",DIM,1);
+        box(x+1,y+SIGD_H-58,SIGD_W-2,1,0,LINE);
+        draw_btn(x+SIGD_W-20-86,y+SIGD_H-46,86,32,"确定",0xeef2fa,INK);
+        return;
+    }
+    SignatureEntry *e=sig_current();
+    int good=e->status==SIGSTATUS_TRUSTED;
+    int bad=e->status==SIGSTATUS_INVALID;
+    u32 sc=sig_state_color(e->status);
+    // Windows-style 常规 / 高级 tabs.
+    label(x+22,y+55,"常规",sigDetailTab==0?INK:DIM,1);
+    label(x+98,y+55,"高级",sigDetailTab==1?INK:DIM,1);
+    if(sigDetailTab==0)box(x+16,y+78,44,3,1,BLUE);
+    else box(x+92,y+78,44,3,1,BLUE);
+    box(x+16,y+82,SIGD_W-32,1,0,LINE);
+    if(sigDetailTab==0){
+        draw_cert_icon(x+20,y+96,44,46);
+        label(x+80,y+94,"数字签名信息",INK,1);
+        label(x+80,y+120,good?"此数字签名正常。":bad?"此数字签名无效。":"此数字签名不受信任。",good?INK:sc,0);
+        // Signer information group.
+        group_box(x+14,y+152,SIGD_W-28,192,"签名者信息(S)");
+        char name[64],when[48];
+        const char *sn=e->signer[0]?e->signer:"未知签名者";
+        int nn=0;while(sn[nn] && nn<60){name[nn]=sn[nn];nn++;}name[nn]=0;
+        if(e->signedTime)ui_fmt_time(e->signedTime,when);
+        else{int m=0;const char *z="无签名时间";while(*z)when[m++]=*z++;when[m]=0;}
+        label(x+30,y+189,"名称:",INK,0);
+        draw_field(x+100,y+180,344,30,name,0xf8fafd);
+        label(x+30,y+227,"电子邮件:",INK,0);
+        draw_field(x+100,y+218,344,30,"不可用",0xf2f4f8);
+        label(x+30,y+265,"签名时间:",INK,0);
+        draw_field(x+100,y+256,344,30,when,0xf8fafd);
+        draw_btn(x+SIGD_W-24-132,y+298,132,28,"查看证书(V)",0xeef2fa,INK);
+        // Countersignature / timestamp group.
+        group_box(x+14,y+354,SIGD_W-28,116,"副署(U)");
+        int tx=x+28,ty=y+384,tw=412,th=54;
+        box(tx,ty,tw,th,4,0xb9c6d8);
+        box(tx+1,ty+1,tw-2,th-2,3,WHITE);
+        box(tx+1,ty+1,tw-2,21,2,0xf0f4fa);
+        label(tx+8,ty+5,"签名者姓名",DIM,0);
+        box(tx+124,ty+1,1,21,0,0xd3dce8);
+        label(tx+132,ty+5,"电子邮件地址",DIM,0);
+        box(tx+252,ty+1,1,21,0,0xd3dce8);
+        label(tx+260,ty+5,"时间戳",DIM,0);
+        draw_clipped(tx+8,ty+29,name,112,INK);
+        label(tx+132,ty+29,"不可用",INK,0);
+        if(e->timestampOk && e->timestampTime){char ts[40];ui_fmt_time(e->timestampTime,ts);draw_clipped(tx+260,ty+29,ts,144,INK);}
+        else{if(e->signedTime){char ts[40];ui_fmt_time(e->signedTime,ts);draw_clipped(tx+260,ty+29,ts,144,INK);}else label(tx+260,ty+29,"不可用",DIM,0);}
+        draw_btn(x+SIGD_W-24-118,y+442,118,24,"详细信息(D)",0xeef2fa,INK);
+    }else{
+        label(x+18,y+94,"签名详细信息(S):",INK,0);
+        char serial[40],thumb[40],d8[24],digest[48],issuer[64],tsb[64];
+        hexstr(e->serial,16,serial);hexstr(e->thumb,16,thumb);hexstr(e->thumb,8,d8);
+        int dn=0;const char *dp="04 20 ";while(*dp)digest[dn++]=*dp++;
+        const char *q=d8;while(*q)digest[dn++]=*q++;digest[dn++]='.';digest[dn++]='.';digest[dn++]='.';digest[dn]=0;
+        const char *is=e->issuer[0]?e->issuer:"未知颁发者";
+        int in=0;while(*is && in<60)issuer[in++]=*is++;issuer[in]=0;
+        if(e->timestampOk && e->timestampTime){
+            char tb[40];ui_fmt_time(e->timestampTime,tb);
+            int m=0;const char *z="时间戳 ";while(*z)tsb[m++]=*z++;
+            z=tb;while(*z)tsb[m++]=*z++;z=" 已验证";while(*z)tsb[m++]=*z++;tsb[m]=0;
+        }else{int m=0;const char *z="未提供有效时间戳";while(*z)tsb[m++]=*z++;tsb[m]=0;}
+        const char *fields[12]={"版本","颁发者","序列号","摘要算法","摘要加密算法","经过验证的属性","  内容类型","  1.3.6.1.4.1.31...","  消息摘要","  1.3.6.1.4.1.31...","未经身份验证的属性","  时间戳"};
+        const char *vals[12]={"V2",issuer,serial,"sha256","RSA","","06 0a 2b 06 01 04 01 82 37...","30 0c 06 0a 2b 06 01 04 01...",digest,"30 4a a0 24 80 22 00 4d 00...","",tsb};
+        int tx=x+16,ty=y+116,tw=SIGD_W-32,th=262;
+        box(tx,ty,tw,th,6,0xb9c6d8);
+        box(tx+1,ty+1,tw-2,th-2,5,0xffffff);
+        box(tx+1,ty+1,tw-2,25,2,0xf0f4fa);
+        label(tx+8,ty+6,"字段",DIM,0);
+        label(tx+134,ty+6,"值",DIM,0);
+        box(tx+126,ty+1,1,25,0,0xd3dce8);
+        int sel=sigAdvSel;if(sel<0||sel>11)sel=0;
+        for(int i=0;i<12;i++){
+            int ry=ty+27+i*19;
+            if(i==sel){box(tx+2,ry-1,tw-16,19,0,0xe7f1fc);box(tx+2,ry-1,2,19,0,BLUE);}
+            u32 fc=(i==5||i==10)?BLUE:INK;
+            draw_clipped(tx+8,ry+1,fields[i],118,fc);
+            draw_clipped(tx+134,ry+1,vals[i],tw-172,INK);
+        }
+        // Scrollbar on the right of the field grid.
+        box(tx+tw-11,ty+28,5,th-40,2,0xdde4ee);
+        box(tx+tw-11,ty+28,5,92,2,0xb3c0d2);
+        label(x+18,y+390,"值(V):",INK,0);
+        box(x+16,y+408,SIGD_W-32,66,7,0xb9c6d8);
+        box(x+17,y+409,SIGD_W-34,64,6,WHITE);
+        draw_clipped(x+26,y+418,vals[sel],SIGD_W-52,INK);
+    }
+    box(x+1,y+SIGD_H-58,SIGD_W-2,1,0,LINE);
+    draw_btn(x+SIGD_W-20-86,y+SIGD_H-46,86,32,"确定",0xeef2fa,INK);
+}
+static void draw_cert_node(int x,int y,int w,const char *tag,const char *name,const char *state,const char *l2,const char *l3,u32 chip,u32 stateCol){
+    box(x,y,w,64,9,0xbfcbd9);
+    box(x+1,y+1,w-2,62,8,WHITE);
+    box(x,y+12,4,40,2,chip);
+    int tw=text_w(tag,15,8);
+    box(x+14,y+6,tw+16,22,6,chip);
+    label(x+22,y+8,tag,WHITE,0);
+    draw_clipped(x+14+tw+24,y+7,name,210,INK);
+    int sw=text_w(state,15,8);
+    label(x+w-14-sw,y+8,state,stateCol,0);
+    draw_clipped(x+14,y+29,l2,w-28,DIM);
+    draw_clipped(x+14,y+44,l3,w-28,DIM);
+}
+static void draw_cert_window(void){
+    load_prop_sig();
+    int x=(AW-CERT_W)/2,y=(AH-CERT_H)/2;
+    draw_window_frame(x,y,CERT_W,CERT_H,"证书");
+    if(propSig.result<0 || propSig.count==0 || !sig_current()){
+        label(x+30,y+96,"没有可显示的证书。",DIM,1);
+        box(x+1,y+CERT_H-58,CERT_W-2,1,0,LINE);
+        draw_btn(x+CERT_W-20-86,y+CERT_H-46,86,32,"关闭",0xeef2fa,INK);
+        return;
+    }
+    SignatureEntry *e=sig_current();
+    int good=e->status==SIGSTATUS_TRUSTED;
+    int bad=e->status==SIGSTATUS_INVALID;
+    u32 sc=sig_state_color(e->status);
+    const char *signer=e->signer[0]?e->signer:"未知签名者";
+    const char *issuer=e->issuer[0]?e->issuer:"未知颁发者";
+    draw_cert_icon(x+20,y+54,44,46);
+    label(x+78,y+52,signer,INK,2);
+    label(x+78,y+82,good?"代码签名证书 - 内置根 CA 信任":bad?"签名无效 - 证书链验证失败":"自签名证书 - 不受信任",sc,0);
+    char trustline[140];int tl=0;tl=copytext(trustline,tl,"颁发者: ");tl=copytext(trustline,tl,issuer);trustline[tl]=0;
+    draw_clipped(x+78,y+100,trustline,CERT_W-98,DIM);
+    // Three Windows certificate tabs.
+    const char *tabs[3]={"常规","详细信息","证书路径"};
+    int tx[3]={x+22,x+98,x+206};
+    for(int k=0;k<3;k++){
+        label(tx[k],y+124,tabs[k],certTab==k?INK:DIM,1);
+        if(certTab==k)box(tx[k]-6,y+146,text_w(tabs[k],16,8)+12,3,1,BLUE);
+    }
+    box(x+16,y+150,CERT_W-32,1,0,LINE);
+    int cx=x+16,cy=y+158,cw=CERT_W-32,ch=310;
+    box(cx,cy,cw,ch,8,0xb9c6d8);
+    box(cx+1,cy+1,cw-2,ch-2,7,WHITE);
+    if(certTab==0){
+        char valid[64];
+        if(good){int m=0;const char *z="2026/1/1 至 2036/1/1";while(*z)valid[m++]=*z++;valid[m]=0;}
+        else if(e->signedTime){fmt_date(e->signedTime,valid);int m=0;while(valid[m])m++;const char *z="（签名时）";while(*z)valid[m++]=*z++;valid[m]=0;}
+        else{int m=0;const char *z="-";while(*z)valid[m++]=*z++;valid[m]=0;}
+        const char *labels[]={"证书名称","颁发给","颁发者","有效期","公钥","信任状态","说明"};
+        const char *vals[]={signer,signer,issuer,valid,"RSA-2048（e=65537）",sig_state_label(e->status),
+            good?"此证书由系统内置根证书直接签发并验证":
+            bad?"签名摘要或时间戳校验失败，证书不受信任":"签发者不在系统内置受信任根证书列表中"};
+        for(int i=0;i<7;i++){
+            int yy=cy+18+i*30;
+            label(cx+14,yy,labels[i],DIM,0);
+            draw_clipped(cx+108,yy,vals[i],cw-124,i==5?sc:INK);
+        }
+    }else if(certTab==1){
+        char serial[40],thumb[40],tb[40],tsb[80];
+        hexstr(e->serial,16,serial);hexstr(e->thumb,16,thumb);
+        if(e->signedTime)ui_fmt_time(e->signedTime,tb);else{tb[0]='-';tb[1]=0;}
+        if(e->timestampOk && e->timestampTime){char t2[40];ui_fmt_time(e->timestampTime,t2);int m=0;tsb[m]=0;m=copytext(tsb,m,t2);m=copytext(tsb,m,"  已验证");tsb[m]=0;}
+        else{tsb[0]=0;copytext(tsb,0,"未验证或未提供");}
+        const char *labels[]={"版本","序列号","签名算法","摘要算法","公钥","颁发者","使用者","公钥指纹","签名时间","时间戳","状态"};
+        const char *vals[]={"V3",serial,"SHA256withRSA","SHA-256","RSA 2048 位（e=65537）",issuer,signer,thumb,tb,tsb,sig_state_label(e->status)};
+        for(int i=0;i<11;i++){
+            int yy=cy+16+i*22;
+            label(cx+14,yy,labels[i],DIM,0);
+            draw_clipped(cx+126,yy,vals[i],cw-140,i==10?sc:INK);
+        }
+    }else{
+        int nx=cx+12,nw=cw-24;
+        char ser[40];
+        if(good){
+            int ny=cy+8;
+            draw_cert_node(nx,ny,nw,"根证书","Statky Development CA","内置受信任根 CA",
+                "序列号 6E634CF573735404E83E3F59F4A98199","有效期 2026/1/1 至 2036/1/1",BLUE,BLUE);
+            box(nx+34,ny+66,2,16,1,0xb8c5d8);label(nx+44,ny+65,"签发",DIM,0);
+            ny+=82;
+            hexstr(e->serial,16,ser);
+            char l2[80];int m=0;const char *z="序列号 ";while(*z)l2[m++]=*z++;z=ser;while(*z)l2[m++]=*z++;l2[m]=0;
+            draw_cert_node(nx,ny,nw,"代码签名证书",signer,"受系统信任",l2,"RSA-2048 / SHA-256 · 根证书签发",BLUE,BLUE);
+            box(nx+34,ny+66,2,16,1,0xb8c5d8);label(nx+44,ny+65,"时间戳",DIM,0);
+            ny+=82;
+            char tsline[80];
+            if(e->timestampOk && e->timestampTime){char t2[40];ui_fmt_time(e->timestampTime,t2);int r=0;const char *z2="时间戳 ";while(*z2)tsline[r++]=*z2++;z2=t2;while(*z2)tsline[r++]=*z2++;z2=" 已验证";while(*z2)tsline[r++]=*z2++;tsline[r]=0;}
+            else{int r=0;const char *z2="时间戳未验证或未提供";while(*z2)tsline[r++]=*z2++;tsline[r]=0;}
+            draw_cert_node(nx,ny,nw,"时间戳机构","Statky Timestamp Authority",e->timestampOk?"已验证":"未验证",
+                "序列号 A86D07A0D37996246BBA4585B441FAB3",tsline,e->timestampOk?BLUE:0xa15a00,e->timestampOk?BLUE:0xa15a00);
+            box(cx+12,cy+256,cw-24,40,8,0xeaf4ff);
+            label(cx+24,cy+268,"证书链已验证至系统内置受信任根 CA。",0x0058a6,0);
+        }else{
+            int ny=cy+8;
+            hexstr(e->serial,16,ser);
+            char l2[80];int m=0;const char *z="序列号 ";while(*z)l2[m++]=*z++;z=ser;while(*z)l2[m++]=*z++;l2[m]=0;
+            draw_cert_node(nx,ny,nw,"自签名证书",signer,"不受信任",l2,"证书链未连接到内置根 CA",0xa15a00,0xa15a00);
+            box(nx+34,ny+66,2,16,1,0xb8c5d8);label(nx+44,ny+65,"系统内置根证书",DIM,0);
+            ny+=82;
+            draw_cert_node(nx,ny,nw,"根证书","Statky Development CA","未被此证书信任",
+                "序列号 6E634CF573735404E83E3F59F4A98199","有效期 2026/1/1 至 2036/1/1",0x8b96a8,0x8b96a8);
+            box(cx+12,cy+238,cw-24,58,8,0xfff6e0);
+            label(cx+24,cy+250,"证书路径不完整：无法验证到内置 CA。",0xa15a00,0);
+            label(cx+24,cy+270,"因此发布者被标记为未知，不受系统信任。",0xa15a00,0);
+        }
+    }
+    box(x+1,y+CERT_H-58,CERT_W-2,1,0,LINE);
+    draw_btn(x+CERT_W-20-86,y+CERT_H-46,86,32,"关闭",0xeef2fa,INK);
+}
 static void draw_props(void){
     int x=(AW-PROP_W)/2,y=(AH-PROP_H)/2;
     int rx=x+PROP_W-24;
@@ -698,78 +1122,48 @@ static void draw_props(void){
     label(x+70,y+15,propName,INK,1);
     label(x+70,y+42,prop_type_name(),DIM,0);
     lib_icon(x+PROP_W-44,y+16,IL_CROSS,20,DIM);
-    box(x+20,y+72,PROP_W-40,1,0,LINE);
-    // General details
-    char val[96];
-    int ly=y+86;
-    label(x+24,ly,"类型",DIM,0);value_row(rx,ly,prop_type_name(),360,INK);ly+=26;
-    label(x+24,ly,"位置",DIM,0);value_row(rx,ly,propPath,380,INK);ly+=26;
-    label(x+24,ly,"大小",DIM,0);
-    if(propType==FS_DIR){value_row(rx,ly,"—",360,INK);}
-    else{
-        char *q=val;
-        if(propSize<1024){q=putnum(q,(unsigned)propSize);q=putstr(q," 字节");}
-        else{
-            unsigned t=((unsigned)propSize*10u+512u)/1024u;
-            q=putnum(q,t/10);*q++='.';q=putnum(q,t%10);q=putstr(q," KiB");
-            *q++=' ';*q++='(';q=putnum(q,(unsigned)propSize);q=putstr(q," 字节)");q=putstr(q,"");
-        }
-        *q=0;value_row(rx,ly,val,380,INK);
-    }
-    ly+=26;
-    label(x+24,ly,"占用空间",DIM,0);
-    {
-        unsigned kb=((unsigned)propBlocks*512u+1023u)/1024u;
-        char *q=putnum(val,kb);q=putstr(q," KiB");*q=0;
-        value_row(rx,ly,val,360,INK);
-    }
-    ly+=26;
-    label(x+24,ly,"所有者",DIM,0);
-    {
-        char *q=putstr(val,propOwner);q=putstr(q,"（");q=putstr(q,role_label(propRole));q=putstr(q,"）");*q=0;
-        value_row(rx,ly,val,380,INK);
-    }
-    box(x+20,y+228,PROP_W-40,1,0,LINE);
-    // Permissions
-    int can=prop_can_chmod();
-    label(x+24,y+238,"权限",INK,1);
-    if(!can)label(x+72,y+240,propFlags&IF_PROTECTED?"受系统保护":"只读查看",DIM,0);
-    const char *cl[]={"读","写","删除"};
-    int cbx[3]={x+150,x+222,x+294};
-    int oy=y+260,ty=y+290;
-    label(x+24,oy+3,"所有者",DIM,0);
-    label(x+24,ty+3,"其他用户",DIM,0);
-    for(int col=0;col<3;col++){
-        unsigned bit=col==0?FM_READ:col==1?FM_WRITE:FM_DELETE;
-        draw_perm_check(cbx[col],oy,(propMode&bit)!=0,can);
-        label(cbx[col]+24,oy+3,cl[col],can?INK:0x8b96a8,0);
-        draw_perm_check(cbx[col],ty,(propMode&(bit<<4))!=0,can);
-        label(cbx[col]+24,ty+3,cl[col],can?INK:0x8b96a8,0);
-    }
-    if(propFlags&IF_PROTECTED)
-        label(x+24,y+320,"受系统保护：管理员需先取得所有权才能修改。",0x9a6700,0);
-    if(propMsg){
-        const char *m=propMsg==1?"已取得所有权，现在可以修改权限或删除。":
-                      propMsg==3?"权限已更新。":"操作被拒绝：权限不足。";
-        label(x+24,y+342,m,propErr?0xc32943:0x0f7b0f,0);
-    }
-    // Buttons
-    int take=prop_can_take();
-    box(x+24,y+366,172,36,10,take?BLUE:0xeef2fa);
-    if(take)label(x+24+28,y+374,"取得所有权",WHITE,1);
-    else label(x+24+ (myRole>=ROLE_ADMIN?30:22),y+374,myRole>=ROLE_ADMIN?"已拥有所有权":"需要管理员权限",myRole>=ROLE_ADMIN?DIM:0x8b96a8,0);
+    // Windows-style property tabs.
+    label(x+36,y+80,"常规",propTab==0?INK:DIM,1);
+    label(x+132,y+80,"数字签名",propTab==1?INK:DIM,1);
+    if(propTab==0)box(x+30,y+106,58,3,1,BLUE);
+    else box(x+126,y+106,88,3,1,BLUE);
+    box(x+20,y+109,PROP_W-40,1,0,LINE);
+    if(propTab==0)draw_general_tab(x,y,rx);
+    else draw_sig_tab(x,y);
     box(x+PROP_W-24-96,y+366,96,36,10,0xeef2fa);
     int tw=text_w("关闭",16,8);label(x+PROP_W-24-96+(96-tw)/2,y+374,"关闭",INK,1);
+    if(propTab==1){
+        box(x+24,y+366,120,36,10,propSig.count?0xeef2fa:0xf6f7fa);
+        int dw=text_w("详细信息",16,8);
+        label(x+24+(120-dw)/2,y+374,"详细信息",propSig.count?INK:0xa6b1c1,1);
+        box(x+152,y+366,96,36,10,0xeef2fa);
+        int rw=text_w("重新验证",16,8);
+        label(x+152+(96-rw)/2,y+374,"重新验证",INK,1);
+    }
 }
 static int prop_hit(int x,int y){
     int px=(AW-PROP_W)/2,py=(AH-PROP_H)/2;
     if(hit(x,y,px+PROP_W-54,py+6,48,48)||hit(x,y,px+PROP_W-24-96,py+366,96,36)){propOpen=0;return 1;}
+    if(hit(x,y,px+20,py+72,100,40)){propTab=0;return 1;}
+    if(hit(x,y,px+122,py+72,128,40)){propTab=1;propSigLoaded=0;return 1;}
+    if(propTab==1){
+        if(hit(x,y,px+24,py+366,120,36)){
+            if(propSig.count)sigview_open((unsigned)propVol,(unsigned)propInode,(unsigned)sigSel,SIGVIEW_DETAIL);
+            return 1;
+        }
+        if(hit(x,y,px+152,py+366,96,36)){propSigLoaded=0;return 1;}
+        int sx=px+24,sy=py+194;
+        for(unsigned k=0;k<propSig.count && k<SIG_MAX;k++){
+            if(hit(x,y,sx,sy+(int)k*40,PROP_W-48,38)){sigSel=(int)k;return 1;}
+        }
+        return 1;
+    }
     if(hit(x,y,px+24,py+366,172,36)){if(prop_can_take())prop_takeown();return 1;}
     if(prop_can_chmod()){
         int cbx[3]={px+150,px+222,px+294};
         for(int col=0;col<3;col++){
-            if(hit(x,y,cbx[col]-2,py+254,70,28)){prop_toggle(col,0);return 1;}
-            if(hit(x,y,cbx[col]-2,py+284,70,28)){prop_toggle(col,1);return 1;}
+            if(hit(x,y,cbx[col]-2,py+274,70,28)){prop_toggle(col,0);return 1;}
+            if(hit(x,y,cbx[col]-2,py+302,70,28)){prop_toggle(col,1);return 1;}
         }
     }
     return 1;
@@ -1188,7 +1582,11 @@ static void key(unsigned e){
         }
         return;
     }
-    if(propOpen){if(e&CLICK){if(!(e&RIGHT))prop_hit(e&4095,(e>>12)&4095);}return;}
+    if(propOpen){
+        if(e==27){propOpen=0;return;}
+        if(e&CLICK){if(!(e&RIGHT))prop_hit(e&4095,(e>>12)&4095);}
+        return;
+    }
     if(pathEdit){
         int n=length(pathText);
         if(e==8 && n)pathText[--n]=0;
@@ -1269,13 +1667,23 @@ static void files_cursor_sync(void){
     if(propOpen){
         int px=(AW-PROP_W)/2,py=(AH-PROP_H)/2;
         fcz_add(&n,px+PROP_W-54,py+6,48,48,CF_LINK);
-        fcz_add(&n,px+24,py+366,172,36,prop_can_take()?CF_LINK:CF_UNAVAIL);
+        fcz_add(&n,px+20,py+72,100,40,CF_LINK);
+        fcz_add(&n,px+122,py+72,128,40,CF_LINK);
         fcz_add(&n,px+PROP_W-24-96,py+366,96,36,CF_LINK);
-        int can=prop_can_chmod();
-        int cbx[3]={px+150,px+222,px+294};
-        for(int col=0;col<3;col++){
-            fcz_add(&n,cbx[col]-2,py+254,70,28,can?CF_LINK:CF_UNAVAIL);
-            fcz_add(&n,cbx[col]-2,py+284,70,28,can?CF_LINK:CF_UNAVAIL);
+        if(propTab==1){
+            fcz_add(&n,px+24,py+366,120,36,propSig.count?CF_LINK:CF_UNAVAIL);
+            fcz_add(&n,px+152,py+366,96,36,CF_LINK);
+            int sx=px+24,sy=py+194;
+            for(unsigned k=0;k<propSig.count && k<SIG_MAX;k++)
+                fcz_add(&n,sx,sy+(int)k*40,PROP_W-48,38,CF_LINK);
+        }else{
+            fcz_add(&n,px+24,py+366,172,36,prop_can_take()?CF_LINK:CF_UNAVAIL);
+            int can=prop_can_chmod();
+            int cbx[3]={px+150,px+222,px+294};
+            for(int col=0;col<3;col++){
+                fcz_add(&n,cbx[col]-2,py+274,70,28,can?CF_LINK:CF_UNAVAIL);
+                fcz_add(&n,cbx[col]-2,py+302,70,28,can?CF_LINK:CF_UNAVAIL);
+            }
         }
         cursor_map(fcz,(unsigned)n,0);
         return;

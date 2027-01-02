@@ -37,8 +37,14 @@ void logline(const char *s){
 }
 
 
+void boot_splash_irq(void);
+void boot_early_irq(unsigned i){
+    if(i==0){ticks++;boot_splash_irq();}
+    if(i>=8)outb(0xa0,32);
+    outb(0x20,32);
+}
 void irq(unsigned i){
-    if(i==0)ticks++;
+    if(i==0){ticks++;boot_splash_irq();}
     if(i==1 || i==12)input.irq();
     if(i>=8)outb(0xa0,32);
     outb(0x20,32);

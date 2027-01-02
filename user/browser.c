@@ -29,6 +29,11 @@ typedef struct {
     unsigned openVol,openInode;
     char openName[28];
     int extState;
+    // Site icon decoded from the page's <link rel="icon"> (32x32 ARGB).
+    char favHost[64],favPath[120];
+    unsigned favPort;
+    int favState; // 0 none, 1 waiting to fetch, 2 fetching, 3 decoded
+    u32 *favIcon; // heap-allocated 32x32 ARGB, keeps Browser BSS small
     WdPage page;
 } Tab;
 static Tab tabs[MAX_TABS];
@@ -45,7 +50,8 @@ static int ruleN=0;
 static Stats st;
 static FsReq fr;
 // Remote page loading state (one NetSvc mailbox request in flight at a time).
-static char net_html[160*1024];
+#define NET_HTML_SIZE (160*1024)
+static char *net_html=0; // allocated from heap in app(), keeps BSS within module limit
 static int net_loading=0,net_tab=0,net_error=0;
 static unsigned net_animAt=0;
 static char net_url[180],net_host[128];
@@ -59,9 +65,10 @@ extern void wd_set_css_warning(const char *s);
 #define CSS_NET_MAX (192u * 1024u)
 #define CSS_RESERVE (96u * 1024u)
 #define CSS_STEP (32u * 1024u)
-static int net_kind=0; // 0 = HTML, 1 = stylesheet
+static int net_kind=0; // 0 = HTML, 1 = stylesheet, 2 = site icon
 static char *css_text=0;
 static unsigned css_text_len=0,css_text_cap=0;
+static unsigned char *fav_raw=0; // temporary heap buffer for the 4-5KB .ico
 typedef struct { char host[96]; char path[160]; unsigned port; } CssReq;
 static CssReq *css_reqs=0;
 static int css_n=0,css_cur=0,css_cap=0;
@@ -715,9 +722,100 @@ static void parse_css_links(void){
         p=e;if(!*p)break;
     }
 }
-// Literal-color fallback sheet for Bing's mobile results page. The served CSS
+// Find the page's favicon link. Only classic .ico files (32bpp DIB entries)
+// are decoded by the lightweight tab renderer; other formats fall back to the
+// built-in site mark.
+static void parse_favicon_link(Tab *t){
+    if(t->favIcon){free(t->favIcon);t->favIcon=0;}
+    t->favHost[0]=0;t->favPath[0]=0;t->favPort=0;t->favState=0;
+    for(const char *p=net_html;*p;p++){
+        if(*p!='<' || lower((unsigned char)p[1])!='l')continue;
+        if(lower((unsigned char)p[2])!='i'||lower((unsigned char)p[3])!='n'||lower((unsigned char)p[4])!='k')continue;
+        const char *e=p;while(*e && *e!='>' && e-p<599)e++;
+        int tl=(int)(e-p);if(tl<5||tl>=599)continue;
+        char tag[600];for(int i=0;i<tl;i++)tag[i]=p[i];tag[tl]=0;
+        char rel[80];rel[0]=0;tag_attr(tag,"rel",rel,sizeof rel);
+        if(!ci_has(rel,"icon") || ci_has(rel,"apple-touch"))continue;
+        char href[240];href[0]=0;tag_attr(tag,"href",href,sizeof href);
+        if(!href[0] || !ci_has(href,".ico"))continue;
+        CssReq r;
+        if(resolve_css_href(net_url,href,&r)){
+            scpy(t->favHost,sizeof t->favHost,r.host);
+            scpy(t->favPath,sizeof t->favPath,r.path);
+            if(ci_has(t->favHost,"bing.com")){
+                scpy(t->favHost,sizeof t->favHost,"cn.bing.com");
+                scpy(t->favPath,sizeof t->favPath,"/favicon.ico");
+            }
+            t->favPort=80;t->favState=1;
+            return;
+        }
+    }
+    if(net_host[0]){
+        CssReq r;
+        if(resolve_css_href(net_url,"/favicon.ico",&r)){
+            scpy(t->favHost,sizeof t->favHost,r.host);
+            scpy(t->favPath,sizeof t->favPath,r.path);
+            if(ci_has(t->favHost,"bing.com")){
+                scpy(t->favHost,sizeof t->favHost,"cn.bing.com");
+                scpy(t->favPath,sizeof t->favPath,"/favicon.ico");
+            }
+            t->favPort=80;t->favState=1;
+        }
+    }
+}
+static unsigned rd32le(const unsigned char *p){return (unsigned)p[0]|((unsigned)p[1]<<8)|((unsigned)p[2]<<16)|((unsigned)p[3]<<24);}
+static unsigned rd16le(const unsigned char *p){return (unsigned)p[0]|((unsigned)p[1]<<8);}
+// Decode a 32x32 (or smaller) 32bpp uncompressed icon entry into ARGB pixels.
+static int decode_ico(const unsigned char *b,unsigned n,u32 *out){
+    if(n<22 || b[0]!=0 || b[1]!=0 || b[2]!=1 || b[3]!=0)return 0;
+    int cnt=(int)rd16le(b+4),best=-1,bestArea=0;
+    for(int i=0;i<cnt;i++){
+        unsigned o=6u+(unsigned)i*16u;if(o+16>n)break;
+        int w=b[o],h=b[o+1];if(w==0)w=256;if(h==0)h=256;
+        unsigned bpp=rd16le(b+o+6),sz=rd32le(b+o+8),off=rd32le(b+o+12);
+        if(bpp<32 || sz<40 || off+40>n || w>64 || h>64 || w<16 || h<16)continue;
+        if(w<=32 && h<=32 && w*h>bestArea){best=(int)o;bestArea=w*h;}
+    }
+    if(best<0)return 0;
+    unsigned o=(unsigned)best;
+    unsigned off=rd32le(b+o+12),sz=rd32le(b+o+8);
+    if(off+sz>n || sz<40)return 0;
+    const unsigned char *p=b+off;
+    unsigned hsz=rd32le(p),W=rd32le(p+4);int H=(int)rd32le(p+8);
+    unsigned bpp=rd16le(p+14),comp=rd32le(p+16);
+    if(hsz<40 || bpp!=32 || comp!=0)return 0;
+    if(H<0)H=-H;else H=H/2; // ICO stores XOR+AND as double height
+    if(W<16 || W>32 || H<16 || H>32 || (unsigned)H*W*4u+hsz>sz)return 0;
+    for(int y=0;y<H;y++){
+        int sy=(rd32le(p+8)>0)?(H-1-y):y;
+        const unsigned char *row=p+hsz+(unsigned)sy*W*4u;
+        for(int x=0;x<(int)W;x++){
+            unsigned char B=row[x*4],G=row[x*4+1],R=row[x*4+2],A=row[x*4+3];
+            out[y*32+x]=(u32)A<<24|(u32)R<<16|(u32)G<<8|B;
+        }
+    }
+    for(int y=H;y<32;y++)for(int x=0;x<32;x++)out[y*32+x]=0;
+    for(int y=0;y<H;y++)for(int x=(int)W;x<32;x++)out[y*32+x]=0;
+    return 1;
+}
+static void start_favicon(Tab *t){
+    if(!t || t->favState!=1 || !t->favHost[0] || net_loading)return;
+    NetReq nr;memset(&nr,0,sizeof nr);
+    nr.op=NET_OP_HTTP;
+    scpy(nr.text,sizeof nr.text,t->favHost);
+    scpy(nr.path,sizeof nr.path,t->favPath);
+    nr.port=t->favPort;
+    if(!fav_raw){fav_raw=(unsigned char*)malloc(4608);if(!fav_raw){t->favState=0;return;}}
+    if(call(NETREQ,(u32)&nr)!=0){t->favState=0;return;}
+    t->favState=2;
+    net_loading=1;net_kind=2;net_tab=(int)(t-tabs);net_abandon=0;
+    net_animAt=st.uptime;
+}
 // derives nearly every colour from custom properties (var(--...)), which
 // libcss does not support, leaving links black and the page unstyled.
+static int is_bing_home_html(const char *h){
+    return h && (ci_has(h,"class=\"hpapp\"") || ci_has(h,"id=\"hp_app\""));
+}
 static const char bing_mobile_css[] =
     "html,body{background-color:#F3F4F6;color:#222222;margin:0;padding:0;}"
     "body{font-size:14px;line-height:20px;}"
@@ -725,6 +823,12 @@ static const char bing_mobile_css[] =
     "#b_header #tallhead{display:block;text-align:center;height:34px;line-height:28px;padding:8px 0 2px 0;overflow:hidden;}"
     "#est_switch{display:none;}"
     "#mHamburger,#HBMenu{display:none;}"
+    "#b_header #mob_phead{display:block;position:static;width:100%;height:auto;margin:0;padding:0;overflow:visible;}"
+    "#b_header #mob_phead #sb_form{display:block;position:static;width:100%;height:auto;margin:0;padding:6px 14px 10px 14px;background-color:#FFFFFF;box-sizing:border-box;}"
+    "#b_header #mob_phead #sb_search{display:block;width:100%;height:auto;margin:0;padding:0;}"
+    "#b_header #mob_phead .b_searchboxForm{display:block;position:static;width:100%;height:42px;margin:0;padding:0;border:0;background-color:#FFFFFF;}"
+    "#b_header #mob_phead .b_searchbox{display:block;width:100%;height:42px;min-width:0;padding:0 16px;margin:0;border:0;background-color:transparent;color:#222222;font-size:16px;line-height:24px;box-sizing:border-box;}"
+    "#sb_toolbar,#sb_chcounter_r{display:none;}"
     "#b_header #tallhead .b_logoArea{display:inline-block;position:static;margin:0;padding:0;width:120px;height:28px;top:0;}"
     "#b_header #tallhead .b_logoArea a{display:inline-block;line-height:28px;}"
     "#b_header #tallhead .b_logo{display:inline-block;width:120px;height:28px;}"
@@ -755,21 +859,54 @@ static const char bing_mobile_css[] =
     "#b_results strong{font-weight:bold;}"
     "#b_results .b_caption{display:block;margin:0;padding:0;}"
     "#b_results .b_caption p{font-size:14px;line-height:21px;color:#4D5156;margin:0;padding:0;}"
-    "#b_results a{color:#1A0DAB;text-decoration:none;}";
+    "#b_results a{color:#1A0DAB;text-decoration:none;}"
+    // Bing homepage (hpapp): a clean centred wordmark and pill search box.
+    ".hpapp,.hpapp .hp_body{display:block;position:static;width:auto;height:auto;margin:0;padding:0;background-color:#F5F7FA;color:#222222;}"
+    ".hpapp #hp_app{display:block;width:auto;min-height:560px;background-color:#F5F7FA;}"
+    ".hpapp #img_cont,.hpapp .shaders,.hpapp .dimmer,.hpapp .identity_wrapper,.hpapp #es_switch{display:none;}"
+    ".hpapp #hdr{display:block;position:static;width:auto;height:auto;margin:0;padding:64px 0 26px 0;background-color:transparent;border:0;text-align:center;}"
+    ".hpapp #headCont{display:block;width:auto;height:auto;margin:0;padding:0;text-align:center;}"
+    ".hpapp h1.logo_cont{display:block;width:16%;height:34px;margin:0 0 0 42%;padding:0;position:static;background-color:transparent;}"
+    ".hpapp .hpl{display:block;position:static;width:auto;height:auto;margin:0;padding:0;}"
+    ".hpapp .hp_cont,.hpapp .sbox{display:block;position:static;width:auto;height:auto;margin:0;padding:0;background-color:transparent;border:0;}"
+    ".hpapp #sb_form{display:block;position:static;width:66%;height:auto;margin:0 0 0 17%;padding:0;background-color:transparent;border:0;}"
+    ".hpapp #sb_form_c{display:block;position:static;width:100%;height:auto;margin:0;padding:0;background-color:transparent;border:0;}"
+    ".hpapp #sb_form_q{display:block;width:100%;height:46px;margin:0;padding:0 18px;border:0;background-color:transparent;color:#222222;font-size:16px;line-height:24px;box-sizing:border-box;text-align:left;}"
+    ".hpapp #sb_form_go,.hpapp #search_icon,.hpapp #sw_as,.hpapp .clear,.hpapp .below_sbox,.hpapp #sb_hidden{display:none;}"
+    ".hpapp .bottom_row,.hpapp .scroll_cont,.hpapp #vs_cont,.hpapp #footer{display:none;}";
+// Bing's mobile search page uses <textarea class="b_searchbox"> for the query
+// box. Rewrite it in place to an <input> with the same attributes so the
+// lightweight renderer lays it out and paints its value like other inputs.
+static void bing_textarea_to_input(void){
+    char *p=net_html;
+    while((p=strstr(p,"<textarea"))){
+        char *gt=strchr(p,'>');if(!gt)break;
+        char *end=strstr(gt+1,"</textarea>");if(!end)break;
+        memcpy(p,"<input   ",9);
+        for(char *q=gt+1;q<end;q++)*q=' ';
+        memcpy(end,"           ",11);
+        p=end+11;
+    }
+}
 static void rerender_with_css(Tab *t){
     wd_reset(&t->page,"");
     // Bing's inline scripts build heavy client-side cards (dictionary answers,
     // suggestion lists) that exceed the embedded JS heap; its server HTML is
     // already complete, so render Bing pages without executing scripts.
     ns_skip_scripts=ci_has(net_host,"bing")?1:0;
-    if(ci_has(net_host,"bing") && css_text && css_text_len){
+    // Bing's homepage is fully covered by the compact fallback sheet; its
+    // 50KB inline style block overrides it with desktop-grid rules, so skip it.
+    ns_skip_inline_css=(ci_has(net_host,"bing")&&is_bing_home_html(net_html))?1:0;
+    if(ci_has(net_host,"bing"))bing_textarea_to_input();
+    if(ci_has(net_host,"bing")){
+        unsigned cl=(css_text&&css_text_len)?css_text_len:0u;
         unsigned bl=(unsigned)(sizeof(bing_mobile_css)-1);
-        char *tmp=(char*)malloc(css_text_len+bl+1);
+        char *tmp=(char*)malloc(cl+bl+1);
         if(tmp){
-            memcpy(tmp,css_text,css_text_len);
-            memcpy(tmp+css_text_len,bing_mobile_css,bl);
-            tmp[css_text_len+bl]=0;
-            wd_render_html_css(&t->page,net_html,tmp,css_text_len+bl);
+            if(cl)memcpy(tmp,css_text,cl);
+            memcpy(tmp+cl,bing_mobile_css,bl);
+            tmp[cl+bl]=0;
+            wd_render_html_css(&t->page,net_html,tmp,cl+bl);
             free(tmp);
         }else wd_render_html_css(&t->page,net_html,css_text,css_text_len);
     }else wd_render_html_css(&t->page,net_html,css_text,css_text_len);
@@ -780,6 +917,7 @@ static void render_loaded_main(Tab *t){
     rerender_with_css(t);
     t->scroll=0;t->scrollTarget=0;t->scrollAt=st.uptime;
     net_error=0;t->extState=2;
+    start_favicon(t);
 }
 static int try_pending_nav(void){
     if(net_pending){
@@ -805,6 +943,7 @@ static void finish_css_background(void){
     }else if(css_text_len){
         rerender_with_css(&tabs[idx]);
     }
+    start_favicon(&tabs[idx]);
 }
 static void request_css_next(void){
     while(css_cur<css_n && st.uptime<=css_deadline){
@@ -858,6 +997,8 @@ static void start_external(Tab *t){
     nr.port=port;
     if(call(NETREQ,(u32)&nr)!=0){net_error=2;t->extState=3;build_external(t);return;}
     net_loading=1;net_kind=0;net_tab=(int)(t-tabs);net_error=0;t->extState=1;
+    if(t->favIcon){free(t->favIcon);t->favIcon=0;}
+    t->favState=0;t->favHost[0]=0;t->favPath[0]=0;
     net_animAt=st.uptime;html_deadline=st.uptime+15000;css_deadline=0;net_page_shown=0;net_abandon=0;
     scpy(net_url,sizeof net_url,t->url);
     build_loading(t,net_host);
@@ -886,6 +1027,27 @@ static void poll_network(void){
         net_abandon=1;
         return;
     }
+    if(net_kind==2){
+        if(!fav_raw){net_loading=0;net_kind=0;return;}
+        NetReq rep;memset(&rep,0,sizeof rep);
+        rep.buf=(u32)fav_raw;rep.cap=4608;
+        if(call(NETPOLL,(u32)&rep)!=1)return;
+        net_loading=0;net_kind=0;
+        int idx=net_tab;
+        if(idx>=0 && idx<tabN){
+            Tab *t=&tabs[idx];
+            if(ceq(t->url,net_url) && t->favState==2){
+                unsigned fl=rep.len;if(fl>4608)fl=4608;
+                if(rep.result==1 && fl>22){
+                    u32 *px=(u32*)malloc(32*32*4);
+                    if(px && decode_ico(fav_raw,fl,px)){t->favIcon=px;t->favState=3;}
+                    else {if(px)free(px);t->favState=0;}
+                } else t->favState=0;
+            }
+        }
+        free(fav_raw);fav_raw=0;
+        return;
+    }
     NetReq rep;memset(&rep,0,sizeof rep);
     if(net_kind==1){
         if(!css_text){net_loading=0;net_kind=0;return;}
@@ -893,7 +1055,7 @@ static void poll_network(void){
         rep.buf=(u32)(css_text+off);
         rep.cap=(u32)(css_text_cap-off-1);
     }else{
-        rep.buf=(u32)net_html;rep.cap=(u32)sizeof net_html;
+        rep.buf=(u32)net_html;rep.cap=(u32)NET_HTML_SIZE;
     }
     if(call(NETPOLL,(u32)&rep)!=1)return;
     if(net_abandon){
@@ -931,7 +1093,7 @@ static void poll_network(void){
     if(idx<0 || idx>=tabN || !ceq(tabs[idx].url,net_url))return;
     Tab *t=&tabs[idx];
     if(rep.result==1 && rep.value>0){
-        unsigned n=rep.len;if(n>=sizeof net_html)n=sizeof net_html-1;
+        unsigned n=rep.len;if(n>=NET_HTML_SIZE)n=NET_HTML_SIZE-1;
         net_html[n]=0;
         if(n>0){
             if(rep.port==443 && sw(t->url,"http://")){
@@ -939,13 +1101,22 @@ static void poll_network(void){
             }
             css_free_all();wd_set_css_warning("");
             parse_css_links();
+            parse_favicon_link(t);
+            // Bing pages use the compact fallback sheet plus their own inline
+            // CSS (homepage skips inline). Skipping external stylesheets avoids
+            // blocked fetches and lets the site icon start right after paint.
+            if(ci_has(net_host,"bing")){
+                css_free_all();net_loading=0;net_kind=0;
+                render_loaded_main(t);net_page_shown=1;
+                return;
+            }
             // Render the HTML immediately with whatever CSS is embedded; external
             // sheets are a bounded background enhancement, never a loading gate.
             if(css_n>0){
                 // Keep the loading surface up while the compact stylesheet set
                 // is fetched; finish_css_background() paints the styled page.
                 net_page_shown=0;t->extState=1;t->animAt=st.uptime;
-                css_deadline=st.uptime+30000;
+                css_deadline=st.uptime+12000;
                 net_loading=1;net_kind=1;net_animAt=st.uptime;
                 request_css_next();
                 if(!net_loading)finish_css_background();
@@ -1165,6 +1336,27 @@ static int tab_icon_id(Tab *t){
     if(sw(t->url,"file:///"))return 5;
     return 21;
 }
+static void draw_site_icon(Tab *t,int x,int y,int sz){
+    if(t->favState==3 && t->favIcon){
+        for(int dy=0;dy<sz;dy++)for(int dx=0;dx<sz;dx++){
+            u32 c=t->favIcon[(dy*32/sz)*32+(dx*32/sz)];
+            int a=(int)(c>>24);
+            if(a>8)blend(x+dx,y+dy,c&0xFFFFFFu,a);
+        }
+        return;
+    }
+    char host[64];host_of(t->url,host,sizeof host);
+    if(ci_has(host,"bing.com")){
+        // Built-in Bing four-colour mark while the site's .ico is loading.
+        int s=(sz-2)/2;
+        box(x+1,y+1,s,s,2,0xF26522);
+        box(x+2+s,y+1,s,s,2,0x8DC63F);
+        box(x+1,y+2+s,s,s,2,0x00AEEF);
+        box(x+2+s,y+2+s,s,s,2,0xFFC20E);
+        return;
+    }
+    lib_icon(x,y,tab_icon_id(t),sz,SV_SUB);
+}
 static void draw_tabs(void){
     box(0,0,AW,AH,0,0xF8FAFD);
     // Edge-style immersive tab strip at the same 46px height as the standard
@@ -1187,7 +1379,7 @@ static void draw_tabs(void){
         }
         if(w>66){
             int iy=y+(h-20)/2;
-            lib_icon(x+10,iy,tab_icon_id(&tabs[i]),20,SV_SUB);
+            draw_site_icon(&tabs[i],x+10,iy,20);
             char title[64];fit_text(title,sizeof title,tabs[i].page.title[0]?tabs[i].page.title:"新标签页",w-58,0,0);
             label(x+34,iy+2,title,act?SV_TEXT:0x4A5563,0);
         }
@@ -1228,9 +1420,10 @@ static void draw_toolbar(Tab *t){
     u32 nav=t->histPos>0?0x2F3B48:0xB4BEC9;
     nav_icon(8,NAV_Y,0,nav);
     nav_icon(48,NAV_Y,1,t->histPos+1<t->histN?0x2F3B48:0xB4BEC9);
-    int loading=net_loading && !net_abandon && net_tab==active;
+    int loading=net_loading && !net_abandon && net_tab==active && net_kind!=2;
     if(loading)nav_reload(88,NAV_Y,SV_ACCENT,(int)((st.uptime/6)&15));
-    else nav_reload(88,NAV_Y,0x2F3B48,-1);
+    else if(net_loading && net_kind==2 && net_tab==active && !net_abandon)lib_icon(88,NAV_Y,IL_REFRESH,20,0x2F3B48);
+    else lib_icon(88,NAV_Y,IL_REFRESH,20,0x2F3B48);
     int ax=126,ay=FIELD_Y,aw=AW-170,ah=28;
     if(editing){
         int e=ease_out((int)(st.uptime-editAt),RING_ANIM_MS);
@@ -1535,6 +1728,9 @@ static void browser_resize(void){
     }
 }
 void app(void){
+    net_html=(char*)malloc(NET_HTML_SIZE);
+    if(!net_html)return;
+    net_html[0]=0;
     if(create_window("StatkyOS WebDeck",AW,AH,21))return;
     target(surface,AW,AH);
     ns_view_w=AW;ns_view_h=AH;

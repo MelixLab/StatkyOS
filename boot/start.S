@@ -22,7 +22,7 @@ read:
     jc fail
     addw $0x800,packet+6
     addl $64,packet+8
-    cmpw $0x5000,packet+6
+    cmpw $0x6000,packet+6
     jb read
     lcall $0x1000,$8    # real-mode disk inventory in the loaded kernel
     cli

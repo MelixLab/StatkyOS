@@ -21,8 +21,12 @@ gdt32: .word 55
 .altmacro
 .macro gate i
 isr\i:
+    .if (\i==2)
+    pushq $0x1234
+    .else
     .if (\i!=8 && \i!=10 && \i!=11 && \i!=12 && \i!=13 && \i!=14 && \i!=17 && \i!=21 && \i!=29 && \i!=30)
     pushq $0
+    .endif
     .endif
     pushq $\i
     jmp common
@@ -107,18 +111,8 @@ restore:
     # CS follows 15 registers, vector, error code and RIP.
     testb $3,144(%rsp)
     jnz 20f
-    # CPL0 frames from hardware interrupts carry only RIP/CS/RFLAGS, but
-    # IRETQ in long mode always pops RSP/SS too. Build a 5-slot IRET frame
-    # over vector/error/ip/cs/flags below the original kernel RSP.
-    mov 136(%rsp),%rax
-    mov 144(%rsp),%rcx
-    mov 152(%rsp),%rdx
-    lea 160(%rsp),%r8
-    mov %rax,120(%rsp)
-    mov %rcx,128(%rsp)
-    mov %rdx,136(%rsp)
-    mov %r8,144(%rsp)
-    movq $0x10,152(%rsp)
+    # CPL0 interrupts/IRETQ stay on the same stack and pop only
+    # RIP/CS/RFLAGS; discard the stub's vector/error after restoring regs.
     pop %rax
     pop %rcx
     pop %rdx
@@ -134,6 +128,7 @@ restore:
     pop %r13
     pop %r14
     pop %r15
+    addq $16,%rsp
     iretq
 20: mov $0x23,%eax
     mov %ax,%ds
